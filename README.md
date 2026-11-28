@@ -601,6 +601,8 @@ at 2 or more, or disable MTP.
   A new conversation copies another slot's cache up to the end of the system message, even while that slot is still answering.
   Measured on one B70 (Swift INT4 + MTP): 4 agents with a 30K-token system prompt, last agent's first token
   113 -> 13 s; the copied start answers byte-identically to reading the prompt itself.
+- Set `GRIMOIRE_PREFIX_HOST_GB=4` to keep evicted conversations in up to 4 GiB of pinned system RAM.
+  Returning to a saved conversation restores its cached prompt state. In tensor parallel, the ranks share the host RAM budget.
 
 ### Models, downloads, launch flags and measured speed
 

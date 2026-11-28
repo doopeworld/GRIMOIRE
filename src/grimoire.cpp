@@ -12513,12 +12513,13 @@ bool Grimoire::prefix_host_on() {
     const double gb = v && *v ? std::atof(v) : 0.0;
     if (!(gb > 0)) return false;
     std::string why;
-    if (pipeline || tp_ranked() || pp_enabled()) why = "not under tensor or pipeline parallel";
+    if (pipeline || pp_enabled()) why = "not under pipeline parallel";
     else if (!prefix_cache_usable()) why = prefix_cache_unusable_reason();
     else if (!kv_kmajor_flag()) why = "needs the key-major K cache";
     const uint64_t avail = host_history_available_ram(), reserve = uint64_t(8) << 30;
     const size_t room = avail > reserve ? size_t((avail - reserve) / kHostPage) : 0;
     size_t pages = size_t(gb * 1073741824.0) / kHostPage;
+    if (tp_ranked()) pages /= size_t(tp_world);
     if (why.empty() && std::min(pages, room) == 0) why = "no RAM above the 8 GiB reserve";
     if (!why.empty()) {
         std::printf("  prefix host: off (%s)\n", why.c_str());
@@ -12969,8 +12970,12 @@ int Grimoire::admit_sequence(const std::vector<int32_t>& prompt,
     // construction (cache_sequence() agrees on every save), so this should
     // never disagree -- and if it ever does, every rank re-reads the whole
     // prompt, which is always possible and always correct.
+    bool host = prefix_host_take;
+    prefix_host_take = false;
     if (tp_coordinated()) {
-        int common = reused;
+        // Match both the prefix length and the restore path. Rebuilding a
+        // host prompt-head snapshot calls a collective on every rank.
+        int common = reused * 3 + (host ? 1 + prefix_host_pending.pick : 0);
         if (!tp_agree(common))
             throw std::runtime_error("TP admission agreement failed");
         int common_shared_src = sh_src + 1;
@@ -12982,10 +12987,11 @@ int Grimoire::admit_sequence(const std::vector<int32_t>& prompt,
             reused = 0;
             sh_src = -1;
             sh_n = 0;
+            host = false;
+            prefix_host_drop(prefix_host_pending);
+            prefix_host_pending = HostPrefix{};
         }
     }
-    bool host = prefix_host_take;            // a host-RAM hit (admit_pick_slot); never under TP / PP
-    prefix_host_take = false;
     try {
         if (sh_n) {
             // the source must not be evicted to make room for the copy of its own rows
@@ -13002,7 +13008,10 @@ int Grimoire::admit_sequence(const std::vector<int32_t>& prompt,
             } else if (host) {
                 // once restored the slot is an ordinary snapshot: a retry below restores it on the card
                 host = false;
-                if (!prefix_host_restore(slot, reused)) { clear_seq_slot(slot); reused = 0; }
+                int restored = prefix_host_restore(slot, reused);
+                if (tp_coordinated() && !tp_agree_min(restored))
+                    throw std::runtime_error("TP host prefix restore agreement failed");
+                if (!restored) { clear_seq_slot(slot); reused = 0; }
             } else if (reused) {
                 prefix_hit = slot;
                 if (!restore_prefix_upto(reused))
