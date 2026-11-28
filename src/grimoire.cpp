@@ -3516,7 +3516,7 @@ struct Grimoire {
     // The prompt head (see PrefixCache): recurrent state after `tokens` (the prompt's first tokens.size() tokens) in
     // the current slot.  Under TP every rank must end up with the same answer, so the outcome is agreed.
     // with_output: the head is the whole prompt; keep the last row's hidden state and logits too.
-    bool save_prefix_head(const std::vector<int32_t>& tokens, bool with_output = false);
+    bool save_prefix_head(const std::vector<int32_t>& tokens, bool with_output = false, bool agree = true);
     // Where a prompt's head snapshot goes (0 = none): GRIMOIRE_PREFIX_HEAD_BACK (64) tokens before its end, when at
     // least GRIMOIRE_PREFIX_HEAD_MIN (1024) new tokens are read before it.  The split path: a DFlash drafter, or
     // GRIMOIRE_PREFIX_HEAD_END=0.
@@ -11098,7 +11098,7 @@ bool Grimoire::prefix_head_at_end(size_t prompt_len, int reused) const {
     return long(prompt_len) - long(reused) >= long(std::max(1, min_new));
 }
 
-bool Grimoire::save_prefix_head(const std::vector<int32_t>& tokens, bool with_output) {
+bool Grimoire::save_prefix_head(const std::vector<int32_t>& tokens, bool with_output, bool agree) {
     if (!prefix_cache_usable() || tokens.empty()) return false;
     const int Hv = cfg.lin_v_heads, Dv = cfg.lin_v_dim, Dk = cfg.lin_k_dim;
     const size_t dn_bytes = size_t(Hv) * Dv * Dk * sizeof(float);
@@ -11151,7 +11151,7 @@ bool Grimoire::save_prefix_head(const std::vector<int32_t>& tokens, bool with_ou
     // false) while rank 1 already follows (following_control true), so one side agreed and the other did not --
     // a two-card deadlock at start (2026-11-16, lc-1116d).  Every rank reaches this point after the same prefill
     // (it has all-reduces), so agreeing whenever ranked is symmetric.
-    if (tp_ranked() && !tp_agree(ok)) throw std::runtime_error("TP prefix head agreement failed");
+    if (agree && tp_ranked() && !tp_agree(ok)) throw std::runtime_error("TP prefix head agreement failed");
     if (ok == 1) {
         PrefixCache& c = prefix_slots[size_t(seq_slot)];
         c.head_tokens = tokens;
@@ -12696,7 +12696,9 @@ bool Grimoire::prefix_host_restore(int j, int n) {
     });
     q.wait_and_throw();
     const HostCkpt& h = e.ck[ck];
-    if (!(ck ? save_prefix_head(h.tokens, h.output) : save_prefix(h.tokens, h.output))) return false;
+    // Admission checks the restored prefix length across ranks. The local
+    // checkpoint can come from host RAM on one rank and VRAM on another.
+    if (!(ck ? save_prefix_head(h.tokens, h.output, false) : save_prefix(h.tokens, h.output))) return false;
     prefix_hit = j;
     prefix_hit_head = ck == 1;
     if (!restore_prefix_upto(n)) return false;
@@ -12973,9 +12975,7 @@ int Grimoire::admit_sequence(const std::vector<int32_t>& prompt,
     bool host = prefix_host_take;
     prefix_host_take = false;
     if (tp_coordinated()) {
-        // Match both the prefix length and the restore path. Rebuilding a
-        // host prompt-head snapshot calls a collective on every rank.
-        int common = reused * 3 + (host ? 1 + prefix_host_pending.pick : 0);
+        int common = reused;
         if (!tp_agree(common))
             throw std::runtime_error("TP admission agreement failed");
         int common_shared_src = sh_src + 1;
@@ -13002,21 +13002,20 @@ int Grimoire::admit_sequence(const std::vector<int32_t>& prompt,
             admit_kv(slot, std::max(kv_tokens, prompt.size()), busy, reused != 0 && !host);
         }
         auto restore = [&] {
+            int restored = 1;
             if (sh_n) {
-                if (!restore_shared(sh_src, slot, sh_n))
-                    throw std::runtime_error("shared prefix restore failed");
+                restored = restore_shared(sh_src, slot, sh_n);
             } else if (host) {
                 // once restored the slot is an ordinary snapshot: a retry below restores it on the card
                 host = false;
-                int restored = prefix_host_restore(slot, reused);
-                if (tp_coordinated() && !tp_agree_min(restored))
-                    throw std::runtime_error("TP host prefix restore agreement failed");
-                if (!restored) { clear_seq_slot(slot); reused = 0; }
+                restored = prefix_host_restore(slot, reused);
             } else if (reused) {
                 prefix_hit = slot;
-                if (!restore_prefix_upto(reused))
-                    throw std::runtime_error("sequence prefix restore failed");
+                restored = restore_prefix_upto(reused);
             } else clear_seq_slot(slot);
+            if (reused && tp_coordinated() && !tp_agree_min(restored))
+                throw std::runtime_error("TP prefix restore agreement failed");
+            if (!restored) { clear_seq_slot(slot); reused = 0; }
         };
         restore();
         const std::vector<int32_t> tail(prompt.begin()+reused, prompt.end());
