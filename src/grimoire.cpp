@@ -2843,6 +2843,7 @@ struct Grimoire {
         bool shutdown = false;      // the last message a worker gets
         int kind = 0; // 0: generate, 1: shutdown, 2: admit slot, 3: batch step,
                       // 4: cache a sequence, 5: speculative batch step (TP + MTP)
+                      // For kind 2, eos carries the shared system prompt boundary.
         std::vector<int32_t> slots, positions;
         std::vector<int32_t> remaining;   // kind 5: each row's token budget left
         // kind 5: copy drafts, per row [length, tokens...] (empty = none) -- rank 0 holds the
@@ -3513,9 +3514,9 @@ struct Grimoire {
     //     copy of the snapshot, so it can serve the next one too.
     //   VALID only while the source's rows below the boundary are intact: a slot written from position p on drops a
     //     boundary above p (prefix_bnd_keep), and clear_seq_slot, release_kv and a pool recycle drop it outright.
-    // Off by default; unset, none of this runs and every path is the one before.  One card only: never under TP /
-    // PP / the two-card pipeline, only with the key-major K cache (the dense hybrid models), only where
-    // prefix_cache_usable(), only with two or more slots.  NOT MEASURED YET.
+    // Off by default. The feature requires two or more slots, a key-major K
+    // cache and prefix_cache_usable(). In Megatron TP each rank copies its
+    // own shard after agreeing on the source slot and prefix length.
     static bool prefix_shared_requested() {
         const char* e = std::getenv("GRIMOIRE_PREFIX_SHARED");
         return e && *e && std::atoi(e) != 0;
@@ -11113,7 +11114,7 @@ bool Grimoire::save_prefix_head(const std::vector<int32_t>& tokens, bool with_ou
 // GRIMOIRE_PREFIX_SHARED (see the declaration): every condition the copy of another slot's KV rows relies on.
 bool Grimoire::prefix_shared_on() const {
     if (!prefix_shared_requested() || n_seq_slots < 2) return false;
-    if (pipeline || tp_ranked() || tp_enabled() || pp_enabled()) return false;
+    if (pipeline || tp_enabled() || pp_enabled()) return false;
     // key-major K only: there a KV head's rows [0, n) are one contiguous run, as V's always are
     if (!kv_kmajor_flag()) return false;
     if (cfg.is_moe() || cfg.lin_v_heads <= 0 || dflash2.ok) return false;
@@ -12685,10 +12686,11 @@ int Grimoire::admit_sequence(const std::vector<int32_t>& prompt,
     int reused = 0;
     const int slot = admit_pick_slot(prompt, busy, reused);
     // GRIMOIRE_PREFIX_SHARED: start from slot sh_src's boundary snapshot of sh_n tokens (0 = no; then reused == sh_n)
-    const int sh_src = shared_src, sh_n = shared_n;
+    int sh_src = shared_src, sh_n = shared_n;
     if(serving_control && (pp_enabled() || tp_ranked()) && comm_rank()==0) {
         PPRequest request;
         request.kind=2; request.budget=slot; request.prompt=prompt;
+        request.eos=share_boundary;
         if(!pp_send_request(request))
             throw std::runtime_error("parallel admission broadcast failed");
     }
@@ -12703,10 +12705,15 @@ int Grimoire::admit_sequence(const std::vector<int32_t>& prompt,
         int common = reused;
         if (!tp_agree(common))
             throw std::runtime_error("TP admission agreement failed");
-        if (common < 0) {
+        int common_shared_src = sh_src + 1;
+        if (prefix_shared_requested() && !tp_agree(common_shared_src))
+            throw std::runtime_error("TP shared prefix agreement failed");
+        if (common < 0 || common_shared_src < 0) {
             std::fprintf(stderr, "  TP ranks disagreed on prefix reuse (%d tokens here)"
                          " -- re-reading the prompt on every rank\n", reused);
             reused = 0;
+            sh_src = -1;
+            sh_n = 0;
         }
     }
     try {
@@ -25690,7 +25697,7 @@ void grimoire_pp_worker_loop(Grimoire& e) {
                 // The selected slot is explicit; workers never select a cache hit.
                 std::vector<bool> busy(size_t(e.n_seq_slots),true);
                 busy[size_t(req.budget)]=false;
-                if(e.admit_sequence(req.prompt,busy)!=req.budget)
+                if(e.admit_sequence(req.prompt,busy,0,std::max(0,req.eos))!=req.budget)
                     throw std::runtime_error("pipeline admission slot mismatch");
                 (void)e.argmax_token(); // match rank 0's backward token hop
                 continue;
