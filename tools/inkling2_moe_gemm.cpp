@@ -1018,15 +1018,16 @@ sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g) {
 // the end, output = bf(bf(o / sum) * sigmoid(bf(gate))) as ink_attn_prompt.  TPW threads = TPW row tiles of one head.
 // ---------------------------------------------------------------------------------------------------------------
 namespace { inline int imin_(int x, int y) { return x < y ? x : y; } }
-namespace { template <int BK, int TPW, bool SPLIT> class InkAttE; class InkAttMerge; }
-template <int BK, int TPW, bool SPLIT = false>
+namespace { template <int BK, int TPW, bool SPLIT, bool SHARE_KV> class InkAttE; class InkAttMerge; }
+template <int BK, int TPW, bool SPLIT = false, bool SHARE_KV = false>
 static sycl::event ink_attn_es_impl(sycl::queue& q, const InkAttnArgs& g) {
+    static_assert(!SHARE_KV || !SPLIT);
     constexpr int RB = 8, D = 128, DT = D / 16, NB = BK / 16;
     const int tiles = (g.M + RB - 1) / RB, nrb = (tiles + TPW - 1) / TPW;
     return q.submit([&](sycl::handler& h) {
         const InkAttnArgs a = g;
         const size_t nthr = SPLIT ? size_t(a.H) * a.nsplit : size_t(nrb) * a.H * TPW;
-        h.parallel_for<InkAttE<BK, TPW, SPLIT>>(sycl::nd_range<1>(nthr, SPLIT ? 1 : TPW), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        h.parallel_for<InkAttE<BK, TPW, SPLIT, SHARE_KV>>(sycl::nd_range<1>(nthr, SPLIT ? 1 : TPW), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
             namespace es = sycl::ext::intel::esimd;
             namespace xmx = sycl::ext::intel::esimd::xmx;
             using bfx = sycl::ext::oneapi::bfloat16;
@@ -1063,106 +1064,149 @@ static sycl::event ink_attn_es_impl(sycl::queue& q, const InkAttnArgs& g) {
             es::simd<float, RB * D> o = 0.0f;                            // [dt][8][16]
             es::simd<float, RB> mrow = NINF, lrow = 0.0f;
             const es::simd<int, 16> col(0, 1);
-            for (int s0 = klo; s0 <= kend; s0 += BK) {
-                es::simd<float, NB * RB * 16> sc = 0.0f;                 // [b][8][16]
-#pragma unroll
-                for (int b = 0; b < NB; ++b) {
-                    const int kc0 = s0 + b * 16;
-                    if (kc0 <= khi) {
-                        const int row = kc0 % a.cap;
-                        const unsigned hgt = unsigned(kc0 + 15 <= khi ? a.cap : row + (khi - kc0) + 1) - 1;   // rows past khi read as 0
-#pragma unroll
-                        for (int dt = 0; dt < DT; ++dt) {
-                            es::simd<uint32_t, 128> kt = es::load_2d<uint32_t, 8, 16, 1, true, false>(kw, KB, hgt, KB, (hd + dt * 16) / 2, row);
-                            sc.template select<128, 1>(b * 128) = xmx::dpas<8, 8, float, float, bfx, bfx>(
-                                es::simd<float, 128>(sc.template select<128, 1>(b * 128)), es::simd<bfx, 256>(kt.template bit_cast_view<bfx>()),
-                                es::simd<bfx, 128>(qv.template select<128, 1>(dt * 128)));
-                        }
+            constexpr unsigned shared_k_bytes = BK * D * sizeof(uint16_t);
+            const int group_end = SHARE_KV ? base + (rb + 1) * TPW * RB - 1 : kend;
+            if constexpr (SHARE_KV) es::slm_init<2 * shared_k_bytes>();
+            for (int s0 = klo; s0 <= group_end; s0 += BK) {
+                if constexpr (SHARE_KV) {
+                    // Each query tile in this full-attention group reads the
+                    // same keys and values. Stage the DPAS-ready tiles once.
+                    for (int tile = lt; tile < NB * DT; tile += TPW) {
+                        const int kc0 = s0 + (tile / DT) * 16;
+                        if (kc0 > group_end) continue;
+                        const unsigned hgt = unsigned(imin_(group_end + 1, kc0 + 16)) - 1;
+                        const int dt = tile % DT;
+                        const auto key = es::load_2d<uint32_t, 8, 16, 1, true, false>(
+                            kw, KB, hgt, KB, (hd + dt * 16) / 2, kc0);
+                        es::slm_block_store<uint32_t, 128>(unsigned(tile) * 512u, key);
                     }
-                }
-                const bool nobias = p0 - (s0 + BK - 1) >= a.E;
-                const bool needmask = (s0 + BK - 1 > p0) || (s0 < firstl) || (r0 + RB > a.M);
-#pragma unroll
-                for (int b = 0; b < NB; ++b)
-#pragma unroll
-                    for (int r = 0; r < RB; ++r) {
-                        const int kc0 = s0 + b * 16;
-                        es::simd<float, 16> v = sc.template select<16, 1>((b * RB + r) * 16);
-                        v = es::simd<float, 16>(es::simd<bfx, 16>(v));
-                        v = es::simd<float, 16>(es::simd<bfx, 16>(v * a.scale));
-                        const int m = imin_(r0 + r, a.M - 1), pos = base + m;
-                        if (!nobias) {
-                            const es::simd<int, 16> dist = (pos - kc0) - col;
-                            const es::simd<int, 16> dc = es::max(es::min(dist, es::simd<int, 16>(a.E - 1)), es::simd<int, 16>(0));
-                            const es::simd<uint32_t, 16> off = (es::simd<uint32_t, 16>(dc) + unsigned((m * a.H + j) * a.E)) * 2u;
-                            es::simd<uint16_t, 16> bw = es::gather<uint16_t, 16>(a.bias, off);
-                            es::simd<uint32_t, 16> bu = es::simd<uint32_t, 16>(bw) << 16;
-                            es::simd<float, 16> bf = bu.template bit_cast_view<float>().read();
-                            bf.merge(es::simd<float, 16>(0.0f), (dist < 0) | (dist >= a.E));
-                            v = es::simd<float, 16>(es::simd<bfx, 16>(v + bf));
-                        }
-                        if (needmask) {
-                            if (r0 + r >= a.M) v = NINF;
-                            else {
-                                const int first = pos + 1 - imin_(pos + 1, a.win);
-                                const es::simd<int, 16> kp = col + kc0;
-                                v.merge(es::simd<float, 16>(NINF), (kp > pos) | (kp < first));
-                            }
-                        }
-                        sc.template select<16, 1>((b * RB + r) * 16) = v;
+                    for (int tile = lt; tile < NB * (DT / 2); tile += TPW) {
+                        const int kc0 = s0 + (tile / (DT / 2)) * 16;
+                        if (kc0 > group_end) continue;
+                        const unsigned hgt = unsigned(imin_(group_end + 1, kc0 + 16)) - 1;
+                        const int dt = (tile % (DT / 2)) * 2;
+                        auto value = es::load_2d<uint16_t, 16, 16, 2, false, true>(
+                            vw, KB, hgt, KB, hd + dt * 16, kc0);
+                        es::slm_block_store<uint32_t, 256>(shared_k_bytes + unsigned(tile) * 1024u,
+                            value.template bit_cast_view<uint32_t>().read());
                     }
-                es::simd<float, RB> bm;
-#pragma unroll
-                for (int r = 0; r < RB; ++r) {
-                    es::simd<float, 16> v = sc.template select<16, 1>(r * 16);
-#pragma unroll
-                    for (int b = 1; b < NB; ++b) v = es::max(v, es::simd<float, 16>(sc.template select<16, 1>((b * RB + r) * 16)));
-                    bm[r] = es::hmax<float>(v);
+                    es::barrier();
                 }
-                es::simd<float, RB> mn = es::max(mrow, bm), ms = mn;
-                ms.merge(es::simd<float, RB>(0.0f), mn == NINF);
-                es::simd<float, RB> corr = es::exp2((mrow - ms) * LOG2E), rs;
-#pragma unroll
-                for (int r = 0; r < RB; ++r) {
-                    const float msr = ms[r];
-                    es::simd<float, 16> sum = 0.0f;
+                if (s0 <= kend) {
+                    es::simd<float, NB * RB * 16> sc = 0.0f;                 // [b][8][16]
 #pragma unroll
                     for (int b = 0; b < NB; ++b) {
-                        es::simd<float, 16> p = es::exp2((es::simd<float, 16>(sc.template select<16, 1>((b * RB + r) * 16)) - msr) * LOG2E);
-                        p = es::simd<float, 16>(es::simd<bfx, 16>(p));   // the weight the matrix unit sees
-                        sc.template select<16, 1>((b * RB + r) * 16) = p;
-                        sum += p;
+                        const int kc0 = s0 + b * 16;
+                        if (kc0 <= khi) {
+                            const int row = kc0 % a.cap;
+                            const unsigned hgt = unsigned(kc0 + 15 <= khi ? a.cap : row + (khi - kc0) + 1) - 1;   // rows past khi read as 0
+#pragma unroll
+                            for (int dt = 0; dt < DT; ++dt) {
+                                es::simd<uint32_t, 128> kt;
+                                if constexpr (SHARE_KV)
+                                    kt = es::slm_block_load<uint32_t, 128>(unsigned(b * DT + dt) * 512u);
+                                else
+                                    kt = es::load_2d<uint32_t, 8, 16, 1, true, false>(
+                                        kw, KB, hgt, KB, (hd + dt * 16) / 2, row);
+                                sc.template select<128, 1>(b * 128) = xmx::dpas<8, 8, float, float, bfx, bfx>(
+                                    es::simd<float, 128>(sc.template select<128, 1>(b * 128)), es::simd<bfx, 256>(kt.template bit_cast_view<bfx>()),
+                                    es::simd<bfx, 128>(qv.template select<128, 1>(dt * 128)));
+                            }
+                        }
                     }
-                    rs[r] = es::reduce<float>(sum, std::plus<>());
-                }
-                lrow = lrow * corr + rs;
-                mrow = mn;
-                float cr[RB];
+                    const bool nobias = p0 - (s0 + BK - 1) >= a.E;
+                    const bool needmask = (s0 + BK - 1 > p0) || (s0 < firstl) || (r0 + RB > a.M);
 #pragma unroll
-                for (int r = 0; r < RB; ++r) cr[r] = corr[r];
+                    for (int b = 0; b < NB; ++b)
 #pragma unroll
-                for (int dt = 0; dt < DT; ++dt)
+                        for (int r = 0; r < RB; ++r) {
+                            const int kc0 = s0 + b * 16;
+                            es::simd<float, 16> v = sc.template select<16, 1>((b * RB + r) * 16);
+                            v = es::simd<float, 16>(es::simd<bfx, 16>(v));
+                            v = es::simd<float, 16>(es::simd<bfx, 16>(v * a.scale));
+                            const int m = imin_(r0 + r, a.M - 1), pos = base + m;
+                            if (!nobias) {
+                                const es::simd<int, 16> dist = (pos - kc0) - col;
+                                const es::simd<int, 16> dc = es::max(es::min(dist, es::simd<int, 16>(a.E - 1)), es::simd<int, 16>(0));
+                                const es::simd<uint32_t, 16> off = (es::simd<uint32_t, 16>(dc) + unsigned((m * a.H + j) * a.E)) * 2u;
+                                es::simd<uint16_t, 16> bw = es::gather<uint16_t, 16>(a.bias, off);
+                                es::simd<uint32_t, 16> bu = es::simd<uint32_t, 16>(bw) << 16;
+                                es::simd<float, 16> bf = bu.template bit_cast_view<float>().read();
+                                bf.merge(es::simd<float, 16>(0.0f), (dist < 0) | (dist >= a.E));
+                                v = es::simd<float, 16>(es::simd<bfx, 16>(v + bf));
+                            }
+                            if (needmask) {
+                                if (r0 + r >= a.M) v = NINF;
+                                else {
+                                    const int first = pos + 1 - imin_(pos + 1, a.win);
+                                    const es::simd<int, 16> kp = col + kc0;
+                                    v.merge(es::simd<float, 16>(NINF), (kp > pos) | (kp < first));
+                                }
+                            }
+                            sc.template select<16, 1>((b * RB + r) * 16) = v;
+                        }
+                    es::simd<float, RB> bm;
 #pragma unroll
-                    for (int r = 0; r < RB; ++r) o.template select<16, 1>((dt * RB + r) * 16) *= cr[r];
-                es::simd<bfx, NB * RB * 16> pb = sc;
+                    for (int r = 0; r < RB; ++r) {
+                        es::simd<float, 16> v = sc.template select<16, 1>(r * 16);
 #pragma unroll
-                for (int b = 0; b < NB; ++b) {
-                    const int kc0 = s0 + b * 16;
-                    if (kc0 <= khi) {
-                        const int row = kc0 % a.cap;
-                        const unsigned hgt = unsigned(kc0 + 15 <= khi ? a.cap : row + (khi - kc0) + 1) - 1;
+                        for (int b = 1; b < NB; ++b) v = es::max(v, es::simd<float, 16>(sc.template select<16, 1>((b * RB + r) * 16)));
+                        bm[r] = es::hmax<float>(v);
+                    }
+                    es::simd<float, RB> mn = es::max(mrow, bm), ms = mn;
+                    ms.merge(es::simd<float, RB>(0.0f), mn == NINF);
+                    es::simd<float, RB> corr = es::exp2((mrow - ms) * LOG2E), rs;
 #pragma unroll
-                        for (int dt = 0; dt < DT; dt += 2) {
-                            es::simd<uint16_t, 512> vv = es::load_2d<uint16_t, 16, 16, 2, false, true>(vw, KB, hgt, KB, hd + dt * 16, row);
+                    for (int r = 0; r < RB; ++r) {
+                        const float msr = ms[r];
+                        es::simd<float, 16> sum = 0.0f;
 #pragma unroll
-                            for (int u = 0; u < 2; ++u)
-                                o.template select<128, 1>((dt + u) * 128) = xmx::dpas<8, 8, float, float, bfx, bfx>(
-                                    es::simd<float, 128>(o.template select<128, 1>((dt + u) * 128)),
-                                    es::simd<bfx, 256>(vv.template select<256, 1>(u * 256).template bit_cast_view<bfx>()),
-                                    es::simd<bfx, 128>(pb.template select<128, 1>(b * 128)));
+                        for (int b = 0; b < NB; ++b) {
+                            es::simd<float, 16> p = es::exp2((es::simd<float, 16>(sc.template select<16, 1>((b * RB + r) * 16)) - msr) * LOG2E);
+                            p = es::simd<float, 16>(es::simd<bfx, 16>(p));   // the weight the matrix unit sees
+                            sc.template select<16, 1>((b * RB + r) * 16) = p;
+                            sum += p;
+                        }
+                        rs[r] = es::reduce<float>(sum, std::plus<>());
+                    }
+                    lrow = lrow * corr + rs;
+                    mrow = mn;
+                    float cr[RB];
+#pragma unroll
+                    for (int r = 0; r < RB; ++r) cr[r] = corr[r];
+#pragma unroll
+                    for (int dt = 0; dt < DT; ++dt)
+#pragma unroll
+                        for (int r = 0; r < RB; ++r) o.template select<16, 1>((dt * RB + r) * 16) *= cr[r];
+                    es::simd<bfx, NB * RB * 16> pb = sc;
+#pragma unroll
+                    for (int b = 0; b < NB; ++b) {
+                        const int kc0 = s0 + b * 16;
+                        if (kc0 <= khi) {
+                            const int row = kc0 % a.cap;
+                            const unsigned hgt = unsigned(kc0 + 15 <= khi ? a.cap : row + (khi - kc0) + 1) - 1;
+#pragma unroll
+                            for (int dt = 0; dt < DT; dt += 2) {
+                                es::simd<uint16_t, 512> vv;
+                                if constexpr (SHARE_KV) {
+                                    auto value = es::slm_block_load<uint32_t, 256>(
+                                        shared_k_bytes + unsigned(b * DT / 2 + dt / 2) * 1024u);
+                                    vv = value.template bit_cast_view<uint16_t>().read();
+                                } else {
+                                    vv = es::load_2d<uint16_t, 16, 16, 2, false, true>(
+                                        vw, KB, hgt, KB, hd + dt * 16, row);
+                                }
+#pragma unroll
+                                for (int u = 0; u < 2; ++u)
+                                    o.template select<128, 1>((dt + u) * 128) = xmx::dpas<8, 8, float, float, bfx, bfx>(
+                                        es::simd<float, 128>(o.template select<128, 1>((dt + u) * 128)),
+                                        es::simd<bfx, 256>(vv.template select<256, 1>(u * 256).template bit_cast_view<bfx>()),
+                                        es::simd<bfx, 128>(pb.template select<128, 1>(b * 128)));
+                            }
                         }
                     }
                 }
+                if constexpr (SHARE_KV) es::barrier();
             }
             if constexpr (SPLIT) {   // partials: o [8][128] (fp32, unnormalized), then m and l per row
                 float* po = a.part + (size_t(sp) * a.H + j) * RB * D;
@@ -1243,6 +1287,14 @@ sycl::event ink_attn_esimd(sycl::queue& q, const InkAttnArgs& g) {
     }
     static const int tpw = [] { const char* e = std::getenv("INK_ATT_TPW"); return e ? std::atoi(e) : 8; }();
     static const int bk = [] { const char* e = std::getenv("INK_ATT_BK"); return e ? std::atoi(e) : 64; }();
+    static const bool share_kv = [] {
+        const char* e = std::getenv("INK_ATT_SHARE_KV");
+        return e && e[0] == '1' && e[1] == '\0';
+    }();
+    // Every work-item must stay in the same barrier loop. Full attention
+    // starts at key zero and the row count must fill whole work-groups.
+    if (share_kv && bk == 64 && g.win == g.cap && g.M >= 128 && g.M % 128 == 0)
+        return ink_attn_es_impl<64, 16, false, true>(q, g);
     if (bk == 32) return tpw == 16 ? ink_attn_es_impl<32, 16>(q, g) : ink_attn_es_impl<32, 8>(q, g);
     return tpw == 16 ? ink_attn_es_impl<64, 16>(q, g) : ink_attn_es_impl<64, 8>(q, g);
 }
