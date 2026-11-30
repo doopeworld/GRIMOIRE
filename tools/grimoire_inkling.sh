@@ -2,13 +2,21 @@
 # GRIMOIRE Inkling 2 Mini server (OpenAI API) inside the grimoire-b70 image: the engine (one or two cards) + the HTTP
 # front end.  Run with --entrypoint grimoire-inkling.
 #   INK_MODEL   model directory (default /model)                     PORT / HOST   (default 6911 / 0.0.0.0)
-#   INK_CARDS   1 or 2 (default: the number of visible GPUs)         INK_CTX       context tokens (default 32768)
-#   INK_CHUNK   prompt rows per pass (default 4096)                  INK_NAME      model name in the API (inkling-2-mini)
+#   INK_CARDS   1 or 2 (default: the number of visible GPUs)         INK_NAME      model name in the API (inkling-2-mini)
+#   INK_CHUNK   prompt rows per pass (default 4096)
+#   INK_CTX     context tokens (default 32768), or max = the longest that fits (the model allows 1,048,576).
+#               At start the engine measures the card(s) and takes the fastest setup that holds INK_CTX, or stops
+#               with the longest context each setup can hold:
+#   INK_KV      auto (default): bf16 KV cache, int8 when bf16 does not fit (the 8 full-attention visits keep
+#               32 KiB a token in bf16 on one card, ~16 KiB in int8); bf16 / int8 force one
+#   INK_HOST_EXPERTS  auto: if the context still does not fit, keep expert layers in pinned system RAM (read
+#               over PCIe: slower decode); N: that many layers there.  Default 0 (everything on the card)
+#   INK_VRAM_GB plan for a card of that many GiB (default: what the card reports); INK_VRAM_RESERVE_GB (0.5) left free
 #   INK_DFLASH2 the DFlash2 drafter (incoai/Inkling-2-Mini-DFlash2, ~1.3x faster decode than the built-in DSpark
 #               head): used automatically when it sits next to the model (<models>/Inkling-2-Mini-DFlash2) or in
 #               <model>/dflash2; INK_DFLASH2=<dir> names it, INK_DFLASH2=0 keeps DSpark
 #   INK_*       engine switches (see the engine source), e.g. INK_DRAFT_TAU (0.25), INK_NO_EPREP=1 (two cards with
-#               half the experts each: needed when one card cannot hold all experts, e.g. two Arc Pro B60)
+#               half the experts each; the memory plan picks it by itself when every expert on both does not fit)
 # docker stop: the front end exits, the engine ends the running request at a decode-step boundary and quits (give the
 # container --stop-timeout 60 so a long prompt can finish its pass).
 set -u
@@ -24,11 +32,12 @@ if [ -z "${INK_CARDS:-}" ]; then
 fi
 [ "$INK_CARDS" -ge 1 ] || { echo "grimoire-inkling: no GPU visible (map /dev/dri/renderD*)"; exit 1; }
 export INK_I8=${INK_I8:-1} INK_ESMOE=${INK_ESMOE:-1} UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS=1
+export ZES_ENABLE_SYSMAN=${ZES_ENABLE_SYSMAN:-1}   # lets the engine read the cards' free memory for its plan
 if [ -z "${ONEAPI_DEVICE_SELECTOR:-}" ]; then
   if [ "$INK_CARDS" = 2 ]; then export ONEAPI_DEVICE_SELECTOR=level_zero:0,1; else export ONEAPI_DEVICE_SELECTOR=level_zero:0; fi
 fi
 SOCK=/tmp/inkling-engine.sock
-rm -f "$SOCK"
+rm -f "$SOCK" "$SOCK.ctx"
 D=/grimoire/inkling
 "$D/inkling2_gpu" "$MODEL" serve "$SOCK" "$CTX" "$CHUNK" "$INK_CARDS" &
 EPID=$!
@@ -45,6 +54,8 @@ while [ ! -S "$SOCK" ]; do
   kill -0 "$EPID" 2>/dev/null || { wait "$EPID"; echo "grimoire-inkling: engine exited during start"; exit 1; }
   sleep 1
 done
+# the engine writes the context its memory plan chose (INK_CTX=max, or the asked one)
+[ -s "$SOCK.ctx" ] && CTX=$(cat "$SOCK.ctx")
 python3 -u "$D/inkling2_server.py" --model-dir "$MODEL" --sock "$SOCK" --ctx "$CTX" --port "$PORT" --host "$HOST" --name "$NAME" &
 FPID=$!
 wait -n "$EPID" "$FPID"

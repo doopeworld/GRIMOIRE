@@ -18,6 +18,7 @@
 #include <functional>
 #include <cstdint>
 #include <vector>
+#include <stdexcept>
 
 namespace {
 namespace matrix = sycl::ext::oneapi::experimental::matrix;
@@ -207,6 +208,9 @@ struct InkAttnArgs {
     const int* posd; int M;
     const uint16_t* bias;   // [M][H][E] bf16 = bf(sum_r rel[r] * table[r][d])
     int nsplit = 0, chunk = 0; float* part = nullptr;   // > 0: key-split partials (verify rows, M <= 8)
+    // int8 KV cache (full-attention slots, key-split verify only): kc / vc hold int8 rows, ks / vs = fp32 scale per
+    // (kv head, row) at [kv head][capS]
+    const float *ks = nullptr, *vs = nullptr; int capS = 0;
 };
 
 namespace {
@@ -1018,16 +1022,21 @@ sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g) {
 // the end, output = bf(bf(o / sum) * sigmoid(bf(gate))) as ink_attn_prompt.  TPW threads = TPW row tiles of one head.
 // ---------------------------------------------------------------------------------------------------------------
 namespace { inline int imin_(int x, int y) { return x < y ? x : y; } }
-namespace { template <int BK, int TPW, bool SPLIT, bool SHARE_KV> class InkAttE; class InkAttMerge; }
-template <int BK, int TPW, bool SPLIT = false, bool SHARE_KV = false>
+namespace { template <int BK, int TPW, bool SPLIT, bool SHARE_KV, bool KV8> class InkAttE; class InkAttMerge; }
+// KV8: the int8 KV cache (INK_KV=int8 full-attention slots) read directly; key-split verify rows only.  K tiles are
+// loaded as int8 dwords (transposed: 4 dims of one key a dword), V tiles row-major; both are converted to bf16 in
+// registers into the same DPAS layouts as the bf16 cache.  q.k is scaled by the key's scale before the reference
+// rounding; the value scale is folded into the bf16 weight of each key (the row sums use the unscaled weights).
+template <int BK, int TPW, bool SPLIT = false, bool SHARE_KV = false, bool KV8 = false>
 static sycl::event ink_attn_es_impl(sycl::queue& q, const InkAttnArgs& g) {
     static_assert(!SHARE_KV || !SPLIT);
+    static_assert(!KV8 || (SPLIT && !SHARE_KV));
     constexpr int RB = 8, D = 128, DT = D / 16, NB = BK / 16;
     const int tiles = (g.M + RB - 1) / RB, nrb = (tiles + TPW - 1) / TPW;
     return q.submit([&](sycl::handler& h) {
         const InkAttnArgs a = g;
         const size_t nthr = SPLIT ? size_t(a.H) * a.nsplit : size_t(nrb) * a.H * TPW;
-        h.parallel_for<InkAttE<BK, TPW, SPLIT, SHARE_KV>>(sycl::nd_range<1>(nthr, SPLIT ? 1 : TPW), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        h.parallel_for<InkAttE<BK, TPW, SPLIT, SHARE_KV, KV8>>(sycl::nd_range<1>(nthr, SPLIT ? 1 : TPW), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
             namespace es = sycl::ext::intel::esimd;
             namespace xmx = sycl::ext::intel::esimd::xmx;
             using bfx = sycl::ext::oneapi::bfloat16;
@@ -1061,6 +1070,10 @@ static sycl::event ink_attn_es_impl(sycl::queue& q, const InkAttnArgs& g) {
             const uint32_t* kw = reinterpret_cast<const uint32_t*>(a.kc);
             const uint16_t* vw = a.vc;
             const unsigned KB = unsigned(a.K) * 2 - 1;
+            const unsigned KB8 = unsigned(a.K) - 1;                      // KV8: one byte a channel
+            const uint8_t* vw8 = reinterpret_cast<const uint8_t*>(a.vc);
+            const float* ksh = KV8 ? a.ks + size_t(j / a.groups) * a.capS : nullptr;   // this kv head's scales
+            const float* vsh = KV8 ? a.vs + size_t(j / a.groups) * a.capS : nullptr;
             es::simd<float, RB * D> o = 0.0f;                            // [dt][8][16]
             es::simd<float, RB> mrow = NINF, lrow = 0.0f;
             const es::simd<int, 16> col(0, 1);
@@ -1102,26 +1115,57 @@ static sycl::event ink_attn_es_impl(sycl::queue& q, const InkAttnArgs& g) {
                             const unsigned hgt = unsigned(kc0 + 15 <= khi ? a.cap : row + (khi - kc0) + 1) - 1;   // rows past khi read as 0
 #pragma unroll
                             for (int dt = 0; dt < DT; ++dt) {
-                                es::simd<uint32_t, 128> kt;
-                                if constexpr (SHARE_KV)
-                                    kt = es::slm_block_load<uint32_t, 128>(unsigned(b * DT + dt) * 512u);
-                                else
-                                    kt = es::load_2d<uint32_t, 8, 16, 1, true, false>(
-                                        kw, KB, hgt, KB, (hd + dt * 16) / 2, row);
+                                es::simd<bfx, 256> kb;
+                                if constexpr (KV8) {
+                                    // [4 dwords][16 keys], dword w = dims 4w..4w+3 of one key -> the bf16 VNNI tile:
+                                    // element ((k / 2) * 16 + key) * 2 + k % 2 (k = dim) = byte (w * 16 + key) * 4 + b
+                                    es::simd<uint32_t, 64> kr = es::load_2d<uint32_t, 4, 16, 1, true, false>(
+                                        kw, KB8, hgt, KB8, (hd + dt * 16) / 4, row);
+                                    es::simd<int8_t, 256> ki = kr.template bit_cast_view<int8_t>();
+                                    es::simd<float, 256> kf(ki);
+                                    auto km = kf.template bit_cast_view<float, 64, 4>();
+                                    es::simd<float, 256> bt;
+#pragma unroll
+                                    for (int w = 0; w < 4; ++w)
+#pragma unroll
+                                        for (int hh = 0; hh < 2; ++hh)
+                                            bt.template select<32, 1>((2 * w + hh) * 32) = km.template select<16, 1, 2, 1>(w * 16, 2 * hh).read();
+                                    kb = es::simd<bfx, 256>(bt);
+                                } else {
+                                    es::simd<uint32_t, 128> kt;
+                                    if constexpr (SHARE_KV)
+                                        kt = es::slm_block_load<uint32_t, 128>(unsigned(b * DT + dt) * 512u);
+                                    else
+                                        kt = es::load_2d<uint32_t, 8, 16, 1, true, false>(
+                                            kw, KB, hgt, KB, (hd + dt * 16) / 2, row);
+                                    kb = kt.template bit_cast_view<bfx>();
+                                }
                                 sc.template select<128, 1>(b * 128) = xmx::dpas<8, 8, float, float, bfx, bfx>(
-                                    es::simd<float, 128>(sc.template select<128, 1>(b * 128)), es::simd<bfx, 256>(kt.template bit_cast_view<bfx>()),
+                                    es::simd<float, 128>(sc.template select<128, 1>(b * 128)), kb,
                                     es::simd<bfx, 128>(qv.template select<128, 1>(dt * 128)));
                             }
                         }
                     }
                     const bool nobias = p0 - (s0 + BK - 1) >= a.E;
                     const bool needmask = (s0 + BK - 1 > p0) || (s0 < firstl) || (r0 + RB > a.M);
+                    es::simd<float, NB * 16> kscl = 0.0f, vscl = 0.0f;   // KV8: per-key scales of this block
+                    if constexpr (KV8) {
+#pragma unroll
+                        for (int b = 0; b < NB; ++b) {
+                            const int kc0 = s0 + b * 16;
+                            if (kc0 <= khi) {
+                                kscl.template select<16, 1>(b * 16) = es::block_load<float, 16>(ksh + kc0 % a.cap);
+                                vscl.template select<16, 1>(b * 16) = es::block_load<float, 16>(vsh + kc0 % a.cap);
+                            }
+                        }
+                    }
 #pragma unroll
                     for (int b = 0; b < NB; ++b)
 #pragma unroll
                         for (int r = 0; r < RB; ++r) {
                             const int kc0 = s0 + b * 16;
                             es::simd<float, 16> v = sc.template select<16, 1>((b * RB + r) * 16);
+                            if constexpr (KV8) v = v * es::simd<float, 16>(kscl.template select<16, 1>(b * 16));
                             v = es::simd<float, 16>(es::simd<bfx, 16>(v));
                             v = es::simd<float, 16>(es::simd<bfx, 16>(v * a.scale));
                             const int m = imin_(r0 + r, a.M - 1), pos = base + m;
@@ -1178,13 +1222,41 @@ static sycl::event ink_attn_es_impl(sycl::queue& q, const InkAttnArgs& g) {
                     for (int dt = 0; dt < DT; ++dt)
 #pragma unroll
                         for (int r = 0; r < RB; ++r) o.template select<16, 1>((dt * RB + r) * 16) *= cr[r];
-                    es::simd<bfx, NB * RB * 16> pb = sc;
+                    es::simd<bfx, NB * RB * 16> pb;
+                    if constexpr (KV8) {   // the value scale folded into each key's weight
+#pragma unroll
+                        for (int b = 0; b < NB; ++b)
+#pragma unroll
+                            for (int r = 0; r < RB; ++r)
+                                pb.template select<16, 1>((b * RB + r) * 16) = es::simd<bfx, 16>(
+                                    es::simd<float, 16>(sc.template select<16, 1>((b * RB + r) * 16)) * es::simd<float, 16>(vscl.template select<16, 1>(b * 16)));
+                    } else pb = sc;
 #pragma unroll
                     for (int b = 0; b < NB; ++b) {
                         const int kc0 = s0 + b * 16;
                         if (kc0 <= khi) {
                             const int row = kc0 % a.cap;
                             const unsigned hgt = unsigned(kc0 + 15 <= khi ? a.cap : row + (khi - kc0) + 1) - 1;
+                            if constexpr (KV8) {
+#pragma unroll
+                                for (int dt = 0; dt < DT; ++dt) {
+                                    // [16 keys][16 dims] int8 -> VNNI bf16: element ((key / 2) * 16 + dim) * 2 + key % 2
+                                    es::simd<uint8_t, 256> vr = es::load_2d<uint8_t, 16, 16, 1, false, false>(
+                                        vw8, KB8, hgt, KB8, hd + dt * 16, row);
+                                    es::simd<int8_t, 256> vi = vr.template bit_cast_view<int8_t>();
+                                    es::simd<float, 256> vf(vi);
+                                    auto vm = vf.template bit_cast_view<float, 16, 16>();
+                                    es::simd<float, 256> bt;
+                                    auto bm = bt.template bit_cast_view<float, 128, 2>();
+#pragma unroll
+                                    for (int e = 0; e < 2; ++e)
+                                        bm.template select<128, 1, 1, 1>(0, e) = vm.template select<8, 2, 16, 1>(e, 0).read();
+                                    o.template select<128, 1>(dt * 128) = xmx::dpas<8, 8, float, float, bfx, bfx>(
+                                        es::simd<float, 128>(o.template select<128, 1>(dt * 128)), es::simd<bfx, 256>(bt),
+                                        es::simd<bfx, 128>(pb.template select<128, 1>(b * 128)));
+                                }
+                                continue;
+                            }
 #pragma unroll
                             for (int dt = 0; dt < DT; dt += 2) {
                                 es::simd<uint16_t, 512> vv;
@@ -1280,6 +1352,12 @@ static sycl::event ink_attn_merge(sycl::queue& q, const InkAttnArgs& a) {
     });
 }
 sycl::event ink_attn_esimd(sycl::queue& q, const InkAttnArgs& g) {
+    if (g.ks) {   // int8 KV cache: the key-split verify kernel only (prompt rows read a bf16 copy, see the engine)
+        if (!(g.nsplit > 0 && g.M <= 8)) throw std::runtime_error("int8 KV attention: key-split rows (M <= 8) only");
+        if (g.chunk % 64 == 0) ink_attn_es_impl<64, 8, true, false, true>(q, g);
+        else ink_attn_es_impl<32, 8, true, false, true>(q, g);
+        return ink_attn_merge(q, g);
+    }
     if (g.nsplit > 0 && g.M <= 8) {
         if (g.chunk % 64 == 0) ink_attn_es_impl<64, 8, true>(q, g);
         else ink_attn_es_impl<32, 8, true>(q, g);

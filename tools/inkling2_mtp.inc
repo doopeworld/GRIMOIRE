@@ -484,9 +484,12 @@ void Engine::load_mtp(const std::string& path) {
         L.knc = up16(s + "self_attn.k_norm_ctx.weight", 128);
         L.dfn = up16(s + "dflare_norm.weight", h);
         // sliding layers (window 1024) keep a 2048-row ring: at a 262K context the full-length copies were 2 GiB a card
-        L.cap = L.sliding ? std::min(limit_, 2048) : limit_;
-        L.kc = dev_.zeros<uint16_t>(size_t(L.cap) * 1024);
-        L.vc = dev_.zeros<uint16_t>(size_t(L.cap) * 1024);
+        if (!L.sliding && !ctx_ready_) { L.cap = -1; L.kc = L.vc = nullptr; }   // the full layer's cache: alloc_context (sized by the plan)
+        else {
+            L.cap = L.sliding ? std::min(limit_, 2048) : limit_;
+            L.kc = dev_.zeros<uint16_t>(size_t(L.cap) * 1024);
+            L.vc = dev_.zeros<uint16_t>(size_t(L.cap) * 1024);
+        }
     }
     d_.mask = up16("mask_embed", h);
     d_.norm = up16("norm.weight", h);

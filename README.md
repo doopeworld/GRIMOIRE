@@ -12,6 +12,41 @@ The aim is straightforward: make high-performance local LLM inference possible o
 >
 > **main is the current code.** Two-GPU tensor parallel, Intel oneDNN for the prompt GEMMs and the Qwen3.8-Flash-Next two-card speed-ups were merged into main on 2026-10-28 (before, they were on the `dual-1022` / `onednn-1025` branches) and are in release **v1.10.0**. **GGUF support** joined main on 2026-10-29 (it was on `feature/gguf-battlemage`) and is in release **v1.10.1**; **v1.10.2** includes the native GGUF decode and prompt speed-ups and MTP on GGUF; **v1.10.3** adds three opt-in speed modes and changes no default; **v1.10.4** (2026-11-05) makes MXFP4 speculative decoding faster (Qwen3.8-27B MXFP4 + MTP: +26% for one user), lets 4-bit models use the overlapped two-GPU prompt path (Qwen3.8-27B GPTQ on two B70s: pp4096 1,733 -> 3,093), halves the two-GPU decode exchange, and keeps Flash-Next fast on a busy machine ([details](#served-image-validation-2026-11-05-v1104)). **v1.10.6** (2026-11-13) makes speculative decoding serve several users at once on one and two cards: Swift-1.5 Qwen3.8-27B GPTQ-Int4 on two B70s scores **133.6** in BetterBench against vLLM's 131.0 on the same machine and wins at 1, 2, 4 and 8 users; it also runs Qwen3.8-27B-Uncensored (FP8 as INT8) on two cards with a 262K context ([details](#release-v1106-2026-11-13)). v1.10.6's source joined main on 2026-11-15 together with **copy drafting** and faster long prompts (no release image yet, [details](#on-main-since-2026-11-15-no-release-image-yet)). **v1.10.8** (2026-11-17) reads prompts faster on one and two cards (one B70 4K: 2,698 tok/s, two B70s 3,480), fixes Qwen3.8 INT8 on one card and speeds up Flash-Next on long prompts ([details](#release-v1108-2026-11-17)). **v1.10.9** (2026-11-18) makes Qwen3.8-Flash-Next write much faster at long context (two B70s, after a 60K prompt: 31 -> 46 tok/s), loads Flash-Next 4-bit on two cards and speeds up one-card speculative decoding ([details](#release-v1109-2026-11-18)). **v1.10.10** adds opt-in pooled KV for supported single-GPU profiles and reduces Flash-Next MTP verification time on two cards ([benchmark results](tools/bench/pp1117/RESULTS-2026-11-20.md)). **v1.10.11** (2026-11-24) adds an OpenAI-compatible server for **Inkling 2 Mini** on one or two Arc Pro B70s: 250.8 tok/s on a code answer with MTP, 5,557 tok/s reading a 32K prompt ([details](#v11011-inkling-2-mini-server)). **v1.10.12** (2026-11-25) gives it a 262,144-token context on two B70s and makes decode with a long context much faster (87.8 tok/s after a 216K-token prompt, was 14.3). **v1.10.13** (2026-11-25) makes Qwen3.8-27B DFlash2 faster (two B70s, BetterBench 136.6 -> 142.8). **v1.10.14** (2026-11-26) drafts Inkling 2 Mini with the DFlash2 drafter: BetterBench on two B70s 141.8 -> **173.5**, 304 tok/s on a code answer ([details](#v11014-inkling-2-mini-with-the-dflash2-drafter)).
 
+## Inkling 2 Mini: longer context, up to 1,048,576 tokens (main, issue #25)
+
+The Inkling 2 Mini server now checks the card's memory at start, before it takes any. It picks the fastest setup
+that holds `INK_CTX`. If none does, it stops and prints the longest context each setup can hold, instead of
+`device allocation failed`. `INK_CTX=max` takes the longest context that fits, up to the model's 1,048,576 tokens.
+
+| Setting | What it does |
+|---|---|
+| `INK_CTX=<tokens>` or `max` | the context; `max` = the longest that fits |
+| `INK_KV=auto` (default), `bf16`, `int8` | the cache of the 8 full-attention visits. auto = bf16 if it fits, else int8. bf16 takes 32 KiB a token on one card; int8 takes about half (plus a 4 KiB a token bf16 copy that long prompts read) |
+| `INK_HOST_EXPERTS=auto` or `N` | keep expert layers in pinned system RAM, read over PCIe: frees 0.53-0.98 GiB a layer for context, decode gets slower. auto = only as many as the context needs |
+| two cards | the plan splits the experts over the cards by itself when every expert on both cards does not fit (`INK_NO_EPREP=1` is no longer needed) |
+| `INK_VRAM_GB`, `INK_VRAM_RESERVE_GB` | plan for a card of that many GiB / the room left free (default 0.2 GiB) |
+
+Longest context, measured on the plan the engine prints at start (Inkling-2-Mini-Uncensored):
+
+| Cards, drafter | bf16 cache | int8 cache |
+|---|---:|---:|
+| one 24 GB card (B70 limited to 23.9 GiB with `INK_VRAM_GB`), `INK_NO_I8V=1`, DSpark, chunk 1024 = the issue's settings | 32,768 | 48,128 |
+| one B70 (32 GB), DFlash2 | 174,080 | 271,360 |
+| two B70s, DFlash2, experts on both cards | 549,888 | 854,016 |
+| two B70s, DFlash2, experts split | 1,022,976 | **1,048,576** |
+
+Measured on the Tower (2026-11-30, greedy):
+
+| Test | Result |
+|---|---|
+| two B70s, `INK_CTX=max` -> 1,048,576, pass key in the middle of a 1,046,445-token prompt | found; prompt read in 1,271 s (823 tok/s), then ~48 ms a decode step |
+| one B70, 58,161-token document, bf16 vs int8 cache | same facts in both answers; prompt 21.1 / 21.3 s; a 500-token answer 7.4 / 7.4 s |
+| 24 GB plan, int8 cache, 48,128 context: pass key at 10% and 90% of a 45,645-token prompt | found both |
+| 24 GB plan, `INK_CTX=131072 INK_HOST_EXPERTS=auto` -> int8 + 2 expert layers (1.96 GiB) in RAM: pass key at 50% of 129,645 tokens | found; prompt 94 s |
+| decode cost of those 2 layers in RAM (short code answer, gpu0 on PCIe 4.0 x8) | 75 -> 23 tok/s |
+DSpark's own cache grows with the context (4 KiB a token) and DFlash2's does not, so on a small card DFlash2 (put
+`Inkling-2-Mini-DFlash2` next to the model, without `INK_NO_I8V=1`) leaves more room for context.
+
 ## v1.10.17 Inkling 2 Mini prompt speed
 
 Add `-e INK_ATT_SHARE_KV=1` to the Inkling 2 Mini server command on Arc Pro B70. It lets threads share keys and values during full attention on long prompts. [Download the image](https://github.com/doopeworld/GRIMOIRE/releases/tag/v1.10.17)
@@ -103,8 +138,9 @@ docker run -d --name grimoire-inkling --stop-timeout 60 \
 
 BetterBench answers start with long thinking (the template's default effort is 0.9), where the drafter is right
 ~2.9 tokens per step instead of ~6.1 on a direct code answer; that is the difference between the two decode numbers.
-Requests are served one at a time.  Memory: one or two B70 (32 GB) fit; two B60 need `INK_NO_EPREP=1` (half the
-experts on each card, not tested here); a B580 (12 GB) is too small for this model.  Settings, sampling and the
+Requests are served one at a time.  Memory: one or two B70 (32 GB) fit; on two B60 the memory plan splits the
+experts over the cards by itself (not tested here; see [longer context](#inkling-2-mini-longer-context-up-to-1048576-tokens-main-issue-25));
+a B580 (12 GB) is too small for this model.  Settings, sampling and the
 engine's other modes: [release notes](https://github.com/doopeworld/GRIMOIRE/releases/tag/v1.10.11),
 [docs/inkling2-mini.md](docs/inkling2-mini.md).
 
