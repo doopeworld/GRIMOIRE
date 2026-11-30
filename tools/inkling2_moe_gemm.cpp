@@ -213,6 +213,7 @@ struct InkAttnArgs {
     // (kv head, row) at [kv head][capS]
     const float *ks = nullptr, *vs = nullptr; int capS = 0;
     const float* vz = nullptr;   // k8v4: V is 4-bit (two a byte, low nibble first), value = (q - vz) * vs
+    int Hb = 0;                  // bias rows' head stride (0 = H)
 };
 
 namespace {
@@ -338,7 +339,7 @@ sycl::event ink_attn_prompt(sycl::queue& q, const InkAttnArgs& g) {
                     for (int c4 = 0; c4 < 4; ++c4) {
                         const int distance = base + m - (k0 + c4 * 16 + lane);
                         const int dc = sycl::clamp(distance, 0, a.E - 1);
-                        const float v = bfw_(a.bias[(size_t(m) * a.H + j) * a.E + dc]);
+                        const float v = bfw_(a.bias[(size_t(m) * (a.Hb ? a.Hb : a.H) + j) * a.E + dc]);
                         bv[r][c4] = distance < a.E ? v : 0.f;
                     }
                 }
@@ -888,6 +889,8 @@ struct InkNvEsArgs {
     int fmt = 0;                                                    // 0 NVFP4 (E4M3 / 16 x outer), 1 MXFP8 (E4M3 x E8M0 / 32)
     bool tiled = false;
     const int* Tdev = nullptr;   // != null: the tile count on the device (T = launch bound; groups past it return)
+    int dmode = 0;               // NVFP4 decode: 0 exact bf16((e2m1 sc) outer); 1 bf16(e2m1 sc) (exact) and outer on the sum
+                                 // (urakozz's form; not the reference's rounding); 2 TIMING ONLY: no decode (wrong output)
 };
 // TN = n-threads a work-group (each 32 columns): a tile's A rows are read from L2 once per work-group, so a wider
 // work-group (TN 4: 128 columns, 32 threads) halves the A traffic of TN 2 (64 columns, 16 threads).
@@ -960,7 +963,9 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
                     }
                 }
             };
+            const bool dm1 = F == 0 && a.dmode == 1, dskip = a.dmode == 2;
             auto decode = [&](int st) SYCL_ESIMD_FUNCTION {
+                if (dskip) return;
                 const unsigned base = 1024u + unsigned(st & 1) * STEP;
 #pragma unroll
                 for (int i = 0; i < NC; ++i) {
@@ -1004,12 +1009,20 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
                             es::simd<uint32_t, 16> addr = j == 0 ? ((wx << 2) & 0x3FCu) : ((wx >> (8 * j - 2)) & 0x3FCu);
                             es::simd<uint32_t, 16> p = es::slm_gather<uint32_t, 16>(addr);
                             es::simd<uint32_t, 16> lo = p << 16, hi = p & 0xFFFF0000u;
-                            es::simd<float, 16> lof = (lo.template bit_cast_view<float>().read() * s16) * o;
-                            es::simd<float, 16> hif = (hi.template bit_cast_view<float>().read() * s16) * o;
-                            es::simd<uint32_t, 16> lu = lof.template bit_cast_view<uint32_t>().read();
-                            es::simd<uint32_t, 16> hu = hif.template bit_cast_view<uint32_t>().read();
-                            lu = (lu + 0x7FFFu + ((lu >> 16) & 1u)) >> 16;
-                            hu = (hu + 0x7FFFu + ((hu >> 16) & 1u)) & 0xFFFF0000u;
+                            es::simd<uint32_t, 16> lu, hu;
+                            if (dm1) {   // E2M1 x E4M3 has <= 6 significant bits: exact in bf16, truncation is the value
+                                es::simd<float, 16> lof = lo.template bit_cast_view<float>().read() * s16;
+                                es::simd<float, 16> hif = hi.template bit_cast_view<float>().read() * s16;
+                                lu = lof.template bit_cast_view<uint32_t>().read() >> 16;
+                                hu = hif.template bit_cast_view<uint32_t>().read() & 0xFFFF0000u;
+                            } else {
+                                es::simd<float, 16> lof = (lo.template bit_cast_view<float>().read() * s16) * o;
+                                es::simd<float, 16> hif = (hi.template bit_cast_view<float>().read() * s16) * o;
+                                lu = lof.template bit_cast_view<uint32_t>().read();
+                                hu = hif.template bit_cast_view<uint32_t>().read();
+                                lu = (lu + 0x7FFFu + ((lu >> 16) & 1u)) >> 16;
+                                hu = (hu + 0x7FFFu + ((hu >> 16) & 1u)) & 0xFFFF0000u;
+                            }
                             vb.template select<16, 1>((hk * 8 + kp) * 16) = hu | lu;
                         }
                     }
@@ -1053,6 +1066,7 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
                 es::barrier();
             }
             if (!active) return;
+            if (dm1) acc *= o;   // the expert's outer scale on the fp32 sum
             const int nb = ng * TNT + tj;
             if constexpr (EPI == 1) {
                 // columns 2i / 2i+1 = gate_i / up_i: act_i = bf((gc tanh(g/gc)) sigmoid(g) (uc tanh(u/uc))), g u = bf(.)
@@ -1277,7 +1291,7 @@ static sycl::event ink_attn_es_impl(sycl::queue& q, const InkAttnArgs& g) {
                             if (!nobias) {
                                 const es::simd<int, 16> dist = (pos - kc0) - col;
                                 const es::simd<int, 16> dc = es::max(es::min(dist, es::simd<int, 16>(a.E - 1)), es::simd<int, 16>(0));
-                                const es::simd<uint32_t, 16> off = (es::simd<uint32_t, 16>(dc) + unsigned((m * a.H + j) * a.E)) * 2u;
+                                const es::simd<uint32_t, 16> off = (es::simd<uint32_t, 16>(dc) + unsigned((m * (a.Hb ? a.Hb : a.H) + j) * a.E)) * 2u;
                                 es::simd<uint16_t, 16> bw = es::gather<uint16_t, 16>(a.bias, off);
                                 es::simd<uint32_t, 16> bu = es::simd<uint32_t, 16>(bw) << 16;
                                 es::simd<float, 16> bf = bu.template bit_cast_view<float>().read();
@@ -1490,8 +1504,9 @@ sycl::event ink_attn_esimd(sycl::queue& q, const InkAttnArgs& g) {
     static const int tpw = [] { const char* e = std::getenv("INK_ATT_TPW"); return e ? std::atoi(e) : 8; }();
     static const int bk = [] { const char* e = std::getenv("INK_ATT_BK"); return e ? std::atoi(e) : 64; }();
     static const bool share_kv = [] {
+        // default ON since 11-30 (v1.10.17 measured +3-7% on long prompts, all 12 served replies the same); =0 = off
         const char* e = std::getenv("INK_ATT_SHARE_KV");
-        return e && e[0] == '1' && e[1] == '\0';
+        return !(e && e[0] == '0' && e[1] == '\0');
     }();
     // Every work-item must stay in the same barrier loop. Full attention
     // starts at key zero and the row count must fill whole work-groups.

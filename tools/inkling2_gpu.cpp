@@ -74,6 +74,7 @@ struct InkAttnArgs {
     // (kv head, row) at [kv head][capS]
     const float *ks = nullptr, *vs = nullptr; int capS = 0;
     const float* vz = nullptr;   // k8v4: V is 4-bit (two a byte, low nibble first), value = (q - vz) * vs
+    int Hb = 0;                  // bias rows' head stride (0 = H): ppm launches half the heads of a [M][H full][E] table
 };
 sycl::event ink_attn_prompt(sycl::queue& q, const InkAttnArgs& g);
 sycl::event ink_attn_esimd(sycl::queue& q, const InkAttnArgs& g);
@@ -119,6 +120,7 @@ struct InkNvEsArgs {
     int fmt = 0;
     bool tiled = false;
     const int* Tdev = nullptr;
+    int dmode = 0;
 };
 sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g);
 struct InkSmArgs {
@@ -208,6 +210,11 @@ struct Layer {
     int8_t *WpQ = nullptr, *WoQ = nullptr;   // INK_I8=1: the same tiles as int8, one fp32 scale per row
     int8_t *WpR = nullptr, *WoR = nullptr;   // the same int8 values row-major, K padded to 512 (GRIMOIRE INT8 small-M, verify)
     Q4 Wp4, Wo4;                               // INK_I4=1
+    // two cards, pipeline prompt pass (ppm): this layer as one card runs it -- every head's projection rows (WpF,
+    // one card's layout and sizes NAF / NBF / NCF) and the per-head weight arrays from their first head
+    uint16_t* WpF = nullptr;
+    int NAF = 0, NBF = 0, NCF = 0;
+    const uint16_t *qsB = nullptr, *rsB = nullptr, *kwB = nullptr, *vwB = nullptr;
     float *WpS = nullptr, *WoS = nullptr;
     float* rbias = nullptr;
     uint16_t *nq = nullptr, *nk = nullptr, *nv = nullptr, *nm = nullptr;
@@ -233,6 +240,7 @@ struct Slot {
     int cap = 0, win = 0, capS = 0;
     bool kv8 = false;                        // INK_KV=int8 / k8v4: full-attention slots only (sliding rings stay bf16)
     bool v4 = false;                         // k8v4: V 4-bit asymmetric, [cap][K / 2] bytes; vz = its zero point
+    uint16_t *kc2 = nullptr, *vc2 = nullptr; // ppm: the OTHER card's kv heads of this card's stage visits [cap][K]
     float* vz = nullptr;
 };
 
@@ -278,7 +286,7 @@ class Engine {
 public:
     double sect_ms_[8] = {};
     // ---- pipeline parallel (two cards, each with the full weights): this engine runs visits [vbeg_, vend_)
-    struct PPState { std::vector<int> bank, pre_bank, prev_bank; int next_bank = 0; };
+    struct PPState { std::vector<int> bank, pre_bank, prev_bank; int next_bank = 0; bool taps = false; };   // taps: TAP0 / TAP1 cross too (ppm)
     int vbeg_ = 0, vend_ = -1;
     PPState pp_in_, pp_out_;
     void set_visits(int b, int e) { vbeg_ = b; vend_ = e; }
@@ -286,14 +294,15 @@ public:
     bool pp_first() const { return vbeg_ == 0; }
     bool pp_last() const { return vend_ < 0 || vend_ >= int(visits_.size()); }
     // rows that cross the split: HID, PRE, PREV, bank rows [BANK0, BANK0 + next_bank)
-    static std::vector<int> pp_rows(int next_bank) {
+    static std::vector<int> pp_rows(int next_bank, bool taps = false) {
         std::vector<int> r{HID, PRE, PREV};
         for (int b = 0; b < next_bank; ++b) r.push_back(BANK0 + b);
+        if (taps) { r.push_back(TAP0); r.push_back(TAP1); }
         return r;
     }
     // copy the crossing rows (bf16: every one is a copy of a bf16-rounded hidden state) into host[ rows ][M][h]
     void pp_export(uint16_t* host, int M) {
-        const auto rows = pp_rows(pp_out_.next_bank);
+        const auto rows = pp_rows(pp_out_.next_bank, pp_out_.taps);
         uint16_t* st = ppstage_;
         const int h = h_;
         for (size_t k = 0; k < rows.size(); ++k) {
@@ -305,7 +314,7 @@ public:
     }
     void pp_import(const uint16_t* host, int M, const PPState& s) {
         pp_in_ = s;
-        const auto rows = pp_rows(s.next_bank);
+        const auto rows = pp_rows(s.next_bank, s.taps);
         uint16_t* st = ppstage_;
         const int h = h_;
         q_.memcpy(st, host, rows.size() * size_t(M) * h * 2);
@@ -372,7 +381,24 @@ public:
     const Config& config() const { return c_; }
     void reset() { pos_ = 0; q_.memset(pos_d_, 0, sizeof(int)).wait(); }
     int step(int token, std::vector<float>* logits_out = nullptr);
-    int prefill(const std::vector<int>& ids, std::vector<float>* logits_out = nullptr);
+    // start: ids [start, end) at positions pos_ .. (the ids before start already in the cache, e.g. by ppm)
+    int prefill(const std::vector<int>& ids, std::vector<float>* logits_out = nullptr, size_t start = 0);
+    // ---- ppm: the pipeline prompt pass of two cards (see load_ppm)
+    void load_ppm(int S);
+    bool ppm_on() const { return ppm_on_; }
+    int ppm_split() const { return ppm_s_; }
+    void ppm_stage(bool on) { if (on) set_visits(rank_ == 0 ? 0 : ppm_s_, rank_ == 0 ? ppm_s_ : -1); else set_visits(0, -1); }
+    // taps: this chunk feeds the drafter (its last 2,048 positions) -- card 0 hands TAP0 / TAP1 over, card 1 makes TAP3
+    // (output mix + norm) and commits the drafter's context
+    void ppm_chunk(const int* ids, int M, bool taps = false) {
+        q_.memcpy(tok_, ids, size_t(M) * sizeof(int)); ppm_run_ = true; ppm_taps_ = taps; run(M); ppm_run_ = false; ppm_taps_ = false;
+        if (taps && pp_last() && f2_.ok) f2_commit(pos_, 0, M);
+        pos_ += M;
+    }
+    std::vector<uint8_t> f2_ctx_pack();   // the DFlash2 drafter's context rings (card 1 -> card 0 after ppm)
+    void f2_ctx_unpack(const std::vector<uint8_t>& in);
+    std::vector<uint8_t> ppm_pack(int P);
+    void ppm_unpack(const std::vector<uint8_t>& in, int P);
     void load_mtp(const std::string& path);
     std::vector<int> mtp_step(int t, const int* forced = nullptr);
     // ---- sampling (OpenAI server): temperature / top-k / top-p, exact speculative sampling on the verify rows
@@ -448,7 +474,11 @@ private:
     uint16_t *nb_ = nullptr, *nmb_ = nullptr, *aoutb_ = nullptr, *xcatb_ = nullptr, *inb_ = nullptr, *outb_ = nullptr;
     int *sel_ = nullptr, *tok_ = nullptr, *amx_i_ = nullptr, *next_ = nullptr, *pos_d_ = nullptr, *gather_ = nullptr, *pairpos_ = nullptr;
     ExpertScratch xs_{};
-    int maxNA_ = 0, maxNB_ = 0;
+    int maxNA_ = 0, maxNB_ = 0, maxNAF_ = 0, maxNBF_ = 0;
+    // ppm (pipeline prompt pass, two cards): card 0 runs visits [0, ppm_s_) of a prompt chunk with every head, card 1
+    // the rest; the TP decode layout is restored by ppm_exchange.  ppm_on_: weights + staging are there.
+    bool ppm_on_ = false, ppm_run_ = false, ppm_taps_ = false;
+    int ppm_s_ = 0;
     std::unique_ptr<sycl_ext::command_graph<sycl_ext::graph_state::executable>> gexec_;
 
     float* row(int r, int m = 0) const { return pool_ + size_t(r) * rs_ + size_t(m) * h_; }
@@ -472,7 +502,8 @@ private:
     int kvm_ = 0;
     uint16_t *kvwk_ = nullptr, *kvwv_ = nullptr;   // kv8: bf16 copy of a full slot's rows for prompt rows [limit][K]
     std::vector<int> host_layers_;
-    static int kv8_capS(int cap) { return (cap + 63) / 64 * 64 + 64; }   // scale rows: 16-key blocks read past the end stay inside
+    static int kv8_capS(int cap) { return (cap + 63) / 64 * 64 + 64; }
+    bool ppm_mine(int vi) const { return rank_ == 0 ? vi < ppm_s_ : vi >= ppm_s_; }   // vi in this card's ppm stage   // scale rows: 16-key blocks read past the end stay inside
     size_t attpart_floats(int limit) const;
     void kv8_widen(const Slot& sl, int M);
     uint16_t* tiled(const uint16_t* src, int N, int K);
@@ -691,6 +722,11 @@ void Engine::load_dense() {
         }
         if (at != Ly.NA + Ly.NB + Ly.NC) throw std::runtime_error("projection layout");
         maxNA_ = std::max(maxNA_, Ly.NA); maxNB_ = std::max(maxNB_, Ly.NB);
+        {   // one card's sizes (ppm)
+            const int HF = a.heads, KVHF = a.kv_heads, QF = HF * D, KF = KVHF * D;
+            Ly.NAF = QF + HF * R + 32 + QF; Ly.NBF = KF + (Ly.sliding ? 0 : KVHF * c_.conv); Ly.NCF = Ly.NBF;
+            maxNAF_ = std::max(maxNAF_, Ly.NAF); maxNBF_ = std::max(maxNBF_, Ly.NBF);
+        }
         Ly.Wp = dev_.alloc<uint16_t>(stage.size());
         q_.memcpy(Ly.Wp, stage.data(), stage.size() * 2).wait();
         Ly.WpT = tiled(stage.data(), Ly.NA + Ly.NB + Ly.NC, h_);
@@ -730,6 +766,8 @@ void Engine::load_dense() {
         Ly.vw = up<uint16_t>(t + (Ly.sliding ? "v_sconv.weight" : "v_sconv.static_w"));
         if (Ly.sliding) { Ly.kw += size_t(kv0) * D * c_.conv; Ly.vw += size_t(kv0) * D * c_.conv; }
         Ly.koff = kv0 * D; Ly.kfull = a.kv_heads * D;
+        Ly.qsB = Ly.qs - size_t(h0) * D; Ly.rsB = Ly.rs - size_t(h0) * R;
+        Ly.kwB = Ly.sliding ? Ly.kw - size_t(kv0) * D * c_.conv : Ly.kw; Ly.vwB = Ly.sliding ? Ly.vw - size_t(kv0) * D * c_.conv : Ly.vw;
         Ly.aconv = up<uint16_t>(s + "attn_sconv.weight");
         Ly.mconv = up<uint16_t>(s + "mlp_sconv.weight");
         if (Ly.loop) {
@@ -888,6 +926,7 @@ size_t Engine::ctx_bytes(int limit, int kvm) const {
         const size_t cap = v.sliding ? std::min(limit, c_.window + mmax_) : limit;
         if (!v.sliding && kvm) { b += cap * Kl + (kvm == 2 ? cap * Kl / 2 : cap * Kl) + (kvm == 2 ? 3 : 2) * KVHl * kv8_capS(int(cap)) * 4; any8 = true; }
         else b += 2 * cap * Kl * 2;
+        if (ppm_on_ && !kvm && ppm_mine(int(&v - visits_.data()))) b += 2 * cap * Kl * 2;   // ppm staging rows
     }
     const size_t nch = (size_t(limit) + 127) / 128, Hm = size_t(std::max(c_.local.heads, c_.full.heads));
     b += size_t(c_.local.heads) * limit * 4 + size_t(c_.local.heads) * nch * 2 * 4 + size_t(c_.local.heads) * nch * 128 * 4;
@@ -928,8 +967,10 @@ void Engine::alloc_context(int limit, int kvm) {
             if (sl.v4) sl.vz = dev_.zeros<float>(KVHl * sl.capS);
         } else {
             sl.kc = dev_.zeros<uint16_t>(size_t(sl.cap) * Kl); sl.vc = dev_.zeros<uint16_t>(size_t(sl.cap) * Kl);
+            if (ppm_on_ && ppm_mine(int(&v - visits_.data()))) { sl.kc2 = dev_.zeros<uint16_t>(size_t(sl.cap) * Kl); sl.vc2 = dev_.zeros<uint16_t>(size_t(sl.cap) * Kl); }
         }
     }
+    if (kvm) ppm_on_ = false;   // the pipeline prompt pass writes bf16 rows only
     scores_ = dev_.zeros<float>(size_t(c_.local.heads) * limit_);
     {
         const size_t nch = (size_t(limit_) + 127) / 128;
@@ -949,6 +990,133 @@ void Engine::alloc_context(int limit, int kvm) {
     ctx_ready_ = true;
 }
 
+// ---- ppm: the pipeline prompt pass of two cards.  The TP engines read a prompt's chunks as a two-stage pipeline:
+// card 0 runs visits [0, S) of every chunk with ALL heads (one card's arithmetic: one hand-over of the chunk's rows per
+// chunk instead of ~96 exchanges), card 1 the rest.  Each card writes the kv heads it owns in the TP layout straight
+// into its slots and the other card's heads into staging rows (kc2 / vc2); ppm_pack / ppm_unpack then hand those
+// halves (and the convolution histories) to the card that owns them, so decode continues in the TP layout.
+// MEASURED 11-30 (one B70 vs two, 16K): the TP prompt pass ran 3,419 tok/s on two cards against 3,578 on one -- the
+// glue runs whole on both cards and every visit exchanges over PCIe.  Needs bf16 KV rows (INK_KV bf16) and the
+// DFlash2 drafter (its context is the last 2,048 positions, read by the TP pass after the pipeline part).
+void Engine::load_ppm(int S) {
+    if (world_ != 2 || !tp_ag_) return;
+    ppm_s_ = S;
+    const std::string root = "model.llm.";
+    std::vector<char> need(c_.layers, 0);
+    for (int vi = 0; vi < n_visits(); ++vi) if (ppm_mine(vi)) need[visits_[vi].physical] = 1;
+    std::vector<uint16_t> stage;
+    for (int i = 0; i < c_.layers; ++i) {
+        if (!need[i]) continue;
+        Layer& Ly = L_[i];
+        const auto t = root + "layers." + std::to_string(i) + ".attn.";
+        const auto& a = Ly.sliding ? c_.local : c_.full;
+        const int HF = a.heads, KVHF = a.kv_heads, R = c_.rel_dim, D = a.head_dim, QF = HF * D, KF = KVHF * D;
+        struct Part { std::string name; int rows; int pad; };
+        std::vector<Part> parts = {{t + "wq_du.weight", QF, 0}, {t + "wr_du.weight", HF * R, 0}, {t + "attn_sink_proj.weight", HF, 32 - HF},
+                                   {t + "gate_attn.weight", QF, 0}, {t + "wk_dv.weight", KF, 0}};
+        if (!Ly.sliding) parts.push_back({t + "k_sconv.weight_proj", KVHF * c_.conv, 0});
+        parts.push_back({t + "wv_dv.weight", KF, 0});
+        if (!Ly.sliding) parts.push_back({t + "v_sconv.weight_proj", KVHF * c_.conv, 0});
+        stage.assign(size_t(Ly.NAF + Ly.NBF + Ly.NCF) * h_, 0);
+        int at = 0;
+        for (auto& p : parts) {
+            std::memcpy(stage.data() + size_t(at) * h_, host(p.name), size_t(p.rows) * h_ * 2);
+            at += p.rows + p.pad;
+        }
+        if (at != Ly.NAF + Ly.NBF + Ly.NCF) throw std::runtime_error("ppm projection layout");
+        Ly.WpF = dev_.alloc<uint16_t>(stage.size());
+        q_.memcpy(Ly.WpF, stage.data(), stage.size() * 2).wait();
+    }
+    pp_alloc(3 + kMaxBankRows + 2);   // + TAP0 / TAP1
+    ppm_on_ = true;
+}
+
+// this card's stage visits: the other card's kv heads (staging rows) and the other half of the k / v convolution
+// histories (one card's layout [3][K] after the pass), the attention / MLP convolution histories [3][h]
+std::vector<uint8_t> Engine::ppm_pack(int P) {
+    const int K = c_.local.kv_heads * c_.local.head_dim, Kh = K / 2, kvo = rank_ * (c_.local.kv_heads / 2);
+    const int okv = kvo == 0 ? c_.local.kv_heads / 2 : 0, D = c_.local.head_dim;
+    std::vector<uint8_t> out;
+    std::vector<float> hk(3 * size_t(K));
+    q_.wait();
+    for (int vi = 0; vi < n_visits(); ++vi) {
+        if (!ppm_mine(vi)) continue;
+        const Slot& sl = S_[visits_[vi].cache_slot];
+        const size_t rows = visits_[vi].sliding ? size_t(sl.cap) : size_t(std::min(P, sl.cap)), kvb = rows * Kh * 2;
+        const size_t o = out.size();
+        out.resize(o + 2 * kvb + 2 * 3 * Kh * 4 + 2 * 3 * size_t(h_) * 4);
+        q_.memcpy(out.data() + o, sl.kc2, kvb);
+        q_.memcpy(out.data() + o + kvb, sl.vc2, kvb);
+        size_t w = o + 2 * kvb;
+        for (float* hsrc : {sl.khist, sl.vhist}) {
+            q_.memcpy(hk.data(), hsrc, hk.size() * 4).wait();
+            for (int e = 0; e < 3; ++e) std::memcpy(out.data() + w + size_t(e) * Kh * 4, hk.data() + size_t(e) * K + size_t(okv) * D, size_t(Kh) * 4);
+            w += 3 * size_t(Kh) * 4;
+        }
+        q_.memcpy(out.data() + w, sl.ahist, 3 * size_t(h_) * 4);
+        q_.memcpy(out.data() + w + 3 * size_t(h_) * 4, sl.mhist, 3 * size_t(h_) * 4);
+        q_.wait();
+    }
+    return out;
+}
+
+// the peer's stage visits: its staging rows are this card's kv heads -> this card's TP slots; its history halves ->
+// this card's TP layout [3][K / 2]; then this card's own stage visits: its histories from one card's layout to the TP
+// layout (its own heads)
+void Engine::ppm_unpack(const std::vector<uint8_t>& in, int P) {
+    const int K = c_.local.kv_heads * c_.local.head_dim, Kh = K / 2, kvo = rank_ * (c_.local.kv_heads / 2), D = c_.local.head_dim;
+    size_t r = 0;
+    std::vector<float> hk(3 * size_t(K));
+    for (int vi = 0; vi < n_visits(); ++vi) {
+        if (ppm_mine(vi)) continue;
+        const Slot& sl = S_[visits_[vi].cache_slot];
+        const size_t rows = visits_[vi].sliding ? size_t(sl.cap) : size_t(std::min(P, sl.cap)), kvb = rows * Kh * 2;
+        if (r + 2 * kvb + 2 * 3 * Kh * 4 + 2 * 3 * size_t(h_) * 4 > in.size()) throw std::runtime_error("ppm: short hand-over");
+        q_.memcpy(sl.kc, in.data() + r, kvb);
+        q_.memcpy(sl.vc, in.data() + r + kvb, kvb);
+        r += 2 * kvb;
+        q_.memcpy(sl.khist, in.data() + r, 3 * size_t(Kh) * 4); r += 3 * size_t(Kh) * 4;
+        q_.memcpy(sl.vhist, in.data() + r, 3 * size_t(Kh) * 4); r += 3 * size_t(Kh) * 4;
+        q_.memcpy(sl.ahist, in.data() + r, 3 * size_t(h_) * 4); r += 3 * size_t(h_) * 4;
+        q_.memcpy(sl.mhist, in.data() + r, 3 * size_t(h_) * 4); r += 3 * size_t(h_) * 4;
+        q_.wait();
+    }
+    if (r != in.size()) throw std::runtime_error("ppm: hand-over size");
+    std::vector<float> tp(3 * size_t(Kh));
+    for (int vi = 0; vi < n_visits(); ++vi) {
+        if (!ppm_mine(vi)) continue;
+        const Slot& sl = S_[visits_[vi].cache_slot];
+        for (float* hh : {sl.khist, sl.vhist}) {
+            q_.memcpy(hk.data(), hh, hk.size() * 4).wait();
+            for (int e = 0; e < 3; ++e) std::memcpy(tp.data() + size_t(e) * Kh, hk.data() + size_t(e) * K + size_t(kvo) * D, size_t(Kh) * 4);
+            q_.memcpy(hh, tp.data(), tp.size() * 4).wait();
+        }
+    }
+}
+
+std::vector<uint8_t> Engine::f2_ctx_pack() {
+    std::vector<uint8_t> out;
+    if (!f2_.ok) return out;
+    const size_t b = size_t(f2_.cap) * f2_.kvh * 128 * 2;
+    q_.wait();
+    for (const auto& L : f2_.Ly) {
+        const size_t o = out.size();
+        out.resize(o + 2 * b);
+        q_.memcpy(out.data() + o, L.kc, b);
+        q_.memcpy(out.data() + o + b, L.vc, b);
+    }
+    q_.wait();
+    return out;
+}
+void Engine::f2_ctx_unpack(const std::vector<uint8_t>& in) {
+    if (!f2_.ok) return;
+    const size_t b = size_t(f2_.cap) * f2_.kvh * 128 * 2;
+    if (in.size() != 2 * b * f2_.Ly.size()) throw std::runtime_error("ppm: drafter context size");
+    size_t r = 0;
+    for (const auto& L : f2_.Ly) { q_.memcpy(L.kc, in.data() + r, b); q_.memcpy(L.vc, in.data() + r + b, b); r += 2 * b; }
+    q_.wait();
+}
+
 void Engine::print_loaded() const {
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0_).count();
     std::printf("loaded %d layers, %d visits, %.2f GiB on the device in %.1f s (prompt chunk %d rows, context %d, KV cache %s%s)\n",
@@ -962,7 +1130,10 @@ void Engine::load_rest() {
     const int Q = c_.local.heads * c_.local.head_dim, K = c_.local.kv_heads * c_.local.head_dim;
     const size_t mm = size_t(mmax_), TK = size_t(c_.top_k);
     pool_ = dev_.zeros<float>(size_t(NROWS) * rs_);
-    projA_ = dev_.zeros<float>(mm * maxNA_); projB_ = dev_.zeros<float>(mm * maxNB_); projC_ = dev_.zeros<float>(mm * maxNB_);
+    {   // two cards: room for one card's projection rows too (the pipeline prompt pass, ppm)
+        const size_t na = std::max(maxNA_, world_ > 1 ? maxNAF_ : 0), nb = std::max(maxNB_, world_ > 1 ? maxNBF_ : 0);
+        projA_ = dev_.zeros<float>(mm * na); projB_ = dev_.zeros<float>(mm * nb); projC_ = dev_.zeros<float>(mm * nb);
+    }
     aout_ = dev_.zeros<float>(mm * Q); aoutb_ = dev_.zeros<uint16_t>(mm * Q);
     if (world_ > 1 && tp_ag_) { aoutF_ = dev_.zeros<float>(mm * Q); aoutFb_ = dev_.zeros<uint16_t>(mm * Q); peer16_ = dev_.zeros<uint16_t>(mm * std::max<size_t>(Q, h_)); xg16_ = dev_.zeros<uint16_t>(mm * h_); }
     xcat_ = dev_.zeros<float>(3 * mm * 2 * h_); xcatb_ = dev_.zeros<uint16_t>(3 * mm * 2 * h_);
@@ -2103,7 +2274,8 @@ void Engine::experts_prompt(const Layer& Ly, int M) {
         const int fg = Ly.fgu == PackedFormat::NVFP4 ? 0 : 1, fd = Ly.fdn == PackedFormat::NVFP4 ? 0 : 1;
         const bool es_all = grouped_d && nves_d && (fg == 0 || mxes_d) && (fd == 0 || mxes_d);
         if (!host_route && es_all && E <= 128 && NP > 0) {
-            const int ue0 = xrow_ ? 0 : e0_, ue1 = xrow_ ? E : e0_ + en_, we0 = we0_;
+            const bool alle = xrow_ || ppm_run_;   // ppm: one card's MoE (every expert is here: replicated)
+            const int ue0 = alle ? 0 : e0_, ue1 = alle ? E : e0_ + en_, we0 = we0_;
             const int* sel = sel_;
             int* gat = gather_;
             int* ppos = pairpos_;
@@ -2154,9 +2326,9 @@ void Engine::experts_prompt(const Layer& Ly, int M) {
                 uint16_t* inb = inb_;
                 const int* g = gather_;
                 const size_t total = size_t(NP) * h;
-                q_.parallel_for<InkGatherD>(sycl::range<1>(total), [=](sycl::id<1> id) {
-                    const size_t t = id[0], p = t / h, ch = t % h;
-                    inb[t] = nmb[size_t(g[p]) * h + ch];
+                q_.parallel_for<InkGatherD>(sycl::range<1>(total / 8), [=](sycl::id<1> id) {   // 8 bf16 (16 bytes) a work-item
+                    const size_t t = id[0] * 8, p = t / h, ch = t % h;
+                    *reinterpret_cast<sycl::vec<uint16_t, 8>*>(inb + t) = *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(nmb + size_t(g[p]) * h + ch);
                 });
             }
             const int Tmax = std::min<int>(int(kTbl - 768) / 2, NP / 256 + (ue1 - ue0));   // sum over experts of ceil(count / 256)
@@ -2167,7 +2339,8 @@ void Engine::experts_prompt(const Layer& Ly, int M) {
             const float gcap = c_.gate_cap, ucap = c_.up_cap;
             InkNvEsArgs ga{Ly.gu, Ly.gus, 2 * I, h, wen_ * 2 * I, inb_, proj, tiles_d, Tmax, ui_d, tbl_d_ + 128, nvlut_,
                            fuse_act_d ? act : nullptr, fuse_act_d ? gcap : 0.f, fuse_act_d ? ucap : 0.f, fg, Ly.tiled_experts};
-            ga.Tdev = troute_;
+            static const int dmode = std::getenv("INK_NVES_DMODE") ? std::atoi(std::getenv("INK_NVES_DMODE")) : 0;
+            ga.Tdev = troute_; ga.dmode = dmode;
             ink_moe_nv_esimd(q_, ga);
             if (!fuse_act_d) q_.parallel_for<InkActPD>(sycl::range<1>(size_t(NP) * I), [=](sycl::id<1> id) {
                 const size_t i = id[0];
@@ -2177,7 +2350,7 @@ void Engine::experts_prompt(const Layer& Ly, int M) {
                 act[i] = tobf((gcap * sycl::tanh(g / gcap)) * sig * (ucap * sycl::tanh(u / ucap)));
             });
             InkNvEsArgs da{Ly.dn, Ly.dns, h, I, wen_ * h, act, proj, tiles_d, Tmax, ui_d, tbl_d_ + 256, nvlut_, nullptr, 0.f, 0.f, fd, Ly.tiled_experts};
-            da.Tdev = troute_;
+            da.Tdev = troute_; da.dmode = dmode;
             ink_moe_nv_esimd(q_, da);
             experts_combine(M, mr0, mr1);
             return;
@@ -2198,15 +2371,15 @@ void Engine::experts_prompt(const Layer& Ly, int M) {
         uint16_t* inb = inb_;
         const int* g = gather_;
         const size_t total = size_t(NP) * h;
-        q_.parallel_for<InkGather>(sycl::range<1>(total), [=](sycl::id<1> id) {
-            const size_t t = id[0], p = t / h, ch = t % h;
-            inb[t] = nmb[size_t(g[p]) * h + ch];
+        q_.parallel_for<InkGather>(sycl::range<1>(total / 8), [=](sycl::id<1> id) {   // 8 bf16 (16 bytes) a work-item
+            const size_t t = id[0] * 8, p = t / h, ch = t % h;
+            *reinterpret_cast<sycl::vec<uint16_t, 8>*>(inb + t) = *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(nmb + size_t(g[p]) * h + ch);
         });
     }
     const size_t rbg = Ly.fgu == PackedFormat::NVFP4 ? h / 2 : h, sbg = Ly.fgu == PackedFormat::NVFP4 ? h / 16 : h / 32;
     const size_t rbd = Ly.fdn == PackedFormat::NVFP4 ? I / 2 : I, sbd = Ly.fdn == PackedFormat::NVFP4 ? I / 16 : I / 32;
     std::vector<int> used;
-    const int ue0 = xrow_ ? 0 : e0_, ue1 = xrow_ ? E : e0_ + en_;
+    const int ue0 = (xrow_ || ppm_run_) ? 0 : e0_, ue1 = (xrow_ || ppm_run_) ? E : e0_ + en_;
     for (int e = ue0; e < ue1; ++e) if (count[e]) used.push_back(e);
     int* ids = reinterpret_cast<int*>(elist_);   // the sel_ download above waited: no kernel still reads the list
     for (size_t u = 0; u < used.size(); ++u) {
@@ -2288,8 +2461,8 @@ void Engine::experts_combine(int M, int mr0, int mr1) {
         const float* w = wts_;
         float* yb = row(YB);
         const size_t total = size_t(M) * h;
-        const int e0 = e0_, en = en_;
-        const bool tp = world_ > 1;
+        const int e0 = ppm_run_ ? 0 : e0_, en = ppm_run_ ? c_.experts : en_;
+        const bool tp = world_ > 1 && !ppm_run_;
         if (xrow_) {   // this card's rows, every expert, rounded (= one card's combine)
             const int r0 = mr0;
             q_.parallel_for<InkCombineR>(sycl::range<1>(size_t(mr1 - mr0) * h), [=](sycl::id<1> id) {
@@ -2637,10 +2810,10 @@ int Engine::step(int token, std::vector<float>* logits_out) {
     return next;
 }
 
-int Engine::prefill(const std::vector<int>& ids, std::vector<float>* logits_out) {
+int Engine::prefill(const std::vector<int>& ids, std::vector<float>* logits_out, size_t start) {
     want_logits_ = logits_out != nullptr;
-    if (pos_ + int(ids.size()) > limit_) throw std::runtime_error("context full");
-    size_t at = 0;
+    if (pos_ + int(ids.size() - start) > limit_) throw std::runtime_error("context full");
+    size_t at = start;
     while (at < ids.size()) {
         const int M = int(std::min<size_t>(size_t(mmax_), ids.size() - at));
         q_.memcpy(tok_, ids.data() + at, size_t(M) * sizeof(int));
@@ -2661,6 +2834,9 @@ int Engine::prefill(const std::vector<int>& ids, std::vector<float>* logits_out)
 // depends on the position, so it is recorded once and replayed.
 void Engine::run(int M) {
     const int h = h_, MM = mmax_;
+    // ppm: a pipeline-stage prompt chunk on a two-card engine -- every head, one card's arithmetic, no exchanges
+    const bool ppm = ppm_run_ && M > 8;
+    const int W = ppm ? 1 : world_;
     const int* posd = pos_d_;
     float* pool = pool_;
     const size_t RS = rs_;
@@ -2717,7 +2893,7 @@ void Engine::run(int M) {
         const Layer& Ly = L_[i];
         const Slot& sl = S_[v.cache_slot];
         const auto& a = v.sliding ? c_.local : c_.full;
-        const int H = a.heads / world_, KVH = a.kv_heads / world_, D = a.head_dim, K = KVH * D, R = c_.rel_dim, Q = H * D;
+        const int H = a.heads / W, KVH = a.kv_heads / W, D = a.head_dim, K = KVH * D, R = c_.rel_dim, Q = H * D;
         if (i == c_.loop_start && v.pass == 0) { copy(HID, PRE); pre_bank = bank; }
         if (i == c_.loop_start && v.has_message) {
             copy(HID, PREV);
@@ -2775,7 +2951,7 @@ void Engine::run(int M) {
             }
             rms(nb, M);
         }
-        const int NA = Ly.NA, NB = Ly.NB, NC = Ly.NC;
+        const int NA = ppm ? Ly.NAF : Ly.NA, NB = ppm ? Ly.NBF : Ly.NB, NC = ppm ? Ly.NCF : Ly.NC;
         static const int i8m_ks = std::getenv("INK_I8M") ? std::atoi(std::getenv("INK_I8M")) : 0;   // MEASURED 11-24: 8-row FMA GEMV slower than b70::launch_fp8_smallm (33.5 -> 38.6 ms/step): opt-in
         if (i8m_ks > 0 && Ly.WpQ && M >= 2 && M <= 8 &&
             ink_es_gemv_i8m(q_, InkI8MArgs{Ly.WpQ, Ly.WpS, NA + NB + NC, h, M, row(nrm[0]), row(nrm[1]), row(nrm[2]), size_t(h), projA_, projB_, projC_,
@@ -2812,16 +2988,21 @@ void Engine::run(int M) {
                 gemvtm<0>(Ly.WpT, NA + NB + NC, h, 2, M, row(nrm[0]), row(nrm[1]), row(nrm[2]), h, projA_, NA, NA, projB_, NB, NA + NB, projC_, NC,
                           NA + NB + NC);
             else {
-                dense(Ly.Wp, NA, h, row(nrm[0]), h, xb[0], projA_, NA, M, true);
-                dense(Ly.Wp + size_t(NA) * h, NB, h, row(nrm[1]), h, xb[1], projB_, NB, M, true);
-                dense(Ly.Wp + size_t(NA + NB) * h, NC, h, row(nrm[2]), h, xb[2], projC_, NC, M, true);
+                const uint16_t* WpX = ppm ? Ly.WpF : Ly.Wp;
+                dense(WpX, NA, h, row(nrm[0]), h, xb[0], projA_, NA, M, true);
+                dense(WpX + size_t(NA) * h, NB, h, row(nrm[1]), h, xb[1], projB_, NB, M, true);
+                dense(WpX + size_t(NA + NB) * h, NC, h, row(nrm[2]), h, xb[2], projC_, NC, M, true);
             }
         }
         mark(0);
         const int oq = kOQ, orel = Q, osink = Q + H * R, og = Q + H * R + 32;
         {   // per (row, head): q/rel clip, k/v short conv + clip / value norm, cache append
             float *pA = projA_, *pB = projB_, *pC = projC_;
-            const uint16_t *qs = Ly.qs, *rsc = Ly.rs, *kw = Ly.kw, *vw = Ly.vw;
+            const uint16_t *qs = ppm ? Ly.qsB : Ly.qs, *rsc = ppm ? Ly.rsB : Ly.rs, *kw = ppm ? Ly.kwB : Ly.kw, *vw = ppm ? Ly.vwB : Ly.vw;
+            // ppm: kv heads [kvo, kvo + KVH / 2) are this card's (its TP slot), the others go to the staging rows
+            const bool pw = ppm;
+            const int kvo = rank_ * (KVH / 2), kvh2 = KVH / 2, Kh = K / 2;
+            uint16_t *kc2 = sl.kc2, *vc2 = sl.vc2;
             float *kh = sl.khist, *vh = sl.vhist;
             uint16_t *kc = sl.kc, *vc = sl.vc;
             const int cap = sl.cap;
@@ -2832,7 +3013,7 @@ void Engine::run(int M) {
             const bool sliding = v.sliding;
             const float qk_clip = c_.qk_clip, rel_clip = c_.rel_clip, cscale = v.sliding ? conv_static : conv_dyn;
             const float alpha = c_.log_alpha, lfloor = float(c_.log_floor);
-            const int taps = c_.conv, G = H + 2 * KVH, koff = Ly.koff, kfull = Ly.kfull;
+            const int taps = c_.conv, G = H + 2 * KVH, koff = ppm ? 0 : Ly.koff, kfull = Ly.kfull;
             // the rel-position bias table of the matrix-unit attention (rows >= 2), built here per (row, q head) from
             // the clipped rel values (was the InkBias launch): bias[m][j][e] = bf(sum_r rel[m][j][r] * table[r][e])
             static const bool post_bias = !std::getenv("INK_SEP_BIAS");
@@ -2935,6 +3116,10 @@ void Engine::run(int M) {
                     const float qv = am > 0.f ? sycl::rint(z * (127.f / am)) : 0.f;
                     reinterpret_cast<int8_t*>(isk ? kc : vc)[size_t(pos % cap) * K + ch] = int8_t(sycl::clamp(qv, -127.f, 127.f));
                     if (d == 0) (isk ? ksc : vsc)[size_t(kh_i) * capS + pos % cap] = sc;
+                } else if (pw) {
+                    const bool mine = kh_i >= kvo && kh_i < kvo + kvh2;
+                    const int c2 = (mine ? kh_i - kvo : (kh_i < kvo ? kh_i : kh_i - kvh2)) * D + d;
+                    (mine ? (isk ? kc : vc) : (isk ? kc2 : vc2))[size_t(pos % cap) * Kh + c2] = tobf(z);
                 } else
                     (isk ? kc : vc)[size_t(pos % cap) * K + ch] = tobf(z);
             });
@@ -3121,6 +3306,16 @@ void Engine::run(int M) {
                     for (size_t k = 0; k < h1.size(); ++k) { const double d = std::fabs(double(h1[k]) - h2[k]); if (d > md) { md = d; worst = k; } if (d > 0) ++nd; mx = std::max(mx, double(std::fabs(h1[k]))); }
                     if (ncmp++ < 60) std::printf("attcmp visit %d sliding %d M %d: max|d| %.5f (max|ref| %.3f) at row %zu col %zu, %zu of %zu differ\n", vi, int(v.sliding), M, md, mx, worst / Q, worst % Q, nd, h1.size());
                     sycl::free(o2, q_); sycl::free(b2, q_);
+                } else if (ppm) {   // each half of the kv heads from its rows: this card's slot, then the staging rows
+                    const int kvh2 = KVH / 2, kvo = rank_ * kvh2, Kh = K / 2;
+                    for (int half = 0; half < 2; ++half) {
+                        const int ks = half == 0 ? kvo : (kvo == 0 ? kvh2 : 0), j0 = ks * groups;
+                        InkAttnArgs ah{pA, NA, oq + j0 * D, orel + j0 * R, osink + j0, og + j0 * D, H / 2, groups, E, table,
+                                       half == 0 ? kc : sl.kc2, half == 0 ? vc : sl.vc2, cap, Kh, win, scale, aout + size_t(j0) * D,
+                                       aoutb + size_t(j0) * D, Q, posd, M, bs + size_t(j0) * E};
+                        ah.Hb = H;
+                        ink_attn_esimd(q_, ah);
+                    }
                 } else if (att_es && D == 128 && (cap % 16 == 0 || !v.sliding)) {
                     InkAttnArgs aa{pA, NA, oq, orel, osink, og, H, groups, E, table, kc, vc, cap, K, win, scale, aout, aoutb, Q, posd, M, bs};
                     if (k8) { aa.ks = ks8; aa.vs = vs8; aa.capS = capS; aa.vz = vz8; }   // int8 cache: the key-split kernel reads it
@@ -3304,8 +3499,10 @@ void Engine::run(int M) {
             }
         }
         mark(2);
-        const bool ag_att = world_ > 1 && M > 8 && tp_ag_ && Ly.WoF;
-        if (ag_att) {
+        const bool ag_att = W > 1 && M > 8 && tp_ag_ && Ly.WoF;
+        if (ppm) {   // every head's output here: the full Wo, one card's arithmetic
+            dense(Ly.WoF, h, Q, aout_, size_t(Q), aoutb_, row(Z), h, M, false);
+        } else if (ag_att) {
             // prompt rows: exchange the heads' bf16 outputs (exact: aout is bf16-rounded), both cards run the full Wo
             xchg_bytes(aoutb_, size_t(M) * Q * 2, peer16_, size_t(M) * Q * 2);
             const uint16_t *mine = aoutb_, *theirs = peer16_;
@@ -3320,7 +3517,7 @@ void Engine::run(int M) {
                 af[t] = bfw(v);
             });
             dense(Ly.WoF, h, 2 * Q, aoutF_, size_t(2 * Q), aoutFb_, row(Z), h, M, false);
-        } else if (world_ > 1) {
+        } else if (W > 1) {
             if (M == 1 && Ly.WoQ) gemvt8<1>(Ly.WoQ, Ly.WoS, h, Q, 8, aout_, row(Z), h, nullptr, nullptr, h, nullptr, nullptr);
             else if (M == 1) gemvt<1>(Ly.WoT, h, Q, 8, aout_, row(Z), h, nullptr, nullptr, h, nullptr, nullptr);
             else if (M <= 8 && i8m_ks > 0 && Ly.WoQ &&
@@ -3624,7 +3821,7 @@ void Engine::run(int M) {
         // MoE rows split between the cards only for long chunks: a card then reads nearly every expert (twice the
         // weight bytes of the expert split), which pays only when the fp32 partial exchange is the larger cost
         static const int ag_moe_min = std::getenv("INK_AG_MOE_MIN") ? std::atoi(std::getenv("INK_AG_MOE_MIN")) : 384;
-        const bool ag_moe = world_ > 1 && M > 8 && M >= ag_moe_min && tp_ag_ && rep_;
+        const bool ag_moe = W > 1 && M > 8 && M >= ag_moe_min && tp_ag_ && rep_;
         if (M == 1) experts_decode(Ly);
         else if (M <= 8) experts_small(Ly, M);
         else {
@@ -3642,7 +3839,7 @@ void Engine::run(int M) {
             xchg_bytes(xg16_, size_t(r1 - r0) * h * 2, peer16_, size_t(p1 - p0) * h * 2);
             const uint16_t* in16 = peer16_;
             q_.parallel_for<InkAgFrom16>(sycl::range<1>(size_t(p1 - p0) * h), [=](sycl::id<1> id) { yb[size_t(p0) * h + id[0]] = bfw(in16[id[0]]); });
-        } else if (world_ > 1) {
+        } else if (W > 1) {
             if (M == 1) {   // this card's experts' weighted sum (others' slots hold zeros), unrounded
                 const float* dbuf = dbuf_;
                 const float* wts = wts_;
@@ -3668,7 +3865,7 @@ void Engine::run(int M) {
             const float* wts = wts_;
             const int TK = c_.top_k, taps = c_.conv;
             const float cs = conv_static;
-            const bool tp = world_ > 1;
+            const bool tp = W > 1;
             static const bool fold_hv3 = !std::getenv("INK_SEP_HISTV");
             float* vbY = fold_hv3 && M > 1 && verify_ && !std::getenv("INK_HV_NOY") ? vbuf_ + (size_t(v.cache_slot) * 4 + 3) * 8 * size_t(h) : nullptr;
             const float* py = peer_in_;   // two cards: the peer's partial of row(YB), added here (exchange add folded)
@@ -3728,8 +3925,16 @@ void Engine::run(int M) {
         }
         mark(6);
     }
-    if (!pp_last()) {   // a pipeline stage before the last: hand over the state, advance the position
-        pp_out_ = PPState{bank, pre_bank, prev_bank, next_bank};
+    if (ppm && pp_last() && ppm_taps_) {   // the drafter's TAP3: the output mix + norm of every row (no logits)
+        MixBatch mb{};
+        mb.j[0] = job(bank, HID, oquery_, X0); mb.count = 1;
+        mix(mb, M, 0);
+        NormBatch nb{}; nb.j[0] = NormJob{X0, fnorm_, N0, nullptr}; nb.count = 1;
+        rms(nb, M, 0);
+        copy(N0, TAP3);
+    }
+    if (!pp_last() || ppm) {   // a pipeline stage before the last (or a ppm chunk: no head): hand over the state, advance
+        pp_out_ = PPState{bank, pre_bank, prev_bank, next_bank, ppm_taps_};
         int* pd = pos_d_;
         q_.single_task<InkPosP>([=]() { *pd += M; });
         return;
@@ -4041,8 +4246,103 @@ int serve_main(int argc, char** argv) {
     };
     on_ranks([&](int r) { eng[r] = std::make_unique<Engine>(qs[r], model, ctx, chunk, r, cards, cards > 1 ? &tpx : nullptr, true); });
     on_ranks([&](int r) { eng[r]->load_drafter(model); });
+    // two cards + DFlash2: the pipeline prompt pass (ppm, Engine::load_ppm); INK_PP_PREFILL=0 = the TP prompt pass.
+    // Split: card 0 visits [0, S); MEASURED 11-24 (pipeline test mode): S = 25 of 48 was the fastest
+    const bool ppm_want = cards == 2 && !(std::getenv("INK_PP_PREFILL") && std::string(std::getenv("INK_PP_PREFILL")) == "0") &&
+                          eng[0]->df2() && eng[1]->df2();
+    if (ppm_want) {
+        const int S = std::getenv("INK_PP_SPLIT") ? std::atoi(std::getenv("INK_PP_SPLIT")) : eng[0]->n_visits() / 2 + 1;
+        on_ranks([&](int r) { eng[r]->load_ppm(S); });
+    }
     plan_memory(eng, cards, devs, ctx_max, ctx);   // sets ctx; loads the experts and the context buffers
     if (cards > 1) for (int r = 0; r < 2; ++r) eng[r]->use_graph = false;
+    const bool ppm = cards == 2 && eng[0]->ppm_on() && eng[1]->ppm_on();
+    if (cards == 2) std::printf("prompt pass: %s\n", ppm ? "pipeline (card 0 / card 1 halves of the visits), then the TP layout" : "tensor parallel");
+    // the pipeline's hand-over: two pinned host slots of a chunk's crossing rows, card 0 -> card 1
+    struct PpmChan {
+        std::mutex mu; std::condition_variable cv;
+        uint16_t* slot[2] = {nullptr, nullptr};
+        int ready[2] = {-1, -1}; bool busy[2] = {false, false};
+        Engine::PPState st[2];
+        std::vector<uint8_t> pack[2], f2pack;
+    } ppc;
+    std::barrier<> ppm_bar(cards);
+    if (ppm) {
+        const size_t el = size_t(3 + 16 + 2) * chunk * eng[0]->config().hidden;   // crossing rows + TAP0 / TAP1
+        for (int k = 0; k < 2; ++k) {
+            ppc.slot[k] = sycl::malloc_host<uint16_t>(el, qs[0]);
+            if (!ppc.slot[k]) throw std::runtime_error("ppm: pinned slots");
+        }
+    }
+    // the pipeline part of a prompt: ids [0, P) in chunks (the last one may be short), both cards' threads; the chunks
+    // within the drafter's reach of the end (its 2,048-position context) carry the taps (card 1 commits the drafter);
+    // then the kv halves and histories change cards and card 1's drafter context goes to card 0
+    auto ppm_prefill = [&](int r, const std::vector<int>& ids, int P) {
+        Engine& E = *eng[r];
+        // a short first chunk starts card 1 sooner (it waits for card 0's first chunk); INK_PPM_FIRST rows (1024)
+        static const int first = std::getenv("INK_PPM_FIRST") ? std::atoi(std::getenv("INK_PPM_FIRST")) : 1024;
+        std::vector<std::pair<int, int>> ch;
+        int at = 0;
+        if (first > 8 && first < chunk && P > chunk) { ch.push_back({0, first}); at = first; }
+        for (; at < P; at += chunk) ch.push_back({at, std::min(chunk, P - at)});
+        if (ch.size() > 1 && ch.back().second <= 8) { ch[ch.size() - 2].second += ch.back().second; ch.pop_back(); }
+        const int reach = P - 2048;
+        // INK_PPM_TIME=1: per card, host wall ms of compute (chunk + its sync), hand-over and waiting
+        static const bool tm = std::getenv("INK_PPM_TIME") != nullptr;
+        double t_run = 0, t_x = 0, t_wait = 0, t_fin = 0;
+        auto tic = [] { return std::chrono::steady_clock::now(); };
+        auto ms = [](std::chrono::steady_clock::time_point a) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count(); };
+        const auto t00 = tic();
+        E.ppm_stage(true);
+        if (r == 0) {
+            for (size_t k = 0; k < ch.size(); ++k) {
+                const int sidx = int(k % 2);
+                const bool taps = ch[k].first + ch[k].second > reach;
+                auto a = tic();
+                E.ppm_chunk(ids.data() + ch[k].first, ch[k].second, taps);
+                if (tm) { E.sync_all(); t_run += ms(a); }
+                a = tic();
+                { std::unique_lock<std::mutex> l(ppc.mu); ppc.cv.wait(l, [&] { return !ppc.busy[sidx]; }); }
+                t_wait += ms(a); a = tic();
+                E.pp_export(ppc.slot[sidx], ch[k].second);
+                t_x += ms(a);
+                { std::lock_guard<std::mutex> l(ppc.mu); ppc.st[sidx] = E.pp_out_; ppc.busy[sidx] = true; ppc.ready[sidx] = int(k); }
+                ppc.cv.notify_all();
+                g_tp_progress = now_ms();
+            }
+        } else {
+            for (size_t k = 0; k < ch.size(); ++k) {
+                const int sidx = int(k % 2);
+                Engine::PPState st;
+                auto a = tic();
+                { std::unique_lock<std::mutex> l(ppc.mu); ppc.cv.wait(l, [&] { return ppc.ready[sidx] == int(k); }); st = ppc.st[sidx]; }
+                t_wait += ms(a); a = tic();
+                E.pp_import(ppc.slot[sidx], ch[k].second, st);
+                E.sync_all();
+                t_x += ms(a);
+                { std::lock_guard<std::mutex> l(ppc.mu); ppc.ready[sidx] = -1; ppc.busy[sidx] = false; }
+                ppc.cv.notify_all();
+                a = tic();
+                E.ppm_chunk(ids.data() + ch[k].first, ch[k].second, st.taps);
+                if (tm) { E.sync_all(); t_run += ms(a); }
+                g_tp_progress = now_ms();
+            }
+        }
+        E.ppm_stage(false);
+        E.sync_all();
+        const double t_loop = ms(t00);
+        auto af = tic();
+        ppc.pack[r] = E.ppm_pack(P);
+        if (r == 1) ppc.f2pack = E.f2_ctx_pack();
+        ppm_bar.arrive_and_wait();
+        E.ppm_unpack(ppc.pack[1 - r], P);
+        if (r == 0) E.f2_ctx_unpack(ppc.f2pack);
+        ppm_bar.arrive_and_wait();
+        t_fin = ms(af);
+        if (tm) std::printf("ppm card %d: %d ids, %zu chunks, loop %.0f ms (compute %.0f, hand-over %.0f, wait %.0f), kv hand-over %.0f ms\n",
+                            r, P, ch.size(), t_loop, t_run, t_x, t_wait, t_fin);
+        g_tp_progress = now_ms();
+    };
     g_tp_progress = now_ms();
     std::thread([&] {   // a request that makes no progress for 120 s ends the process (idle waits do not count)
         for (;;) {
@@ -4061,7 +4361,16 @@ int serve_main(int argc, char** argv) {
         Engine::Samp sp{R.temp, R.top_p, R.top_k};
         const bool sampled = R.temp > 0.f;
         E.reset();
-        int t = E.prefill(R.ids);
+        // ppm: every id but the last through the pipeline (a last short chunk of <= 8 rows goes to the TP pass with the
+        // last id: the pipeline runs prompt rows only); the TP pass makes the first token's logits
+        const int nids = int(R.ids.size());
+        int P = ppm && nids > 2048 ? nids - 1 : 0;
+        if (P % chunk && P % chunk <= 8) P -= P % chunk;
+        int t;
+        if (P > 0) {
+            ppm_prefill(r, R.ids, P);
+            t = E.prefill(R.ids, nullptr, size_t(P));
+        } else t = E.prefill(R.ids);
         if (sampled) t = E.sample_last(sp, rng);
         const double pms = ms_since(t0);
         g_tp_progress = now_ms();
