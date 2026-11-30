@@ -11,6 +11,7 @@
 #include <sycl/ext/oneapi/bfloat16.hpp>
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
 #include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include "b70/formats.hpp"
 #include "inkling2_expert_tile.hpp"
 
@@ -879,7 +880,7 @@ bool ink_es_gemv_i8(sycl::queue& q, const InkI8Args& a, int ks) {
 // per 32 K from 1 KB SLM block loads.  Decode: byte -> E2M1 bf16 pair through the 1 KB table, x the E4M3 scale of its
 // 16-K half (exact), x outer, RNE to bf16 = Inkling's exact weight bf16((e2m1*sc)*outer).  out fp32 [rows][Ne].
 // ---------------------------------------------------------------------------------------------------------------
-namespace { template <int F, int EPI, bool Tiled, int TN, int RBH> class InkMoeNvEs; }
+namespace { template <int F, int EPI, bool Tiled, int TN, int RBH, bool SPB> class InkMoeNvEs; }
 struct InkNvEsArgs {
     const uint8_t* pay; const uint8_t* scl; int Ne, K, rows_total;   // rows_total = local experts x Ne
     const uint16_t* A; float* out;
@@ -895,10 +896,12 @@ struct InkNvEsArgs {
                                  // combine rounds every expert output to bf16 first: same values, half the bytes)
     int rows_tile = 256;         // rows of a tile (the tiles list's row blocks): 256, or 512 = each thread 64 rows (two
                                  // 32-row halves share one decoded weight tile: half the decode work a row, same sums)
+    bool pfa = false;            // prefetch the next 128-K step's A rows into L1 (INK_NVES_PFA, set in ink_moe_nv_esimd)
 };
 // TN = n-threads a work-group (each 32 columns): a tile's A rows are read from L2 once per work-group, so a wider
 // work-group (TN 4: 128 columns, 32 threads) halves the A traffic of TN 2 (64 columns, 16 threads).
-template <int F, int EPI, bool Tiled = false, int TN = 2, int RBH = 1>
+// SPB: three decoded-B buffers and a split barrier a step (decode of the next step beside the other threads' DPAS)
+template <int F, int EPI, bool Tiled = false, int TN = 2, int RBH = 1, bool SPB = false>
 static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
     static_assert(!Tiled || F == 0);
     constexpr int MC2E = 256 * RBH, MT = 32 * RBH, TMT = MC2E / MT, TNT = TN, TPW = TMT * TNT;
@@ -910,12 +913,12 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
     const int nG = g.Ne / (32 * TNT);
     return q.submit([&](sycl::handler& h) {
         const InkNvEsArgs a = g;
-        h.parallel_for<InkMoeNvEs<F, EPI, Tiled, TN, RBH>>(sycl::nd_range<1>(size_t(a.T) * nG * TPW, TPW), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        h.parallel_for<InkMoeNvEs<F, EPI, Tiled, TN, RBH, SPB>>(sycl::nd_range<1>(size_t(a.T) * nG * TPW, TPW), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
             namespace es = sycl::ext::intel::esimd;
             namespace xmx = sycl::ext::intel::esimd::xmx;
             using bfx = sycl::ext::oneapi::bfloat16;
             constexpr auto PFH = sycl::ext::oneapi::experimental::properties{es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>};
-            es::slm_init<1024 + 2 * STEP>();
+            es::slm_init<1024 + (SPB ? 3 : 2) * STEP>();
             const int lid = int(it.get_local_id(0));
             const int grp = int(it.get_group(0));
             const int t = grp / nG, ng = grp % nG;
@@ -969,9 +972,11 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
                 }
             };
             const bool dm1 = F == 0 && a.dmode == 1, dskip = a.dmode == 2;
+            const bool hwcvt = a.dmode == 0;   // INK_NVES_DMODE=3: the bit-formula rounding (old)
+            const bool pfa = a.pfa;   // prefetch the next step's A rows
             auto decode = [&](int st) SYCL_ESIMD_FUNCTION {
                 if (dskip) return;
-                const unsigned base = 1024u + unsigned(st & 1) * STEP;
+                const unsigned base = 1024u + unsigned(SPB ? st % 3 : st & 1) * STEP;
 #pragma unroll
                 for (int i = 0; i < NC; ++i) {
                     const int cidx = lid + i * TPW, mxc = cidx / CG, cg = cidx % CG;
@@ -1014,66 +1019,102 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
                             es::simd<uint32_t, 16> addr = j == 0 ? ((wx << 2) & 0x3FCu) : ((wx >> (8 * j - 2)) & 0x3FCu);
                             es::simd<uint32_t, 16> p = es::slm_gather<uint32_t, 16>(addr);
                             es::simd<uint32_t, 16> lo = p << 16, hi = p & 0xFFFF0000u;
-                            es::simd<uint32_t, 16> lu, hu;
                             if (dm1) {   // E2M1 x E4M3 has <= 6 significant bits: exact in bf16, truncation is the value
                                 es::simd<float, 16> lof = lo.template bit_cast_view<float>().read() * s16;
                                 es::simd<float, 16> hif = hi.template bit_cast_view<float>().read() * s16;
-                                lu = lof.template bit_cast_view<uint32_t>().read() >> 16;
-                                hu = hif.template bit_cast_view<uint32_t>().read() & 0xFFFF0000u;
+                                const es::simd<uint32_t, 16> lu = lof.template bit_cast_view<uint32_t>().read() >> 16;
+                                const es::simd<uint32_t, 16> hu = hif.template bit_cast_view<uint32_t>().read() & 0xFFFF0000u;
+                                vb.template select<16, 1>((hk * 8 + kp) * 16) = hu | lu;
+                            } else if (hwcvt) {
+                                // the hardware's fp32 -> bf16 conversion (round to nearest even = the bit formula below
+                                // for these finite values), lo / hi interleaved = the word's low / high half
+                                es::simd<float, 32> f;
+                                f.template select<16, 2>(0) = (lo.template bit_cast_view<float>().read() * s16) * o;
+                                f.template select<16, 2>(1) = (hi.template bit_cast_view<float>().read() * s16) * o;
+                                es::simd<bfx, 32> bb(f);
+                                vb.template select<16, 1>((hk * 8 + kp) * 16) = bb.template bit_cast_view<uint32_t>().read();
                             } else {
                                 es::simd<float, 16> lof = (lo.template bit_cast_view<float>().read() * s16) * o;
                                 es::simd<float, 16> hif = (hi.template bit_cast_view<float>().read() * s16) * o;
-                                lu = lof.template bit_cast_view<uint32_t>().read();
-                                hu = hif.template bit_cast_view<uint32_t>().read();
+                                es::simd<uint32_t, 16> lu = lof.template bit_cast_view<uint32_t>().read();
+                                es::simd<uint32_t, 16> hu = hif.template bit_cast_view<uint32_t>().read();
                                 lu = (lu + 0x7FFFu + ((lu >> 16) & 1u)) >> 16;
                                 hu = (hu + 0x7FFFu + ((hu >> 16) & 1u)) & 0xFFFF0000u;
+                                vb.template select<16, 1>((hk * 8 + kp) * 16) = hu | lu;
                             }
-                            vb.template select<16, 1>((hk * 8 + kp) * 16) = hu | lu;
                         }
                     }
                     es::slm_block_store<uint32_t, 256>(base + unsigned((mxc * CG + cg) * 2) * 512u, vb);
+                }
+            };
+            // one 128-K step's DPAS of this thread's rows from decoded buffer `buf`
+            auto dpas_step = [&](int s, int buf) SYCL_ESIMD_FUNCTION {
+                const unsigned base = 1024u + unsigned(buf) * STEP;
+                if (pfa && s + 1 < a.K / 128) {   // the next step's A rows into L1 (urakozz's PF_A): 64-byte x 32-row blocks
+#pragma unroll
+                    for (int hb = 0; hb < RBH; ++hb) {
+                        if (hb > 0 && nrb <= 4 * hb) continue;
+#pragma unroll
+                        for (int kq = 0; kq < 4; ++kq)
+                            es::prefetch_2d<bfx, 32, 32, 1>(Ae, AW, AH, AW, (s + 1) * 128 + 32 * kq, m0 + 32 * hb, PFH);
+                    }
+                }
+#pragma unroll 1
+                for (int mx = 0; mx < 4; ++mx) {
+                    const int kk = s * 128 + 32 * mx;
+#pragma unroll
+                    for (int hb = 0; hb < RBH; ++hb) {
+                        if (hb > 0 && nrb <= 4 * hb) continue;   // no rows in this 32-row half
+                        es::simd<bfx, 1024> av = es::load_2d<bfx, 16, 32, 2>(Ae, AW, AH, AW, kk, m0 + 32 * hb);
+#pragma unroll
+                        for (int hh = 0; hh < 2; ++hh) {
+                            es::simd<uint32_t, 256> vb = es::slm_block_load<uint32_t, 256>(base + unsigned((mx * CG + tj * 2 + hh) * 2) * 512u);
+                            const es::simd<bfx, 256> b0 = vb.template select<128, 1>(0).template bit_cast_view<bfx>().read();
+                            const es::simd<bfx, 256> b1 = vb.template select<128, 1>(128).template bit_cast_view<bfx>().read();
+#pragma unroll
+                            for (int rb = 0; rb < 4; ++rb) {
+                                if (4 * hb + rb < nrb) {
+                                    const int ab = ((4 * hb + rb) * 2 + hh) * 128;
+                                    const es::simd<bfx, 128> a0 = av.template select<128, 1>(rb * 128);
+                                    const es::simd<bfx, 128> a1 = av.template select<128, 1>(512 + rb * 128);
+                                    es::simd<float, 128> c = acc.template select<128, 1>(ab);
+                                    c = xmx::dpas<8, 8, float, float, bfx, bfx>(c, b0, a0);
+                                    c = xmx::dpas<8, 8, float, float, bfx, bfx>(c, b1, a1);
+                                    acc.template select<128, 1>(ab) = c;
+                                }
+                            }
+                        }
+                    }
                 }
             };
             fetch(0);
             decode(0);
             if (nsteps > 1) fetch(1);
             es::barrier();
-            for (int s = 0; s < nsteps; ++s) {
-                if (active) {
-                    const unsigned base = 1024u + unsigned(s & 1) * STEP;
-#pragma unroll 1
-                    for (int mx = 0; mx < 4; ++mx) {
-                        const int kk = s * 128 + 32 * mx;
-#pragma unroll
-                        for (int hb = 0; hb < RBH; ++hb) {
-                            if (hb > 0 && nrb <= 4 * hb) continue;   // no rows in this 32-row half
-                            es::simd<bfx, 1024> av = es::load_2d<bfx, 16, 32, 2>(Ae, AW, AH, AW, kk, m0 + 32 * hb);
-#pragma unroll
-                            for (int hh = 0; hh < 2; ++hh) {
-                                es::simd<uint32_t, 256> vb = es::slm_block_load<uint32_t, 256>(base + unsigned((mx * CG + tj * 2 + hh) * 2) * 512u);
-                                const es::simd<bfx, 256> b0 = vb.template select<128, 1>(0).template bit_cast_view<bfx>().read();
-                                const es::simd<bfx, 256> b1 = vb.template select<128, 1>(128).template bit_cast_view<bfx>().read();
-#pragma unroll
-                                for (int rb = 0; rb < 4; ++rb) {
-                                    if (4 * hb + rb < nrb) {
-                                        const int ab = ((4 * hb + rb) * 2 + hh) * 128;
-                                        const es::simd<bfx, 128> a0 = av.template select<128, 1>(rb * 128);
-                                        const es::simd<bfx, 128> a1 = av.template select<128, 1>(512 + rb * 128);
-                                        es::simd<float, 128> c = acc.template select<128, 1>(ab);
-                                        c = xmx::dpas<8, 8, float, float, bfx, bfx>(c, b0, a0);
-                                        c = xmx::dpas<8, 8, float, float, bfx, bfx>(c, b1, a1);
-                                        acc.template select<128, 1>(ab) = c;
-                                    }
-                                }
-                            }
-                        }
+            if constexpr (SPB) {
+                // three decoded buffers and a split barrier (urakozz's pf_moe_q4gemm MS > 1 scheme): decode step s + 1,
+                // signal, DPAS step s, wait -- a thread's DPAS runs beside the others' decode.  Buffer (s + 1) % 3 was
+                // last read by step s - 2's DPAS, which every thread finished before signalling at s - 1 (seen by the
+                // wait at s - 1); step s's buffer was written before every thread's signal at s - 1.
+                namespace esx = sycl::ext::intel::experimental::esimd;
+                for (int s = 0; s < nsteps; ++s) {
+                    if (s + 1 < nsteps) {
+                        decode(s + 1);
+                        if (s + 2 < nsteps) fetch(s + 2);
                     }
+                    esx::split_barrier<esx::split_barrier_action::signal>();
+                    if (active) dpas_step(s, s % 3);
+                    esx::split_barrier<esx::split_barrier_action::wait>();
                 }
-                if (s + 1 < nsteps) {
-                    decode(s + 1);
-                    if (s + 2 < nsteps) fetch(s + 2);
+            } else {
+                for (int s = 0; s < nsteps; ++s) {
+                    if (active) dpas_step(s, s & 1);
+                    if (s + 1 < nsteps) {
+                        decode(s + 1);
+                        if (s + 2 < nsteps) fetch(s + 2);
+                    }
+                    es::barrier();
                 }
-                es::barrier();
             }
             if (!active) return;
             if (dm1) acc *= o;   // the expert's outer scale on the fp32 sum
@@ -1135,7 +1176,10 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
         });
     });
 }
-sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g) {
+sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g0) {
+    static const int pfa_env = std::getenv("INK_NVES_PFA") ? std::atoi(std::getenv("INK_NVES_PFA")) : 0;   // MEASURED 11-30: slower (4,178 -> 3,978 at 4K)
+    InkNvEsArgs g = g0;
+    g.pfa = pfa_env == 1;
     // INK_NVES_TN = n-threads a work-group, 2 (64 columns) or 4 (128 columns); Ne must split into 32 x TN columns
     static const int tn_env = std::getenv("INK_NVES_TN") ? std::atoi(std::getenv("INK_NVES_TN")) : 2;
     const bool wide = tn_env == 4 && g.Ne % 128 == 0 && g.rows_tile == 256;   // the 256-row kernels read 256-row tiles only
@@ -1151,6 +1195,14 @@ sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g) {
         if (g.tiled) return g.act ? ink_moe_nv_es_impl<0, 1, true, 4, 2>(q, g) : ink_moe_nv_es_impl<0, 0, true, 4, 2>(q, g);
         if (g.fmt == 1) return g.act ? ink_moe_nv_es_impl<1, 1, false, 4, 2>(q, g) : ink_moe_nv_es_impl<1, 0, false, 4, 2>(q, g);
         return g.act ? ink_moe_nv_es_impl<0, 1, false, 4, 2>(q, g) : ink_moe_nv_es_impl<0, 0, false, 4, 2>(q, g);
+    }
+    // INK_NVES_SB=1: split-barrier pipeline -- MEASURED 11-30: +1% one B70 and the 58K document answer CHANGED (the sums
+    // should be the same bits: a buffer hazard somewhere), so opt-in for study only
+    static const bool sb = std::getenv("INK_NVES_SB") && std::atoi(std::getenv("INK_NVES_SB")) == 1;
+    if (g.rows_tile == 512 && sb) {
+        if (g.tiled) return g.act ? ink_moe_nv_es_impl<0, 1, true, 2, 2, true>(q, g) : ink_moe_nv_es_impl<0, 0, true, 2, 2, true>(q, g);
+        if (g.fmt == 1) return g.act ? ink_moe_nv_es_impl<1, 1, false, 2, 2, true>(q, g) : ink_moe_nv_es_impl<1, 0, false, 2, 2, true>(q, g);
+        return g.act ? ink_moe_nv_es_impl<0, 1, false, 2, 2, true>(q, g) : ink_moe_nv_es_impl<0, 0, false, 2, 2, true>(q, g);
     }
     if (g.rows_tile == 512) {   // 512-row tiles: each thread 64 rows (two 32-row halves on one decoded weight tile)
         if (g.tiled) return g.act ? ink_moe_nv_es_impl<0, 1, true, 2, 2>(q, g) : ink_moe_nv_es_impl<0, 0, true, 2, 2>(q, g);

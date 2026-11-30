@@ -123,6 +123,7 @@ struct InkNvEsArgs {
     int dmode = 0;
     uint16_t* outb = nullptr;
     int rows_tile = 256;
+    bool pfa = false;
 };
 sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g);
 struct InkSmArgs {
