@@ -44,8 +44,8 @@ Measured on the Tower (2026-11-30, greedy):
 | 24 GB plan, int8 cache, 48,128 context: pass key at 10% and 90% of a 45,645-token prompt | found both |
 | 24 GB plan, `INK_CTX=131072 INK_HOST_EXPERTS=auto` -> int8 + 2 expert layers (1.96 GiB) in RAM: pass key at 50% of 129,645 tokens | found; prompt 94 s |
 | decode cost of those 2 layers in RAM (short code answer, gpu0 on PCIe 4.0 x8) | 75 -> 23 tok/s |
-DSpark's own cache grows with the context (4 KiB a token) and DFlash2's does not, so on a small card DFlash2 (put
-`Inkling-2-Mini-DFlash2` next to the model, without `INK_NO_I8V=1`) leaves more room for context.
+On a 24 GB card keep the issue's `INK_NO_I8V=1` (DSpark drafter): the default int8 copies plus the DFlash2 drafter
+take 10.67 GiB on one card against 7.55 GiB with `INK_NO_I8V=1` + DSpark, which leaves no room for the experts.
 
 ## v1.10.17 Inkling 2 Mini prompt speed
 
