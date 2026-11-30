@@ -10,10 +10,13 @@ if [ "$cmd" = start ]; then
   D0=$(readlink -f /dev/dri/by-path/pci-0000:03:00.0-render); DEV="--device $D0:/dev/dri/renderD128"
   if [ "$CARDS" = 2 ]; then D1=$(readlink -f /dev/dri/by-path/pci-0000:07:00.0-render); DEV="$DEV --device $D1:/dev/dri/renderD129"; fi
   ENVS=""; for kv in "$@"; do ENVS="$ENVS -e $kv"; done
+  # IMAGE=<tag>: that image as built; default: v1.10.17 + this branch's dev bins and launcher
+  if [ -n "${IMAGE:-}" ]; then IMG=$IMAGE; MOUNTS=""
+  else IMG=grimoire-b70:v1.10.17; MOUNTS="-v $X/inkdir:/grimoire/inkling:ro -v $X/src/tools/grimoire_inkling.sh:/usr/local/bin/grimoire-inkling:ro"; fi
   dmesg | grep -c "0000:0[37]" > $X/logs/$NAME.dmesg0
   docker run -d --name $NAME --stop-timeout 120 $DEV -p 127.0.0.1:$PORT:6911 \
-    -v /mnt/storage/Models:/models:ro -v $X/inkdir:/grimoire/inkling:ro -v $X/src/tools/grimoire_inkling.sh:/usr/local/bin/grimoire-inkling:ro \
-    -e INK_MODEL=/models/Inkling-2-Mini-Uncensored -e INK_CARDS=$CARDS $ENVS --entrypoint grimoire-inkling grimoire-b70:v1.10.17 > /dev/null || exit 1
+    -v /mnt/storage/Models:/models:ro $MOUNTS \
+    -e INK_MODEL=/models/Inkling-2-Mini-Uncensored -e INK_CARDS=$CARDS $ENVS --entrypoint grimoire-inkling $IMG > /dev/null || exit 1
   t=0
   until curl -s -m 2 http://127.0.0.1:$PORT/v1/models > /dev/null; do
     sleep 3; t=$((t+3))
