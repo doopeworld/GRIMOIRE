@@ -5,7 +5,7 @@ ap.add_argument("port", type=int); ap.add_argument("question")
 ap.add_argument("--file"); ap.add_argument("--chars", type=int, default=0)
 ap.add_argument("--filler", type=int, default=0, help="passkey test: this many filler sentences")
 ap.add_argument("--pos", type=float, default=0.5); ap.add_argument("--key", default="")
-ap.add_argument("--max", type=int, default=200); ap.add_argument("--effort", default="none")
+ap.add_argument("--max", type=int, default=200); ap.add_argument("--effort", default="none"); ap.add_argument("--dump")
 A = ap.parse_args()
 ctx = ""
 if A.file:
@@ -37,6 +37,7 @@ try:
 except urllib.error.HTTPError as e:
     print("HTTP", e.code, e.read().decode()[:600]); sys.exit(1)
 t1 = time.time()
+if A.dump: open(A.dump, "w").write("REASONING:\n" + "".join(reas) + "\n\nANSWER:\n" + "".join(out) + "\n")
 print("ANSWER:", "".join(out).strip()[:1500])
 if "".join(reas).strip(): print("REASONING:", "".join(reas).strip()[:400])
 print("chars %d, first token %.1f s, then %d chunks in %.1f s, usage %s" % (len(msg), (first or t1) - t0, n, t1 - (first or t1), usage))

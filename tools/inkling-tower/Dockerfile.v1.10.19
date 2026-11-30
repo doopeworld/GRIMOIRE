@@ -1,0 +1,8 @@
+# GRIMOIRE v1.10.19 = v1.10.18 + the k8v4 KV cache for Inkling 2 Mini (int8 K, 4-bit V, Wrapzii's K8/V4),
+# INK_KV=auto now tries bf16 -> int8 -> k8v4.  Arc Pro B70 (G31) + B60 / B580 (G21).
+FROM grimoire-b70:v1.10.18
+COPY --chmod=0755 rel/inkling2_gpu rel/libink_moe.so /grimoire/inkling/
+COPY --chmod=0755 src/tools/grimoire_inkling.sh /usr/local/bin/grimoire-inkling
+LABEL org.opencontainers.image.version=v1.10.19 \
+      org.grimoire.branch=issue25-long-context \
+      org.grimoire.targets=intel_gpu_bmg_g31,intel_gpu_bmg_g21
