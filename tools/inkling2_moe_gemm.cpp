@@ -12,6 +12,7 @@
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
 #include <sycl/ext/intel/esimd.hpp>
 #include "b70/formats.hpp"
+#include "inkling2_expert_tile.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -480,12 +481,13 @@ SYCL_ESIMD_FUNCTION inline void nv_e2m1_split(es2::simd<uint8_t, N> b, es2::simd
     lo = lh;
     hi = hh;
 }
-SYCL_ESIMD_FUNCTION inline es2::simd<float, 8> nv_e4m3x8(es2::simd<uint8_t, 8> sb) {
-    es2::simd<uint32_t, 8> b = sb;
-    const es2::simd<uint32_t, 8> e = (b >> 3) & 15u, m = b & 7u, s = (b & 0x80u) << 24;
-    es2::simd<uint32_t, 8> bits = s | ((e + 120u) << 23) | (m << 20);
-    es2::simd<float, 8> v = bits.template bit_cast_view<float>().read();
-    es2::simd<float, 8> sub = es2::simd<float, 8>(m) * (1.f / 512.f);
+template <int N>
+SYCL_ESIMD_FUNCTION inline es2::simd<float, N> nv_e4m3(es2::simd<uint8_t, N> sb) {
+    es2::simd<uint32_t, N> b = sb;
+    const es2::simd<uint32_t, N> e = (b >> 3) & 15u, m = b & 7u, s = (b & 0x80u) << 24;
+    es2::simd<uint32_t, N> bits = s | ((e + 120u) << 23) | (m << 20);
+    es2::simd<float, N> v = bits.template bit_cast_view<float>().read();
+    es2::simd<float, N> sub = es2::simd<float, N>(m) * (1.f / 512.f);
     sub.merge(-sub, s != 0u);
     v.merge(sub, e == 0u);
     return v;
@@ -498,7 +500,7 @@ SYCL_ESIMD_FUNCTION inline void nv4_row_step(const uint8_t* prow, const uint8_t*
     es2::simd<uint8_t, 8> sb = es2::block_load<uint8_t, 8>(srow + st * 8, es2::properties{es2::alignment<4>});
     es2::simd<float, 64> wl, wh;
     nv_e2m1_split<64>(pb, wl, wh);
-    es2::simd<float, 8> sc = nv_e4m3x8(sb) * so;
+    es2::simd<float, 8> sc = nv_e4m3(sb) * so;
 #pragma unroll
     for (int b = 0; b < 8; ++b) {
         es2::simd<float, 8> part = wl.template select<8, 1>(8 * b) * xe.template select<8, 1>(st * 64 + 8 * b) +
@@ -514,6 +516,7 @@ inline float es_bfr(float x) SYCL_ESIMD_FUNCTION {
 inline float es_th(float v) SYCL_ESIMD_FUNCTION { const float t = sycl::exp(-2.f * (v < 0.f ? -v : v)); const float r = (1.f - t) / (1.f + t); return v < 0.f ? -r : r; }
 template <int R, int KS, int H> class InkEsGU;
 template <int R, int I> class InkEsDN;
+template <bool GateUp> class InkEsTiledGemv;
 }
 
 struct InkEsArgs {
@@ -523,6 +526,7 @@ struct InkEsArgs {
     const float* x; float* out;                 // gate_up: x [H] -> act [slot][I];  down: act [slot][I] -> dbuf [slot][H]
     int H, I; float gcap, ucap;
     int own = -1;                               // >= 0: every expert is on this card; slot s is this card's iff s % 2 == own
+    bool tiled = false;
 };
 
 // gate_up + Inkling's softcapped SwiGLU.  Work-group = KS threads splitting H; a thread owns R (gate, up) row pairs
@@ -615,9 +619,84 @@ static sycl::event es_dn(sycl::queue& q, const InkEsArgs& a) {
     });
 }
 
+// One thread streams the dword-major tiles for 16 output rows. The eight
+// accumulators follow the same even/odd pairs and scale-block order as nv4_row_step.
+template <bool GateUp>
+static sycl::event es_tiled_gemv(sycl::queue& q, const InkEsArgs& args) {
+    const int tiles = (GateUp ? 2 * args.I : args.H) / 16;
+    return q.parallel_for<InkEsTiledGemv<GateUp>>(sycl::range<1>(size_t(args.topk) * tiles),
+                                                [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
+        const int slot = int(id[0]) / tiles, tile = int(id[0]) % tiles;
+        const int expert = args.sel[slot];
+        const bool owns = args.own >= 0 ? (slot & 1) == args.own : expert >= args.e0 && expert < args.e0 + args.en;
+        float* y = args.out + (GateUp ? size_t(slot) * args.I + tile * 8 : size_t(slot) * args.H + tile * 16);
+        if (!owns) {
+            if constexpr (!GateUp) es2::block_store<float, 16>(y, es2::simd<float, 16>(0.f));
+            return;
+        }
+        const int local = args.own >= 0 ? expert : expert - args.e0;
+        const int row = (local * tiles + tile) * 16;
+        const int width = GateUp ? args.H : args.I;
+        const float* x = args.x + (GateUp ? 0 : size_t(slot) * width);
+        const float outer = (args.amax[expert] / args.den[0]) * 16384.f;
+        const auto* pay = reinterpret_cast<const uint32_t*>(args.pay) + ink::expert_tile_offset(row, 0, width, 16);
+        const auto* scl = reinterpret_cast<const uint32_t*>(args.scl) + ink::expert_tile_offset(row, 0, width, 2);
+        es2::simd<float, 128> acc = 0.f;
+        for (int k = 0; k < width; k += 128) {
+            es2::simd<uint32_t, 256> weights;
+            weights.template select<128, 1>(0) = es2::block_load<uint32_t, 128>(pay);
+            weights.template select<128, 1>(128) = es2::block_load<uint32_t, 128>(pay + 128);
+            auto scales = es2::block_load<uint32_t, 32>(scl);
+            auto xs = es2::block_load<float, 128>(x + k);
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                const es2::simd<uint32_t, 16> words = scales.template select<16, 1>((b / 4) * 16);
+                const es2::simd<float, 16> scale = nv_e4m3(es2::simd<uint8_t, 16>(words >> (8 * (b % 4)))) * outer;
+#pragma unroll
+                for (int w = 0; w < 2; ++w) {
+                    const es2::simd<uint32_t, 16> weight = weights.template select<16, 1>((2 * b + w) * 16);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        es2::simd<float, 16> lo, hi;
+                        nv_e2m1_split(es2::simd<uint8_t, 16>(weight >> (j * 8)), lo, hi);
+                        const int i = b * 16 + w * 8 + j * 2;
+                        const es2::simd<float, 16> part = lo * float(xs[i]) + hi * float(xs[i + 1]);
+                        auto dst = acc.template select<16, 1>((w * 4 + j) * 16);
+                        dst = es2::simd<float, 16>(dst) + part * scale;
+                    }
+                }
+            }
+            pay += 256;
+            scl += 32;
+        }
+        es2::simd<float, 64> half = acc.template select<64, 1>(0) + acc.template select<64, 1>(64);
+        es2::simd<float, 32> quarter = half.template select<32, 1>(0) + half.template select<32, 1>(32);
+        es2::simd<float, 16> sums = quarter.template select<16, 1>(0) + quarter.template select<16, 1>(16);
+        if constexpr (GateUp) {
+            es2::simd<float, 8> result;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const float gate = es_bfr(sums[2 * r]), up = es_bfr(sums[2 * r + 1]);
+                const float sig = gate >= 0.f ? 1.f / (1.f + sycl::exp(-gate)) : sycl::exp(gate) / (1.f + sycl::exp(gate));
+                result[r] = es_bfr((args.gcap * es_th(gate / args.gcap)) * sig * (args.ucap * es_th(up / args.ucap)));
+            }
+            es2::block_store<float, 8>(y, result);
+        } else {
+#pragma unroll
+            for (int r = 0; r < 16; ++r) sums[r] = es_bfr(sums[r]);
+            es2::block_store<float, 16>(y, sums);
+        }
+    });
+}
+
 // Inkling 2 Mini shapes: H 2304 (18 steps of 128 -> KS 9, two steps a thread, as Ornith's KS 8 at H 2048), I 1152.
 bool ink_es_moe(sycl::queue& q, const InkEsArgs& gu, const InkEsArgs& dn) {
     if (gu.H != 2304 || gu.I != 1152) return false;
+    if (gu.tiled) {
+        es_tiled_gemv<true>(q, gu);
+        es_tiled_gemv<false>(q, dn);
+        return true;
+    }
     // INK_ES_GU = <R><KS> (row pairs a thread, threads splitting H): 29 (Ornith-like, default), 26, 23, 13, 43, 16, 46
     static const int cfg = std::getenv("INK_ES_GU") ? std::atoi(std::getenv("INK_ES_GU")) : 11;   // MEASURED 11-24 (us): 11 57.4, 12 59.4, 13 61.5, 29 80.1
     switch (cfg) {
@@ -799,7 +878,7 @@ bool ink_es_gemv_i8(sycl::queue& q, const InkI8Args& a, int ks) {
 // per 32 K from 1 KB SLM block loads.  Decode: byte -> E2M1 bf16 pair through the 1 KB table, x the E4M3 scale of its
 // 16-K half (exact), x outer, RNE to bf16 = Inkling's exact weight bf16((e2m1*sc)*outer).  out fp32 [rows][Ne].
 // ---------------------------------------------------------------------------------------------------------------
-namespace { template <int F, int EPI> class InkMoeNvEs; }
+namespace { template <int F, int EPI, bool Tiled> class InkMoeNvEs; }
 struct InkNvEsArgs {
     const uint8_t* pay; const uint8_t* scl; int Ne, K, rows_total;   // rows_total = local experts x Ne
     const uint16_t* A; float* out;
@@ -807,9 +886,11 @@ struct InkNvEsArgs {
     const uint32_t* lut;                                            // [256] byte -> lo | hi << 16 (E2M1 bf16)
     uint16_t* act = nullptr; float gcap = 0.f, ucap = 0.f;          // act != null: fused softcapped SwiGLU epilogue
     int fmt = 0;                                                    // 0 NVFP4 (E4M3 / 16 x outer), 1 MXFP8 (E4M3 x E8M0 / 32)
+    bool tiled = false;
 };
-template <int F, int EPI>
+template <int F, int EPI, bool Tiled = false>
 static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
+    static_assert(!Tiled || F == 0);
     constexpr int MC2E = 256, MT = 32, TMT = MC2E / MT, TNT = 2, TPW = TMT * TNT;
     constexpr int CG = 2 * TNT;                 // 16-column groups per work-group
     constexpr int STEP = 4 * CG * 2 * 512;      // bytes of decoded B per 128 K
@@ -818,7 +899,7 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
     const int nG = g.Ne / (32 * TNT);
     return q.submit([&](sycl::handler& h) {
         const InkNvEsArgs a = g;
-        h.parallel_for<InkMoeNvEs<F, EPI>>(sycl::nd_range<1>(size_t(a.T) * nG * TPW, TPW), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        h.parallel_for<InkMoeNvEs<F, EPI, Tiled>>(sycl::nd_range<1>(size_t(a.T) * nG * TPW, TPW), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
             namespace es = sycl::ext::intel::esimd;
             namespace xmx = sycl::ext::intel::esimd::xmx;
             using bfx = sycl::ext::oneapi::bfloat16;
@@ -856,7 +937,12 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
                     const int c = lid + i * TPW, mxc = c / CG, cg = c % CG;
                     const int nbc = ng * TNT + (cg >> 1);
                     const int rh = el * a.Ne + nbc * 32 + (cg & 1) * 16;
-                    if constexpr (F == 0) {
+                    if constexpr (Tiled) {
+                        const auto* tile = payw + ink::expert_tile_offset(rh, k1, a.K, 16);
+                        const auto* scales = sclw + ink::expert_tile_offset(rh, k1, a.K, 2);
+                        tw.template select<64, 1>(64 * i) = es::block_load<uint32_t, 64>(tile + 64 * mxc);
+                        sw.template select<32, 1>(32 * i) = es::block_load<uint32_t, 32>(scales);
+                    } else if constexpr (F == 0) {
                         tw.template select<64, 1>(64 * i) = es::load_2d<uint32_t, 4, 16, 1, true, false>(payw, PW, PH, PP, (k1 + 32 * mxc) / 8, rh);
                         const es::simd<uint32_t, 16> so = (iv + unsigned(rh)) * SB + unsigned(k1 / 16);
                         sw.template select<16, 1>(32 * i) = es::gather<uint32_t, 16>(sclw, so);
@@ -1010,6 +1096,7 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
     });
 }
 sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g) {
+    if (g.tiled) return g.act ? ink_moe_nv_es_impl<0, 1, true>(q, g) : ink_moe_nv_es_impl<0, 0, true>(q, g);
     if (g.fmt == 1) return g.act ? ink_moe_nv_es_impl<1, 1>(q, g) : ink_moe_nv_es_impl<1, 0>(q, g);
     return g.act ? ink_moe_nv_es_impl<0, 1>(q, g) : ink_moe_nv_es_impl<0, 0>(q, g);
 }

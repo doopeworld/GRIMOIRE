@@ -16,6 +16,7 @@
 #include "b70/json.hpp"
 #include "kernels.hpp"
 #include "inkling2_sycl.hpp"
+#include "inkling2_expert_tile.hpp"
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
@@ -95,6 +96,7 @@ struct InkEsArgs {
     const float* x; float* out;
     int H, I; float gcap, ucap;
     int own = -1;
+    bool tiled = false;
 };
 bool ink_es_moe(sycl::queue& q, const InkEsArgs& gu, const InkEsArgs& dn);
 struct InkI8Args {
@@ -115,6 +117,7 @@ struct InkNvEsArgs {
     const uint32_t* lut;
     uint16_t* act = nullptr; float gcap = 0.f, ucap = 0.f;
     int fmt = 0;
+    bool tiled = false;
 };
 sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g);
 struct InkSmArgs {
@@ -130,6 +133,7 @@ struct InkSmArgs {
     int own = -1;
 };
 sycl::event ink_moe_small_esimd(sycl::queue& q, const InkSmArgs& g, int fmt, int epi);
+sycl::event ink_moe_small_tiled_nvfp4(sycl::queue& q, const InkSmArgs& g, int epi);
 struct InkGBArgs {
     const float* low; int ldlow;
     const uint16_t* gain[3]; const uint16_t* forget[3];
@@ -211,6 +215,7 @@ struct Layer {
     uint16_t *kw = nullptr, *vw = nullptr, *aconv = nullptr, *mconv = nullptr;
     uint16_t *cdown[4]{}, *cgain[4]{}, *cforget[4]{};
     uint8_t *gu = nullptr, *gus = nullptr, *dn = nullptr, *dns = nullptr;
+    bool tiled_experts = false;   // NVFP4 experts in 16-row x 128-K dword-major tiles (tools/inkling2_expert_tile.hpp)
     uint8_t *guX = nullptr, *gusX = nullptr, *dnX = nullptr, *dnsX = nullptr;   // INK_XEXP=1: DPAS decode layout
     float *gua = nullptr, *gud = nullptr, *dna = nullptr, *dnd = nullptr;
     const float *hgua = nullptr, *hgud = nullptr, *hdna = nullptr, *hdnd = nullptr;  // host copies (prompt path)
@@ -756,26 +761,52 @@ void Engine::load_experts(bool rep, const std::vector<int>& host_layers) {
     rep_ = world_ > 1 && rep;
     we0_ = rep_ ? 0 : e0_; wen_ = rep_ ? c_.experts : en_; own_ = rep_ ? rank_ : -1;
     host_layers_ = host_layers;
+    // NVFP4 experts in dword-major 16-row x 128-K tiles: every reader streams whole tiles (decode / verify / prompt).
+    // MEASURED 11-27 (two B70, DFlash2, 262K): code 25.5 -> 23.6, chat 25.0 -> 23.2 ms a step, same tokens a step;
+    // prompt 32K / 64K 5,577 / 5,023 -> 5,612 / 5,048 tok/s, same greedy tokens.  INK_EXPERT_TILES=0 = row-major.
+    // Needs the Mini geometry and the default expert kernels (the debug paths INK_XEXP / INK_NO_SMES / INK_NO_NVES /
+    // INK_EXP_ONEDNN read row-major): with one of them set the layout stays row-major.
+    static const bool xexp = std::getenv("INK_XEXP") && std::atoi(std::getenv("INK_XEXP")) == 1;
+    const char* tf = std::getenv("INK_EXPERT_TILES");
+    const bool tile_experts = !(tf && std::strcmp(tf, "0") == 0) && h_ == 2304 && c_.inter == 1152 && !xexp &&
+                              !std::getenv("INK_NO_SMES") && !std::getenv("INK_NO_NVES") && !std::getenv("INK_EXP_ONEDNN");
+    std::vector<uint32_t> packed;
     for (int i = 0; i < c_.layers; ++i) {
         Layer& Ly = L_[i];
         const bool on_host = std::find(host_layers.begin(), host_layers.end(), i) != host_layers.end();
         const auto e = "model.llm.layers." + std::to_string(i) + ".mlp.experts.";
+        Ly.tiled_experts = tile_experts && Ly.fgu == PackedFormat::NVFP4 && Ly.fdn == PackedFormat::NVFP4;
         {   // this card's experts [we0, we0 + wen)
-            auto part = [&](const std::string& n) {
+            auto part = [&](const std::string& n, int rows, int K, int words_per_tile_row) {
                 size_t nb;
-                const auto* src = host(n, &nb);
-                const size_t per = nb / c_.experts;
-                if (on_host) {
-                    uint8_t* d = dev_.alloc_host<uint8_t>(per * wen_);
-                    std::memcpy(d, src + per * we0_, per * wen_);
-                    return d;
+                const uint8_t* src = host(n, &nb);
+                const size_t per = nb / c_.experts, bytes = per * wen_;
+                src += per * we0_;
+                if (Ly.tiled_experts) {   // [rows][K] row-major -> tiles: 16 rows x 128 K, one dword per row in turn
+                    const int words_per_row = (K / 128) * words_per_tile_row;
+                    packed.resize(bytes / sizeof(uint32_t));
+                    for (int r0 = 0; r0 < rows; r0 += 16)
+                        for (int k = 0; k < K; k += 128) {
+                            uint32_t* dst = packed.data() + ink::expert_tile_offset(r0, k, K, words_per_tile_row);
+                            const int w0 = (k / 128) * words_per_tile_row;
+                            for (int w = 0; w < words_per_tile_row; ++w)
+                                for (int r = 0; r < 16; ++r)
+                                    std::memcpy(dst + 16 * w + r, src + (size_t(r0 + r) * words_per_row + w0 + w) * sizeof(uint32_t), sizeof(uint32_t));
+                        }
+                    src = reinterpret_cast<const uint8_t*>(packed.data());
                 }
-                uint8_t* d = dev_.alloc<uint8_t>(per * wen_);
-                q_.memcpy(d, src + per * we0_, per * wen_);
+                uint8_t* d;
+                if (on_host) { d = dev_.alloc_host<uint8_t>(bytes); std::memcpy(d, src, bytes); }
+                else {
+                    d = dev_.alloc<uint8_t>(bytes);
+                    q_.memcpy(d, src, bytes);
+                    if (Ly.tiled_experts) q_.wait();   // the staging vector is reused by the next part
+                }
                 return d;
             };
-            Ly.gu = part(e + "w13_weight"); Ly.gus = part(e + "w13_weight_scale");
-            Ly.dn = part(e + "w2_weight"); Ly.dns = part(e + "w2_weight_scale");
+            const int gu_rows = wen_ * 2 * c_.inter, dn_rows = wen_ * h_;
+            Ly.gu = part(e + "w13_weight", gu_rows, h_, 16); Ly.gus = part(e + "w13_weight_scale", gu_rows, h_, 2);
+            Ly.dn = part(e + "w2_weight", dn_rows, c_.inter, 16); Ly.dns = part(e + "w2_weight_scale", dn_rows, c_.inter, 2);
         }
         if (Ly.fgu == PackedFormat::NVFP4) {
             Ly.gua = up<float>(e + "w13_weight_amax"); Ly.gud = up<float>(e + "w13_weight_outer_scale_denominator");
@@ -787,7 +818,6 @@ void Engine::load_experts(bool rep, const std::vector<int>& host_layers) {
             Ly.hdna = reinterpret_cast<const float*>(host(e + "w2_weight_amax"));
             Ly.hdnd = reinterpret_cast<const float*>(host(e + "w2_weight_outer_scale_denominator"));
         }
-        static const bool xexp = std::getenv("INK_XEXP") && std::atoi(std::getenv("INK_XEXP")) == 1;
         if (xexp && !xlut_) {
             // byte -> (lo nibble, hi nibble) bf16 pair of the 1x class {0.5,1,2,4} and of the 1.5x class {1,2,4} (x1.5 in q3)
             auto v = [](int n, int cls) -> uint32_t {
@@ -1877,13 +1907,22 @@ inline void load_x(const float* g, float* xr, int n) {
     }
 }
 
+inline uint32_t tiled_nv_word(const uint8_t* payload, int row, int word, int width) {
+    return reinterpret_cast<const uint32_t*>(payload)[ink::expert_tile_word_offset(row, word, width, 16)];
+}
+
+inline uint8_t tiled_nv_scale(const uint8_t* scales, int row, int block, int width) {
+    const auto word = reinterpret_cast<const uint32_t*>(scales)[ink::expert_tile_word_offset(row, block / 4, width, 2)];
+    return uint8_t(word >> (8 * (block % 4)));
+}
+
 void Engine::experts_decode(const Layer& Ly) {
     const int h = h_, I = c_.inter, TK = c_.top_k, e0 = e0_, en = en_, own = own_;
     // INK_ESMOE=1: GRIMOIRE's Ornith ESIMD decode MoE ported to NVFP4 (tools/inkling2_moe_gemm.cpp ink_es_moe)
     static const bool esmoe = std::getenv("INK_ESMOE") && std::atoi(std::getenv("INK_ESMOE")) == 1;
     if (esmoe && Ly.fgu == PackedFormat::NVFP4 && Ly.fdn == PackedFormat::NVFP4 &&
-        ink_es_moe(q_, InkEsArgs{Ly.gu, Ly.gus, Ly.gua, Ly.gud, sel_, e0, en, TK, row(NM), act_, h, I, c_.gate_cap, c_.up_cap, own_},
-                   InkEsArgs{Ly.dn, Ly.dns, Ly.dna, Ly.dnd, sel_, e0, en, TK, act_, dbuf_, h, I, 0.f, 0.f, own_}))
+        ink_es_moe(q_, InkEsArgs{Ly.gu, Ly.gus, Ly.gua, Ly.gud, sel_, e0, en, TK, row(NM), act_, h, I, c_.gate_cap, c_.up_cap, own_, Ly.tiled_experts},
+                   InkEsArgs{Ly.dn, Ly.dns, Ly.dna, Ly.dnd, sel_, e0, en, TK, act_, dbuf_, h, I, 0.f, 0.f, own_, Ly.tiled_experts}))
         return;
     if (Ly.guX) {   // DPAS decode (tools/inkling2_moe_gemm.cpp ink_xexp)
         ink_xexp(q_, InkXArgs{Ly.guX, Ly.gusX, Ly.gua, Ly.gud, sel_, e0, en, TK, 2 * I, h, row(NM), 0, act_, 1, c_.gate_cap, c_.up_cap, xlut_});
@@ -1895,6 +1934,7 @@ void Engine::experts_decode(const Layer& Ly) {
     float* act = act_;
     float* dbuf = dbuf_;
     const float* x = row(NM);
+    const bool packed = Ly.tiled_experts;
     constexpr int R = 2, SGS = 8;
     {
         const bool NV = Ly.fgu == PackedFormat::NVFP4;
@@ -1937,12 +1977,15 @@ void Engine::experts_decode(const Layer& Ly) {
                     for (int r = 0; r < R; ++r) {
                         const size_t gr = size_t(el) * 2 * I + 2 * size_t(i0 + r), ur = gr + 1;
                         if (NV) {
-                            const sycl::uint2 pg = *reinterpret_cast<const sycl::uint2*>(W + gr * rb + size_t(blk) * 8);
-                            const sycl::uint2 pu = *reinterpret_cast<const sycl::uint2*>(W + ur * rb + size_t(blk) * 8);
+                            const sycl::uint2 pg = packed ? sycl::uint2(tiled_nv_word(W, int(gr), 2 * blk, h), tiled_nv_word(W, int(gr), 2 * blk + 1, h))
+                                                         : *reinterpret_cast<const sycl::uint2*>(W + gr * rb + size_t(blk) * 8);
+                            const sycl::uint2 pu = packed ? sycl::uint2(tiled_nv_word(W, int(ur), 2 * blk, h), tiled_nv_word(W, int(ur), 2 * blk + 1, h))
+                                                         : *reinterpret_cast<const sycl::uint2*>(W + ur * rb + size_t(blk) * 8);
                             float ag = 0.f, bg = 0.f, au = 0.f, bu = 0.f;
                             nvb8(pg[0], xr, tb, ag, bg); nvb8(pg[1], xr + 8, tb, ag, bg);
                             nvb8(pu[0], xr, tb, au, bu); nvb8(pu[1], xr + 8, tb, au, bu);
-                            const float sgc = e4[S[gr * sb + blk]], suc = e4[S[ur * sb + blk]];
+                            const float sgc = e4[packed ? tiled_nv_scale(S, int(gr), blk, h) : S[gr * sb + blk]];
+                            const float suc = e4[packed ? tiled_nv_scale(S, int(ur), blk, h) : S[ur * sb + blk]];
                             g[r] += bfrf(sgc * outer) * ag + bfrf((1.5f * sgc) * outer) * bg;
                             u[r] += bfrf(suc * outer) * au + bfrf((1.5f * suc) * outer) * bu;
                         } else {
@@ -2014,10 +2057,11 @@ void Engine::experts_decode(const Layer& Ly) {
                     for (int r = 0; r < R; ++r) {
                         const size_t rw = size_t(el) * h + j0 + r;
                         if (NV) {
-                            const uint32_t pw = *reinterpret_cast<const uint32_t*>(W + rw * rb + size_t(c) * 4);
+                            const uint32_t pw = packed ? tiled_nv_word(W, int(rw), c, I)
+                                                       : *reinterpret_cast<const uint32_t*>(W + rw * rb + size_t(c) * 4);
                             float A = 0.f, B = 0.f;
                             nvb8(pw, xr, tb, A, B);
-                            const float sc = e4[S[rw * sb + c / 2]];
+                            const float sc = e4[packed ? tiled_nv_scale(S, int(rw), c / 2, I) : S[rw * sb + c / 2]];
                             d[r] += bfrf(sc * outer) * A + bfrf((1.5f * sc) * outer) * B;
                         } else {
                             const sycl::uint2 pw = *reinterpret_cast<const sycl::uint2*>(W + rw * rb + size_t(c) * 8);
@@ -2098,10 +2142,10 @@ void Engine::experts_prompt(const Layer& Ly, int M) {
         bool act_done = false;
         const bool es_g = grouped && nves && (fg == 0 || mxes), es_d = grouped && nves && (fd == 0 || mxes);
         if (es_g && fuse_act) {
-            ink_moe_nv_esimd(q_, InkNvEsArgs{Ly.gu, Ly.gus, 2 * I, h, wen_ * 2 * I, inb_, proj, tiles_d, T, ui_d, tbl_d_ + 128, nvlut_, act, gcap, ucap, fg});
+            ink_moe_nv_esimd(q_, InkNvEsArgs{Ly.gu, Ly.gus, 2 * I, h, wen_ * 2 * I, inb_, proj, tiles_d, T, ui_d, tbl_d_ + 128, nvlut_, act, gcap, ucap, fg, Ly.tiled_experts});
             act_done = true;
         } else if (es_g)
-            ink_moe_nv_esimd(q_, InkNvEsArgs{Ly.gu, Ly.gus, 2 * I, h, wen_ * 2 * I, inb_, proj, tiles_d, T, ui_d, tbl_d_ + 128, nvlut_, nullptr, 0.f, 0.f, fg});
+            ink_moe_nv_esimd(q_, InkNvEsArgs{Ly.gu, Ly.gus, 2 * I, h, wen_ * 2 * I, inb_, proj, tiles_d, T, ui_d, tbl_d_ + 128, nvlut_, nullptr, 0.f, 0.f, fg, Ly.tiled_experts});
         else if (grouped)
             ink_moe_grouped(q_, fg, Ly.gu, Ly.gus, rbg, sbg, 2 * I, h, inb_, proj, tiles_d, T, ui_d, tbl_d_ + 128, {});
         else
@@ -2121,7 +2165,7 @@ void Engine::experts_prompt(const Layer& Ly, int M) {
             act[i] = tobf((gcap * sycl::tanh(g / gcap)) * sig * (ucap * sycl::tanh(u / ucap)));
         });
         if (es_d)
-            ink_moe_nv_esimd(q_, InkNvEsArgs{Ly.dn, Ly.dns, h, I, wen_ * h, act, proj, tiles_d, T, ui_d, tbl_d_ + 256, nvlut_, nullptr, 0.f, 0.f, fd});
+            ink_moe_nv_esimd(q_, InkNvEsArgs{Ly.dn, Ly.dns, h, I, wen_ * h, act, proj, tiles_d, T, ui_d, tbl_d_ + 256, nvlut_, nullptr, 0.f, 0.f, fd, Ly.tiled_experts});
         else if (grouped)
             ink_moe_grouped(q_, fd, Ly.dn, Ly.dns, rbd, sbd, h, I, act, proj, tiles_d, T, ui_d, tbl_d_ + 256, {});
         else

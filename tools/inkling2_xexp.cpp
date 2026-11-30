@@ -6,6 +6,7 @@
 #include <sycl/ext/oneapi/bfloat16.hpp>
 #include <sycl/ext/intel/esimd.hpp>
 #include "b70/formats.hpp"
+#include "inkling2_expert_tile.hpp"
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
@@ -240,7 +241,7 @@ sycl::event ink_xexp(sycl::queue& q, const InkXArgs& g) {
 // from L1 with one 2-D load per 32 K.  Groups from InkGroup: gi[0] = used experts, gi[1 + u] = expert id,
 // gi[129 + u] .. gi[130 + u] = its slots.  EPI 1: softcapped SwiGLU -> bf16 act [slot][Ne/2]; EPI 2: bf(out) as fp32.
 // ---------------------------------------------------------------------------------------------------------------
-namespace { template <int F, int EPI, int KS, int TNT> class InkMoeSmE; }
+namespace { template <int F, int EPI, int KS, int TNT, bool Tiled> class InkMoeSmE; }
 struct InkSmArgs {
     const uint8_t* pay; const uint8_t* scl; int Ne, K, rows_total;
     const uint16_t* A; int slots;
@@ -253,8 +254,9 @@ struct InkSmArgs {
     int alu = 1;   // NVFP4 nibble decode: 1 ALU bit trick, 0 SLM table
     int own = -1;  // >= 0: every expert on this card; used expert u is this card's iff u % 2 == own
 };
-template <int F, int EPI, int KS, int TNT = 8>
+template <int F, int EPI, int KS, int TNT = 8, bool Tiled = false>
 static sycl::event ink_moe_small_impl(sycl::queue& q, const InkSmArgs& g) {
+    static_assert(!Tiled || F == 0);
     // 11-24 v2: weights decode to fp16 with NO per-weight arithmetic (NVFP4: byte -> fp16 pair from a 1 KB SLM table;
     // MXFP8: E4M3 byte -> fp16 bits = value x 2^-8), fp16 DPAS per 16-K (NVFP4) / 32-K (MXFP8) block, the block's
     // scale (E4M3 x outer, or 2^(x - 119)) applied once to the 8 x 16 partial.  The bf16 version spent ~1 ALU
@@ -264,7 +266,7 @@ static sycl::event ink_moe_small_impl(sycl::queue& q, const InkSmArgs& g) {
     return q.submit([&](sycl::handler& h) {
         const InkSmArgs a = g;
         const int Ug = a.own >= 0 ? (a.U + 1) / 2 : a.U;   // two cards: only this card's (parity) used-expert slots
-        h.parallel_for<InkMoeSmE<F, EPI, KS, TNT>>(sycl::nd_range<1>(size_t(Ug) * nG * TNT * KS, TNT * KS), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        h.parallel_for<InkMoeSmE<F, EPI, KS, TNT, Tiled>>(sycl::nd_range<1>(size_t(Ug) * nG * TNT * KS, TNT * KS), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
             namespace es = sycl::ext::intel::esimd;
             namespace xmx = sycl::ext::intel::esimd::xmx;
             using hf = sycl::half;
@@ -295,17 +297,32 @@ static sycl::event ink_moe_small_impl(sycl::queue& q, const InkSmArgs& g) {
             const es::simd<float, 128> zero = 0.0f;
             es::simd<float, 2 * 128> acc = 0.0f;
             const bool perm = F == 0 && (a.alu & 4) != 0;
-            const bool alu = (a.alu & 1) != 0 || perm, whole = (a.alu & 2) != 0, dbuf = (a.alu & 16) != 0, pf2 = (a.alu & 64) != 0;
+            const bool alu = (a.alu & 1) != 0 || perm, whole = Tiled || (a.alu & 2) != 0;
+            const bool dbuf = (a.alu & 16) != 0, pf2 = (a.alu & 64) != 0;
             // NVFP4 whole-step mode: register double buffer -- step k + 128's payload and scales are loaded before step k
             // computes (the per-step load -> use chain left the EUs at ~0.2 IPC)
             es::simd<uint32_t, 256> nx0, nx1;
             es::simd<uint32_t, 16> n0a, n0b, n1a, n1b;
+            auto load_tile = [&](int kn, int rh, es::simd<uint32_t, 256>& payload,
+                                 es::simd<uint32_t, 16>& scale_lo, es::simd<uint32_t, 16>& scale_hi) SYCL_ESIMD_FUNCTION {
+                if constexpr (Tiled) {
+                    const auto* tile = payw + ink::expert_tile_offset(rh, kn, a.K, 16);
+                    payload.template select<128, 1>(0) = es::block_load<uint32_t, 128>(tile);
+                    payload.template select<128, 1>(128) = es::block_load<uint32_t, 128>(tile + 128);
+                    const auto* scales = sclw + ink::expert_tile_offset(rh, kn, a.K, 2);
+                    auto scale = es::block_load<uint32_t, 32>(scales);
+                    scale_lo = scale.template select<16, 1>(0);
+                    scale_hi = scale.template select<16, 1>(16);
+                } else {
+                    payload = es::load_2d<uint32_t, 16, 16, 1, false, false>(payw, PW, PH, PP, kn / 8, rh);
+                    const es::simd<uint32_t, 16> offsets = (iv + unsigned(rh)) * SB + unsigned(kn / 16);
+                    scale_lo = es::gather<uint32_t, 16>(sclw, offsets);
+                    scale_hi = es::gather<uint32_t, 16>(sclw, offsets + 4u);
+                }
+            };
             auto load_step = [&](int kn) SYCL_ESIMD_FUNCTION {
-                nx0 = es::load_2d<uint32_t, 16, 16, 1, false, false>(payw, PW, PH, PP, kn / 8, rh0);
-                nx1 = es::load_2d<uint32_t, 16, 16, 1, false, false>(payw, PW, PH, PP, kn / 8, rh1);
-                const es::simd<uint32_t, 16> so0 = (iv + unsigned(rh0)) * SB + unsigned(kn / 16), so1 = (iv + unsigned(rh1)) * SB + unsigned(kn / 16);
-                n0a = es::gather<uint32_t, 16>(sclw, so0); n0b = es::gather<uint32_t, 16>(sclw, so0 + 4u);
-                n1a = es::gather<uint32_t, 16>(sclw, so1); n1b = es::gather<uint32_t, 16>(sclw, so1 + 4u);
+                load_tile(kn, rh0, nx0, n0a, n0b);
+                load_tile(kn, rh1, nx1, n1a, n1b);
             };
             // K slices: contiguous (ks * K/KS ..) or interleaved 128-K steps (ks, ks + KS, ..: the KS threads of a group
             // read neighbouring 64-byte pieces of the same rows at the same time)
@@ -315,7 +332,7 @@ static sycl::event ink_moe_small_impl(sycl::queue& q, const InkSmArgs& g) {
             for (int k = kbeg; k < kend; k += kstep) {
                 if (F == 0 && whole && dbuf) {
                     // fall through: the buffers are consumed below, then refilled after the copy
-                } else if (k + kstep < kend) {
+                } else if (!Tiled && k + kstep < kend) {
                     if constexpr (F == 0) {
                         es::prefetch_2d<uint32_t, 16, 16>(payw, PW, PH, PP, (k + 128) / 8, rh0, PFH);
                         es::prefetch_2d<uint32_t, 16, 16>(payw, PW, PH, PP, (k + 128) / 8, rh1, PFH);
@@ -331,11 +348,14 @@ static sycl::event ink_moe_small_impl(sycl::queue& q, const InkSmArgs& g) {
                 es::simd<uint32_t, 16> s0a, s0b, s1a, s1b;
                 if (F == 0 && whole && dbuf) {
                     st0 = nx0; st1 = nx1; s0a = n0a; s0b = n0b; s1a = n1a; s1b = n1b;
-                    if (pf2 && k + 2 * kstep < kend) {   // the step after next into L1: two steps of loads in flight
+                    if (!Tiled && pf2 && k + 2 * kstep < kend) {   // the step after next into L1: two steps of loads in flight
                         es::prefetch_2d<uint32_t, 16, 16>(payw, PW, PH, PP, (k + 2 * kstep) / 8, rh0, PFH);
                         es::prefetch_2d<uint32_t, 16, 16>(payw, PW, PH, PP, (k + 2 * kstep) / 8, rh1, PFH);
                     }
                     if (k + kstep < kend) load_step(k + kstep);
+                } else if constexpr (Tiled) {
+                    load_tile(k, rh0, st0, s0a, s0b);
+                    load_tile(k, rh1, st1, s1a, s1b);
                 } else {
                 if constexpr (F == 0) {
                     if (whole) {
@@ -362,7 +382,10 @@ static sycl::event ink_moe_small_impl(sycl::queue& q, const InkSmArgs& g) {
                         const int rh = hh ? rh1 : rh0;
                         if constexpr (F == 0) {
                             es::simd<uint32_t, 64> tw;
-                            if (whole) {
+                            if constexpr (Tiled) {
+                                tw = hh ? es::simd<uint32_t, 64>(st1.template select<64, 1>(64 * b))
+                                        : es::simd<uint32_t, 64>(st0.template select<64, 1>(64 * b));
+                            } else if (whole) {
 #pragma unroll
                                 for (int d4 = 0; d4 < 4; ++d4)
                                     tw.template select<16, 1>(d4 * 16) = hh ? es::simd<uint32_t, 16>(st1.template select<16, 16>(4 * b + d4))
@@ -498,6 +521,10 @@ static sycl::event ink_moe_small_impl(sycl::queue& q, const InkSmArgs& g) {
             }
         });
     });
+}
+sycl::event ink_moe_small_tiled_nvfp4(sycl::queue& q, const InkSmArgs& g, int epi) {
+    return epi == 1 ? ink_moe_small_impl<0, 1, 6, 8, true>(q, g)
+                    : ink_moe_small_impl<0, 2, 3, 8, true>(q, g);
 }
 sycl::event ink_moe_small_esimd(sycl::queue& q, const InkSmArgs& g, int fmt, int epi) {
     static const int kenv = [] { const char* e = std::getenv("INK_SM_KS"); return e ? std::atoi(e) : 0; }();
