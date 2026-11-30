@@ -286,7 +286,15 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
-            send(chunk({"role": "assistant", "content": ""}))
+        # the role goes with the first token (not ahead of the prompt pass): clients that time the first chunk
+        # (llama-benchy's ttfr / est_ppt) then measure the prompt, not the request's arrival
+        role_sent = [not stream]
+
+        def delta(d):
+            if not role_sent[0]:
+                role_sent[0] = True
+                d = dict(role="assistant", **d)
+            return d
         rtxt, ctxt = [], []
         all_ids = []
         end = None
@@ -298,7 +306,7 @@ class H(BaseHTTPRequestHandler):
                     all_ids.extend(val)
                     for ch, txt in det.feed(val):   # one chunk per channel run, in order
                         if stream:
-                            send(chunk({"reasoning_content": txt} if ch == "r" else {"content": txt}))
+                            send(chunk(delta({"reasoning_content": txt} if ch == "r" else {"content": txt})))
                         (rtxt if ch == "r" else ctxt).append(txt)
                 elif kind == "end":
                     end = val
@@ -312,7 +320,7 @@ class H(BaseHTTPRequestHandler):
             if err:
                 send({"error": {"message": err}})
             else:
-                send(chunk({}, "stop" if end["reason"] == "stop" else "length"))
+                send(chunk(delta({}), "stop" if end["reason"] == "stop" else "length"))
                 if inc_usage:
                     send({"id": rid, "object": "chat.completion.chunk", "created": created, "model": A.name, "choices": [], "usage": usage})
             send_done = b"data: [DONE]\n\n"
