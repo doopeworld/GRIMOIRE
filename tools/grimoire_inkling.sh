@@ -7,8 +7,9 @@
 #   INK_CTX     context tokens (default 32768), or max = the longest that fits (the model allows 1,048,576).
 #               At start the engine measures the card(s) and takes the fastest setup that holds INK_CTX, or stops
 #               with the longest context each setup can hold:
-#   INK_KV      auto (default): bf16 KV cache, int8 when bf16 does not fit (the 8 full-attention visits keep
-#               32 KiB a token in bf16 on one card, ~16 KiB in int8); bf16 / int8 force one
+#   INK_KV      auto (default): bf16 KV cache, int8 when bf16 does not fit, k8v4 when int8 does not fit (the 8
+#               full-attention visits keep 32 KiB a token in bf16 on one card, ~16 KiB in int8, ~12 KiB in k8v4 =
+#               8-bit K + 4-bit V, Wrapzii's K8/V4); bf16 / int8 / k8v4 force one
 #   INK_HOST_EXPERTS  auto: if the context still does not fit, keep expert layers in pinned system RAM (read
 #               over PCIe: slower decode); N: that many layers there.  Default 0 (everything on the card)
 #   INK_VRAM_GB plan for a card of that many GiB (default: what the card reports); INK_VRAM_RESERVE_GB (0.5) left free

@@ -72,6 +72,7 @@ struct InkAttnArgs {
     // int8 KV cache (full-attention slots, key-split verify only): kc / vc hold int8 rows, ks / vs = fp32 scale per
     // (kv head, row) at [kv head][capS]
     const float *ks = nullptr, *vs = nullptr; int capS = 0;
+    const float* vz = nullptr;   // k8v4: V is 4-bit (two a byte, low nibble first), value = (q - vz) * vs
 };
 sycl::event ink_attn_prompt(sycl::queue& q, const InkAttnArgs& g);
 sycl::event ink_attn_esimd(sycl::queue& q, const InkAttnArgs& g);
@@ -224,7 +225,9 @@ struct Slot {
     uint16_t *kc = nullptr, *vc = nullptr;   // kv8: int8 rows [cap][K] behind these pointers
     float *ks = nullptr, *vs = nullptr;      // kv8: fp32 scale per (kv head, row), [KVH][capS]
     int cap = 0, win = 0, capS = 0;
-    bool kv8 = false;                        // INK_KV=int8: full-attention slots only (sliding rings stay bf16)
+    bool kv8 = false;                        // INK_KV=int8 / k8v4: full-attention slots only (sliding rings stay bf16)
+    bool v4 = false;                         // k8v4: V 4-bit asymmetric, [cap][K / 2] bytes; vz = its zero point
+    float* vz = nullptr;
 };
 
 struct MixJob { int rows[kMixRows]; int n; const float* query; int out; };
@@ -344,13 +347,16 @@ public:
                 hl.assign(o.begin(), o.begin() + std::min<size_t>(o.size(), size_t(std::atoi(e))));
             }
             load_experts(!std::getenv("INK_NO_EPREP"), hl);
-            alloc_context(limit_, std::getenv("INK_KV") && std::string(std::getenv("INK_KV")) == "int8");
+            alloc_context(limit_, kv_mode(std::getenv("INK_KV") ? std::getenv("INK_KV") : ""));
             print_loaded();
         }
     }
     void load_experts(bool rep, const std::vector<int>& host_layers);
-    void alloc_context(int limit, bool kv8);
-    size_t ctx_bytes(int limit, bool kv8) const;
+    // kvm: KV cache of the full-attention visits, 0 bf16, 1 int8 (K and V), 2 k8v4 (int8 K, 4-bit V: Wrapzii's K8/V4)
+    void alloc_context(int limit, int kvm);
+    size_t ctx_bytes(int limit, int kvm) const;
+    static int kv_mode(const std::string& s) { return s == "int8" ? 1 : s == "k8v4" ? 2 : 0; }
+    static const char* kv_name(int kvm) { return kvm == 2 ? "k8v4" : kvm == 1 ? "int8" : "bf16"; }
     size_t expert_layer_bytes(int i, bool rep) const;
     size_t expert_bytes_total(bool rep) const;
     std::vector<int> host_order() const;
@@ -456,7 +462,8 @@ private:
     void load_dense();
     void load_rest();
     std::chrono::steady_clock::time_point load_t0_{};
-    bool ctx_ready_ = false, kv8_ = false;
+    bool ctx_ready_ = false;
+    int kvm_ = 0;
     uint16_t *kvwk_ = nullptr, *kvwv_ = nullptr;   // kv8: bf16 copy of a full slot's rows for prompt rows [limit][K]
     std::vector<int> host_layers_;
     static int kv8_capS(int cap) { return (cap + 63) / 64 * 64 + 64; }   // scale rows: 16-key blocks read past the end stay inside
@@ -837,7 +844,7 @@ std::vector<int> Engine::host_order() const {
 }
 
 // Bytes alloc_context(limit, kv8) takes on this card (mirrors it line by line).
-size_t Engine::ctx_bytes(int limit, bool kv8) const {
+size_t Engine::ctx_bytes(int limit, int kvm) const {
     const size_t Kl = size_t(c_.local.kv_heads) * c_.local.head_dim / world_, KVHl = size_t(c_.local.kv_heads) / world_;
     size_t b = 0;
     std::vector<char> seen(S_.size(), 0);
@@ -846,7 +853,7 @@ size_t Engine::ctx_bytes(int limit, bool kv8) const {
         if (seen[v.cache_slot]) continue;
         seen[v.cache_slot] = 1;
         const size_t cap = v.sliding ? std::min(limit, c_.window + mmax_) : limit;
-        if (!v.sliding && kv8) { b += 2 * cap * Kl + 2 * KVHl * kv8_capS(int(cap)) * 4; any8 = true; }
+        if (!v.sliding && kvm) { b += cap * Kl + (kvm == 2 ? cap * Kl / 2 : cap * Kl) + (kvm == 2 ? 3 : 2) * KVHl * kv8_capS(int(cap)) * 4; any8 = true; }
         else b += 2 * cap * Kl * 2;
     }
     const size_t nch = (size_t(limit) + 127) / 128, Hm = size_t(std::max(c_.local.heads, c_.full.heads));
@@ -865,11 +872,12 @@ size_t Engine::attpart_floats(int limit) const {
 
 // The KV caches and every buffer sized by the context.  kv8: the full-attention visits keep int8 K / V (one fp32
 // scale per kv head and row; ~half the bytes); prompt rows read them through a bf16 copy of the rows so far.
-void Engine::alloc_context(int limit, bool kv8) {
+void Engine::alloc_context(int limit, int kvm) {
     if (ctx_ready_) throw std::runtime_error("alloc_context twice");
     if (limit < 1 || limit > c_.max_context) throw std::invalid_argument("bad context");
     limit_ = limit;
-    kv8_ = kv8;
+    kvm_ = kvm;
+    const bool kv8 = kvm != 0;
     const size_t Kl = size_t(c_.local.kv_heads) * c_.local.head_dim / world_, KVHl = size_t(c_.local.kv_heads) / world_;
     for (auto& v : visits_) {
         Slot& sl = S_[v.cache_slot];
@@ -880,9 +888,11 @@ void Engine::alloc_context(int limit, bool kv8) {
         sl.kv8 = kv8 && !v.sliding;
         if (sl.kv8) {
             sl.capS = kv8_capS(sl.cap);
+            sl.v4 = kvm == 2;
             sl.kc = reinterpret_cast<uint16_t*>(dev_.zeros<int8_t>(size_t(sl.cap) * Kl));
-            sl.vc = reinterpret_cast<uint16_t*>(dev_.zeros<int8_t>(size_t(sl.cap) * Kl));
+            sl.vc = reinterpret_cast<uint16_t*>(dev_.zeros<int8_t>(size_t(sl.cap) * (sl.v4 ? Kl / 2 : Kl)));
             sl.ks = dev_.zeros<float>(KVHl * sl.capS); sl.vs = dev_.zeros<float>(KVHl * sl.capS);
+            if (sl.v4) sl.vz = dev_.zeros<float>(KVHl * sl.capS);
         } else {
             sl.kc = dev_.zeros<uint16_t>(size_t(sl.cap) * Kl); sl.vc = dev_.zeros<uint16_t>(size_t(sl.cap) * Kl);
         }
@@ -909,7 +919,7 @@ void Engine::alloc_context(int limit, bool kv8) {
 void Engine::print_loaded() const {
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0_).count();
     std::printf("loaded %d layers, %d visits, %.2f GiB on the device in %.1f s (prompt chunk %d rows, context %d, KV cache %s%s)\n",
-                c_.layers, int(visits_.size()), dev_.bytes / 1073741824.0, s, mmax_, limit_, kv8_ ? "int8" : "bf16",
+                c_.layers, int(visits_.size()), dev_.bytes / 1073741824.0, s, mmax_, limit_, kv_name(kvm_),
                 rep_ ? ", experts on both cards" : (world_ > 1 ? ", experts split" : ""));
     if (dev_.host_bytes)
         std::printf("experts of %zu layers in system RAM: %.2f GiB pinned (INK_HOST_EXPERTS)\n", host_layers_.size(), dev_.host_bytes / 1073741824.0);
@@ -2203,7 +2213,7 @@ void Engine::kv8_widen(const Slot& sl, int M) {
     const int K = c_.local.kv_heads * c_.local.head_dim / world_, lim = limit_, capS = sl.capS;
     const size_t per = size_t(K) / 16;
     const int8_t *kq = reinterpret_cast<const int8_t*>(sl.kc), *vq = reinterpret_cast<const int8_t*>(sl.vc);
-    const float *ks = sl.ks, *vs = sl.vs;
+    const float *ks = sl.ks, *vs = sl.vs, *vz = sl.v4 ? sl.vz : nullptr;
     uint16_t *wk = kvwk_, *wv = kvwv_;
     const int* posd = pos_d_;
     const size_t groups = std::min<size_t>(4096, std::max<size_t>(1, (size_t(lim) * per * 2 + 255) / 256));
@@ -2213,11 +2223,18 @@ void Engine::kv8_widen(const Slot& sl, int M) {
         for (size_t t = it.get_global_id(0); t < 2 * tot; t += it.get_global_range(0)) {
             const bool isv = t >= tot;
             const size_t u = isv ? t - tot : t, r = u / per, c = (u % per) * 16;
-            const sycl::vec<int8_t, 16> q = *reinterpret_cast<const sycl::vec<int8_t, 16>*>((isv ? vq : kq) + r * K + c);
             const float s = (isv ? vs : ks)[(c / 128) * capS + r];
             sycl::vec<uint16_t, 16> o;
+            if (isv && vz) {   // k8v4: 16 values = 8 bytes
+                const sycl::vec<uint8_t, 8> q = *reinterpret_cast<const sycl::vec<uint8_t, 8>*>(reinterpret_cast<const uint8_t*>(vq) + r * (K / 2) + c / 2);
+                const float zz = vz[(c / 128) * capS + r];
 #pragma unroll
-            for (int e = 0; e < 16; ++e) o[e] = tobf(float(q[e]) * s);
+                for (int e = 0; e < 8; ++e) { o[2 * e] = tobf((float(q[e] & 15u) - zz) * s); o[2 * e + 1] = tobf((float(q[e] >> 4) - zz) * s); }
+            } else {
+                const sycl::vec<int8_t, 16> q = *reinterpret_cast<const sycl::vec<int8_t, 16>*>((isv ? vq : kq) + r * K + c);
+#pragma unroll
+                for (int e = 0; e < 16; ++e) o[e] = tobf(float(q[e]) * s);
+            }
             *reinterpret_cast<sycl::vec<uint16_t, 16>*>((isv ? wv : wk) + r * K + c) = o;
         }
     });
@@ -2661,7 +2678,8 @@ void Engine::run(int M) {
             uint16_t *kc = sl.kc, *vc = sl.vc;
             const int cap = sl.cap;
             const bool q8 = sl.kv8;   // int8 rows + one scale per (kv head, row): absmax / 127
-            float *ksc = sl.ks, *vsc = sl.vs;
+            const bool v4 = sl.v4;    // k8v4: V 4-bit
+            float *ksc = sl.ks, *vsc = sl.vs, *vzc = sl.vz;
             const int capS = sl.capS;
             const bool sliding = v.sliding;
             const float qk_clip = c_.qk_clip, rel_clip = c_.rel_clip, cscale = v.sliding ? conv_static : conv_dyn;
@@ -2753,7 +2771,17 @@ void Engine::run(int M) {
                     const float f = 1.f / sycl::sqrt(ss / float(D) + eps);
                     z = bfr(z * f);
                 }
-                if (q8) {   // uniform per launch; the work-group is one head's 128 channels
+                if (q8 && v4 && !isk) {   // k8v4 V (Wrapzii's K8/V4): asymmetric 4-bit, range / 15, integer zero point
+                    const float lo = sycl::reduce_over_group(g, z, sycl::minimum<float>());
+                    const float hi = sycl::reduce_over_group(g, z, sycl::maximum<float>());
+                    const float sc = sycl::fmax((hi - lo) / 15.f, 1.0e-8f);
+                    const float zp = sycl::fmax(0.f, sycl::fmin(15.f, sycl::floor(-lo / sc + 0.5f)));
+                    const uint32_t qi = uint32_t(sycl::fmax(0.f, sycl::fmin(15.f, sycl::floor(z / sc + zp + 0.5f))));
+                    auto sgv = it.get_sub_group();
+                    const uint32_t qn = sycl::select_from_group(sgv, qi, sgv.get_local_linear_id() ^ 1u);
+                    if ((d & 1) == 0) reinterpret_cast<uint8_t*>(vc)[size_t(pos % cap) * (K / 2) + ch / 2] = uint8_t(qi | (qn << 4));
+                    if (d == 0) { vsc[size_t(kh_i) * capS + pos % cap] = sc; vzc[size_t(kh_i) * capS + pos % cap] = zp; }
+                } else if (q8) {   // uniform per launch; the work-group is one head's 128 channels
                     const float am = sycl::reduce_over_group(g, sycl::fabs(z), sycl::maximum<float>());
                     const float sc = am / 127.f;
                     const float qv = am > 0.f ? sycl::rint(z * (127.f / am)) : 0.f;
@@ -2782,7 +2810,7 @@ void Engine::run(int M) {
             if (sl.kv8 && !kv8_native) { kv8_widen(sl, M); kc = kvwk_; vc = kvwv_; }
             const int8_t* k8 = kv8_native ? reinterpret_cast<const int8_t*>(kc) : nullptr;
             const int8_t* v8 = kv8_native ? reinterpret_cast<const int8_t*>(vc) : nullptr;
-            const float *ks8 = sl.ks, *vs8 = sl.vs;
+            const float *ks8 = sl.ks, *vs8 = sl.vs, *vz8 = sl.v4 ? sl.vz : nullptr;
             const int capS = sl.capS;
             if (M == 1) {
                 // split-K decode attention: key blocks of 128 in parallel.  K1 scores + block max/sum,
@@ -2864,7 +2892,16 @@ void Engine::run(int M) {
                             if (k < nk) {
                                 const float w = wl[k];
                                 const size_t rw = size_t((first + c * 128 + k) % cap);
-                                if (v8) {
+                                if (v8 && vz8) {   // k8v4: 8 values = 4 bytes, low nibble first
+                                    const sycl::vec<uint8_t, 4> vv = *reinterpret_cast<const sycl::vec<uint8_t, 4>*>(
+                                        reinterpret_cast<const uint8_t*>(v8) + rw * (K / 2) + (hd + lane * 8) / 2);
+                                    const float ws = w * vs8[size_t(hd / D) * capS + rw], zz = vz8[size_t(hd / D) * capS + rw];
+#pragma unroll
+                                    for (int e = 0; e < 4; ++e) {
+                                        acc[2 * e] = sycl::fma(ws, float(vv[e] & 15u) - zz, acc[2 * e]);
+                                        acc[2 * e + 1] = sycl::fma(ws, float(vv[e] >> 4) - zz, acc[2 * e + 1]);
+                                    }
+                                } else if (v8) {
                                     const sycl::vec<int8_t, 8> vv = *reinterpret_cast<const sycl::vec<int8_t, 8>*>(v8 + rw * K + hd + lane * 8);
                                     const float ws = w * vs8[size_t(hd / D) * capS + rw];
 #pragma unroll
@@ -2938,7 +2975,7 @@ void Engine::run(int M) {
                     sycl::free(o2, q_); sycl::free(b2, q_);
                 } else if (att_es && D == 128 && (cap % 16 == 0 || !v.sliding)) {
                     InkAttnArgs aa{pA, NA, oq, orel, osink, og, H, groups, E, table, kc, vc, cap, K, win, scale, aout, aoutb, Q, posd, M, bs};
-                    if (k8) { aa.ks = ks8; aa.vs = vs8; aa.capS = capS; }   // int8 cache: the key-split kernel reads it
+                    if (k8) { aa.ks = ks8; aa.vs = vs8; aa.capS = capS; aa.vz = vz8; }   // int8 cache: the key-split kernel reads it
                     static const bool att_split = !std::getenv("INK_NO_ATTSPLIT");
                     if (att_split && M <= 8) {   // verify rows: one thread per (head, 256-key slice), then a merge
                         // slices sized like GRIMOIRE's verify attention (~768 threads, >= 32 keys a slice): MEASURED 11-24
@@ -3691,8 +3728,9 @@ static std::atomic<int> g_stop_step{INT_MAX};
 static void on_term(int) { g_term = 1; }
 
 // Memory plan (serve): after the dense weights and the drafter are on the card(s), measure what is left and pick the
-// first setup, in order of speed, that holds the asked context -- or with ctx_max the longest context (up to the
-// model's 1,048,576).  Setups: KV cache bf16 / int8 (full-attention visits only, ~half the bytes); two cards: experts
+// first setup, in order of quality / speed, that holds the asked context -- or with ctx_max the longest context (up to the
+// model's 1,048,576).  Setups: KV cache bf16 / int8 (~half the bytes) / k8v4 (8-bit K + 4-bit V, Wrapzii's K8/V4:
+// ~3/8; full-attention visits only); two cards: experts
 // on both cards (faster) / split; INK_HOST_EXPERTS=auto|N: expert layers in pinned system RAM (slower).
 // Forced by INK_KV=bf16|int8, INK_NO_EPREP=1 / INK_EPREP=1.  INK_VRAM_GB=x plans for an x GiB card (e.g. a 24 GB
 // B60 on a B70), INK_VRAM_RESERVE_GB (0.5) is kept free for the driver, kernels and graphs.
@@ -3704,7 +3742,7 @@ static void plan_memory(std::unique_ptr<Engine>* eng, int cards, const std::vect
         throw std::runtime_error("INK_CTX=" + std::to_string(ctx) + " is longer than this model's context (" + std::to_string(model_max) + ")");
     const char* kv_env = std::getenv("INK_KV");
     const std::string kvs = kv_env ? kv_env : "auto";
-    if (kvs != "auto" && kvs != "bf16" && kvs != "int8") throw std::runtime_error("INK_KV must be auto, bf16 or int8");
+    if (kvs != "auto" && kvs != "bf16" && kvs != "int8" && kvs != "k8v4") throw std::runtime_error("INK_KV must be auto, bf16, int8 or k8v4");
     const bool no_rep = std::getenv("INK_NO_EPREP") != nullptr, only_rep = std::getenv("INK_EPREP") != nullptr;
     const char* he = std::getenv("INK_HOST_EXPERTS");
     const std::string hs = he ? he : "0";
@@ -3731,21 +3769,21 @@ static void plan_memory(std::unique_ptr<Engine>* eng, int cards, const std::vect
         std::printf("memory plan, card %d: %.2f GiB%s, dense weights + drafter %.2f GiB%s, reserve %.2f GiB -> %.2f GiB for experts + context\n",
                     r, card / GiB, card != tot ? " (INK_VRAM_GB)" : "", used / GiB, drv.c_str(), reserve / GiB, budget[r] / GiB);
     }
-    struct Cfg { bool kv8, rep; int nhost; };
+    struct Cfg { int kvm; bool rep; int nhost; };
     std::vector<Cfg> cand;
-    const std::vector<bool> kvo = kvs == "bf16" ? std::vector<bool>{false} : kvs == "int8" ? std::vector<bool>{true} : std::vector<bool>{false, true};
+    const std::vector<int> kvo = kvs == "auto" ? std::vector<int>{0, 1, 2} : std::vector<int>{Engine::kv_mode(kvs)};
     std::vector<bool> repo;
     if (cards == 1) repo = {false};
     else if (no_rep) repo = {false};
     else if (only_rep) repo = {true};
     else repo = {true, false};
-    for (bool k : kvo) for (bool rp : repo) cand.push_back({k, rp, host_fixed});
+    for (int k : kvo) for (bool rp : repo) cand.push_back({k, rp, host_fixed});
     if (host_auto)   // the slowest setups last: the least kv / expert memory, then expert layers in system RAM one by one
         for (int n = 1; n <= cf.layers; ++n) cand.push_back({kvo.back(), repo.back(), n});
     const auto order = eng[0]->host_order();
     auto layers_of = [&](int n) { return std::vector<int>(order.begin(), order.begin() + n); };
     auto need = [&](int r, const Cfg& c, int len) {
-        double b = double(eng[r]->ctx_bytes(len, c.kv8));
+        double b = double(eng[r]->ctx_bytes(len, c.kvm));
         const auto hl = layers_of(c.nhost);
         for (int i = 0; i < cf.layers; ++i)
             if (std::find(hl.begin(), hl.end(), i) == hl.end()) b += double(eng[r]->expert_layer_bytes(i, c.rep));
@@ -3759,7 +3797,7 @@ static void plan_memory(std::unique_ptr<Engine>* eng, int cards, const std::vect
         return lo * 1024;
     };
     auto name = [&](const Cfg& c) {
-        std::string s = std::string(c.kv8 ? "int8" : "bf16") + " KV cache";
+        std::string s = std::string(Engine::kv_name(c.kvm)) + " KV cache";
         if (cards > 1) s += c.rep ? ", experts on both cards" : ", experts split over the cards";
         if (c.nhost) s += ", experts of " + std::to_string(c.nhost) + " layers in system RAM";
         return s;
@@ -3787,7 +3825,7 @@ static void plan_memory(std::unique_ptr<Engine>* eng, int cards, const std::vect
         }
         msg += "\nSet INK_CTX to one of these, or INK_CTX=max";
         if (!host_auto) msg += "; INK_HOST_EXPERTS=auto keeps expert layers in system RAM (slower decode) to free the card";
-        if (kvs == "bf16") msg += "; INK_KV=int8 halves the full-attention cache";
+        if (kvs == "bf16" || kvs == "int8") msg += "; INK_KV=auto also tries int8 and k8v4 (8-bit K, 4-bit V)";
         throw std::runtime_error(msg);
     }
     const Cfg c = cand[size_t(pick)];
@@ -3806,13 +3844,13 @@ static void plan_memory(std::unique_ptr<Engine>* eng, int cards, const std::vect
     }
     for (int r = 0; r < cards; ++r)
         std::printf("memory plan, card %d: experts %.2f GiB + context %.2f GiB of %.2f GiB\n", r,
-                    (need(r, c, ctx) - double(eng[r]->ctx_bytes(ctx, c.kv8))) / GiB, double(eng[r]->ctx_bytes(ctx, c.kv8)) / GiB, budget[r] / GiB);
+                    (need(r, c, ctx) - double(eng[r]->ctx_bytes(ctx, c.kvm))) / GiB, double(eng[r]->ctx_bytes(ctx, c.kvm)) / GiB, budget[r] / GiB);
     std::printf("memory plan: context %d tokens, %s%s\n", ctx, name(c).c_str(),
                 pick > 0 ? " (the faster setups above do not hold this context)" : "");
     std::vector<std::thread> th;
     std::exception_ptr ep[2];
-    for (int r = 1; r < cards; ++r) th.emplace_back([&, r] { try { eng[r]->load_experts(c.rep, hl); eng[r]->alloc_context(ctx, c.kv8); } catch (...) { ep[r] = std::current_exception(); } });
-    try { eng[0]->load_experts(c.rep, hl); eng[0]->alloc_context(ctx, c.kv8); } catch (...) { ep[0] = std::current_exception(); }
+    for (int r = 1; r < cards; ++r) th.emplace_back([&, r] { try { eng[r]->load_experts(c.rep, hl); eng[r]->alloc_context(ctx, c.kvm); } catch (...) { ep[r] = std::current_exception(); } });
+    try { eng[0]->load_experts(c.rep, hl); eng[0]->alloc_context(ctx, c.kvm); } catch (...) { ep[0] = std::current_exception(); }
     for (auto& t : th) t.join();
     for (auto& e : ep) if (e) std::rethrow_exception(e);
     for (int r = 0; r < cards; ++r) eng[r]->print_loaded();
