@@ -54,7 +54,7 @@ using bf16x = sycl::ext::oneapi::bfloat16;
 template <int M> class InkGemv;
 class InkMix; class InkRms; class InkGateCat; class InkGateBlend; class InkEmbed; class InkPost; class InkAtt1; class InkAtt2;
 class InkAttB; class InkAtt3; class InkResid; class InkTopk; class InkMlpConv; class InkArg1; class InkArg2; class InkPos; class InkGu; class InkDown;
-class InkQuantT; template <int> class InkGemvT8; class InkMail; class InkRMN; class InkPosP; class InkPPPack; class InkPPUnpack; class InkGateLow; class InkRouteTopk; class InkAddRoundH; class InkMixS; class InkBias; class InkHist; class InkGather; class InkCombine; class InkDqNv; class InkDqMx; class InkActP; class InkOutB; class InkLowB; class InkGateBlendM; class InkAttT; class InkAddRound; class InkPartial;
+class InkQuantT; template <int> class InkGemvT8; class InkMail; class InkRMN; class InkPosP; class InkPPPack; class InkPPUnpack; class InkGateLow; class InkRouteTopk; class InkAddRoundH; class InkMixS; class InkBias; class InkHist; class InkGather; class InkCombine; class InkDqNv; class InkDqMx; class InkActP; class InkOutB; class InkLowB; class InkGateBlendM; class InkMixNormP; class InkGateBlendN; class InkPPUnpack2; class InkAttT; class InkAddRound; class InkPartial;
 template <int M> class InkGemvM;
 template <int M> class InkGemvT;
 template <int M> class InkGemvTM;
@@ -248,6 +248,12 @@ struct Slot {
 
 struct MixJob { int rows[kMixRows]; int n; const float* query; int out; };
 struct MixBatch { MixJob j[4]; int count; };
+// prompt rows: [residual step] + depth mix of 1..3 queries over the same rows + each query's RMS norm, bf16 out
+struct MNArgs {
+    const float* query[3]{}; const uint16_t* nw[3]{}; uint16_t* nout[3]{}; int cnt = 0;
+    int rows[kMixRows]{}; int n = 0;
+    bool resid = false; const float* pz = nullptr; const float* hist = nullptr; const uint16_t* cw = nullptr; float cs = 0.f; int br = -1;
+};
 struct NormJob { int in; const uint16_t* w; int out; uint16_t* outb; int ldb = 0; };   // ldb: bf16 copy pitch (0 = hidden)
 struct NormBatch { NormJob j[3]; int count; };
 struct GateJob { int cur, msg, out; const uint16_t* gain; const uint16_t* forget; };
@@ -344,7 +350,41 @@ public:
         return pp_last() ? final_token() : -1;
     }
     uint16_t* ppstage_ = nullptr;
-    void pp_alloc(int max_rows) { if (!ppstage_) ppstage_ = dev_.alloc<uint16_t>(size_t(max_rows) * mmax_ * h_); }
+    uint16_t* ppstage2_ = nullptr;
+    std::unique_ptr<sycl::queue> cq_;   // ppm, card 1: copy queue (the next chunk's rows arrive while a chunk runs)
+    sycl::event unpack_ev_[2];
+    void pp_alloc(int max_rows) {
+        if (!ppstage_) ppstage_ = dev_.alloc<uint16_t>(size_t(max_rows) * mmax_ * h_);
+        if (ppm_on_ && !ppstage2_) {
+            ppstage2_ = dev_.alloc<uint16_t>(size_t(max_rows) * mmax_ * h_);
+            cq_ = std::make_unique<sycl::queue>(q_.get_context(), q_.get_device(), sycl::property_list{sycl::property::queue::in_order()});
+        }
+    }
+    // ppm, card 1: a chunk's crossing rows host -> stage buffer `buf` on the copy queue (after that buffer's last unpack)
+    sycl::event pp_fetch(const uint16_t* host, int M, const PPState& s, int buf) {
+        const auto rows = pp_rows(s.next_bank, s.taps);
+        uint16_t* st = buf ? ppstage2_ : ppstage_;
+        const size_t bytes = rows.size() * size_t(M) * h_ * 2;
+        const sycl::event dep = unpack_ev_[buf];
+        return cq_->submit([&](sycl::handler& cgh) { cgh.depends_on(dep); cgh.memcpy(st, host, bytes); });
+    }
+    // ... and into the pool rows on the compute queue once the copy is done (= pp_import's unpack)
+    void pp_unpack(int M, const PPState& s, int buf, const sycl::event& fetched) {
+        pp_in_ = s;
+        const auto rows = pp_rows(s.next_bank, s.taps);
+        const uint16_t* st = buf ? ppstage2_ : ppstage_;
+        const int h = h_;
+        sycl::event e;
+        for (size_t k = 0; k < rows.size(); ++k) {
+            float* dst = row(rows[k]);
+            const uint16_t* sv = st + k * size_t(M) * h;
+            e = q_.submit([&](sycl::handler& cgh) {
+                if (k == 0) cgh.depends_on(fetched);
+                cgh.parallel_for<InkPPUnpack2>(sycl::range<1>(size_t(M) * h), [=](sycl::id<1> i) { dst[i[0]] = bfw(sv[i[0]]); });
+            });
+        }
+        unpack_ev_[buf] = e;
+    }
     void sync_all() { q_.wait(); }
     // defer: load only the dense part; the caller (serve) plans the memory, then calls load_experts + alloc_context.
     // limit 0 with defer = "as long as fits" (the plan sets it; until then the model's maximum).
@@ -397,10 +437,14 @@ public:
         if (taps && pp_last() && f2_.ok) f2_commit(pos_, 0, M);
         pos_ += M;
     }
-    std::vector<uint8_t> f2_ctx_pack();   // the DFlash2 drafter's context rings (card 1 -> card 0 after ppm)
-    void f2_ctx_unpack(const std::vector<uint8_t>& in);
-    std::vector<uint8_t> ppm_pack(int P);
-    void ppm_unpack(const std::vector<uint8_t>& in, int P);
+    // after ppm: the DFlash2 drafter's context rings (card 1 -> card 0) and the kv / history halves (both ways), through
+    // host memory pinned for both cards (async copies, one wait)
+    size_t f2_ctx_size() const;
+    void f2_ctx_pack(uint8_t* out);
+    void f2_ctx_unpack(const uint8_t* in, size_t n);
+    size_t ppm_pack_size(int P) const;
+    void ppm_pack(int P, uint8_t* out);
+    void ppm_unpack(const uint8_t* in, size_t n, int P);
     void load_mtp(const std::string& path);
     std::vector<int> mtp_step(int t, const int* forced = nullptr);
     // ---- sampling (OpenAI server): temperature / top-k / top-p, exact speculative sampling on the verify rows
@@ -561,10 +605,11 @@ private:
     template <int MODE> void gemv(const uint16_t* W, int rows, int K, const float* x0, float* y0, int end0, const float* x1, float* y1, int end1,
                                   const float* x2, float* y2, float cap = 0.f);
     void mix(const MixBatch& b, int M, int m0 = 0);
+    void mix_norm_p(const MNArgs& A, int M);
     void mix_small(const MixBatch& b, int M, int m0);
     void resid_mix_norm(const uint16_t* aconv, float* ahist, int br, const MixJob& J, const uint16_t* nw, int nout);
     void rms(const NormBatch& b, int M, int m0 = 0);
-    void gates(const GateBatch& b, const Layer& Ly, const int* ctrl, int M);
+    void gates(const GateBatch& b, const Layer& Ly, const int* ctrl, int M, const uint16_t* const* nw = nullptr, uint16_t* const* nout = nullptr);
     void experts_decode(const Layer& Ly);
     void experts_prompt(const Layer& Ly, int M);
     void experts_combine(int M, int mr0, int mr1);
@@ -1030,93 +1075,108 @@ void Engine::load_ppm(int S) {
         Ly.WpF = dev_.alloc<uint16_t>(stage.size());
         q_.memcpy(Ly.WpF, stage.data(), stage.size() * 2).wait();
     }
-    pp_alloc(3 + kMaxBankRows + 2);   // + TAP0 / TAP1
     ppm_on_ = true;
+    pp_alloc(3 + kMaxBankRows + 2);   // + TAP0 / TAP1 (+ card 1's second stage buffer and copy queue)
 }
 
 // this card's stage visits: the other card's kv heads (staging rows) and the other half of the k / v convolution
 // histories (one card's layout [3][K] after the pass), the attention / MLP convolution histories [3][h]
-std::vector<uint8_t> Engine::ppm_pack(int P) {
+// the cache rows a hand-over moves: a full visit's [0, min(P, cap)); a window visit's last min(P, win) positions (all
+// that later rows read), in ring order: one or two [ring index, count) runs
+struct PpmSeg { size_t a, n; };
+static int ppm_segs(const Slot& sl, bool sliding, int P, PpmSeg* sg) {
+    if (!sliding) { sg[0] = {0, size_t(std::min(P, sl.cap))}; return 1; }
+    const int n = std::min(P, sl.win), a = (P - n) % sl.cap;
+    if (a + n <= sl.cap) { sg[0] = {size_t(a), size_t(n)}; return 1; }
+    sg[0] = {size_t(a), size_t(sl.cap - a)};
+    sg[1] = {0, size_t(n - (sl.cap - a))};
+    return 2;
+}
+
+size_t Engine::ppm_pack_size(int P) const {
+    const int Kh = c_.local.kv_heads * c_.local.head_dim / 2;
+    size_t b = 0;
+    for (int vi = 0; vi < int(visits_.size()); ++vi) {
+        if (!ppm_mine(vi)) continue;
+        PpmSeg sg[2];
+        const int ns = ppm_segs(S_[visits_[vi].cache_slot], visits_[vi].sliding, P, sg);
+        for (int k = 0; k < ns; ++k) b += 2 * sg[k].n * Kh * 2;
+        b += 2 * 3 * size_t(Kh) * 4 + 2 * 3 * size_t(h_) * 4;
+    }
+    return b;
+}
+
+// this card's stage visits: the staging rows (the peer's kv heads), the peer's half of the k / v histories, the
+// attention / MLP histories
+void Engine::ppm_pack(int P, uint8_t* out) {
     const int K = c_.local.kv_heads * c_.local.head_dim, Kh = K / 2, kvo = rank_ * (c_.local.kv_heads / 2);
     const int okv = kvo == 0 ? c_.local.kv_heads / 2 : 0, D = c_.local.head_dim;
-    std::vector<uint8_t> out;
-    std::vector<float> hk(3 * size_t(K));
+    size_t o = 0;
     q_.wait();
     for (int vi = 0; vi < n_visits(); ++vi) {
         if (!ppm_mine(vi)) continue;
         const Slot& sl = S_[visits_[vi].cache_slot];
-        const size_t rows = visits_[vi].sliding ? size_t(sl.cap) : size_t(std::min(P, sl.cap)), kvb = rows * Kh * 2;
-        const size_t o = out.size();
-        out.resize(o + 2 * kvb + 2 * 3 * Kh * 4 + 2 * 3 * size_t(h_) * 4);
-        q_.memcpy(out.data() + o, sl.kc2, kvb);
-        q_.memcpy(out.data() + o + kvb, sl.vc2, kvb);
-        size_t w = o + 2 * kvb;
-        for (float* hsrc : {sl.khist, sl.vhist}) {
-            q_.memcpy(hk.data(), hsrc, hk.size() * 4).wait();
-            for (int e = 0; e < 3; ++e) std::memcpy(out.data() + w + size_t(e) * Kh * 4, hk.data() + size_t(e) * K + size_t(okv) * D, size_t(Kh) * 4);
-            w += 3 * size_t(Kh) * 4;
-        }
-        q_.memcpy(out.data() + w, sl.ahist, 3 * size_t(h_) * 4);
-        q_.memcpy(out.data() + w + 3 * size_t(h_) * 4, sl.mhist, 3 * size_t(h_) * 4);
-        q_.wait();
+        PpmSeg sg[2];
+        const int ns = ppm_segs(sl, visits_[vi].sliding, P, sg);
+        for (const uint16_t* src : {sl.kc2, sl.vc2})
+            for (int k = 0; k < ns; ++k) { q_.memcpy(out + o, src + sg[k].a * Kh, sg[k].n * Kh * 2); o += sg[k].n * Kh * 2; }
+        for (const float* hsrc : {sl.khist, sl.vhist})
+            for (int e = 0; e < 3; ++e) { q_.memcpy(out + o, hsrc + size_t(e) * K + size_t(okv) * D, size_t(Kh) * 4); o += size_t(Kh) * 4; }
+        q_.memcpy(out + o, sl.ahist, 3 * size_t(h_) * 4); o += 3 * size_t(h_) * 4;
+        q_.memcpy(out + o, sl.mhist, 3 * size_t(h_) * 4); o += 3 * size_t(h_) * 4;
     }
-    return out;
+    q_.wait();
 }
 
 // the peer's stage visits: its staging rows are this card's kv heads -> this card's TP slots; its history halves ->
-// this card's TP layout [3][K / 2]; then this card's own stage visits: its histories from one card's layout to the TP
-// layout (its own heads)
-void Engine::ppm_unpack(const std::vector<uint8_t>& in, int P) {
+// this card's TP layout [3][K / 2]; then this card's own stage visits: its k / v histories from one card's layout to
+// the TP layout (its own heads), device copies in order (each source lies past the earlier destinations)
+void Engine::ppm_unpack(const uint8_t* in, size_t n, int P) {
     const int K = c_.local.kv_heads * c_.local.head_dim, Kh = K / 2, kvo = rank_ * (c_.local.kv_heads / 2), D = c_.local.head_dim;
     size_t r = 0;
-    std::vector<float> hk(3 * size_t(K));
     for (int vi = 0; vi < n_visits(); ++vi) {
         if (ppm_mine(vi)) continue;
         const Slot& sl = S_[visits_[vi].cache_slot];
-        const size_t rows = visits_[vi].sliding ? size_t(sl.cap) : size_t(std::min(P, sl.cap)), kvb = rows * Kh * 2;
-        if (r + 2 * kvb + 2 * 3 * Kh * 4 + 2 * 3 * size_t(h_) * 4 > in.size()) throw std::runtime_error("ppm: short hand-over");
-        q_.memcpy(sl.kc, in.data() + r, kvb);
-        q_.memcpy(sl.vc, in.data() + r + kvb, kvb);
-        r += 2 * kvb;
-        q_.memcpy(sl.khist, in.data() + r, 3 * size_t(Kh) * 4); r += 3 * size_t(Kh) * 4;
-        q_.memcpy(sl.vhist, in.data() + r, 3 * size_t(Kh) * 4); r += 3 * size_t(Kh) * 4;
-        q_.memcpy(sl.ahist, in.data() + r, 3 * size_t(h_) * 4); r += 3 * size_t(h_) * 4;
-        q_.memcpy(sl.mhist, in.data() + r, 3 * size_t(h_) * 4); r += 3 * size_t(h_) * 4;
-        q_.wait();
+        PpmSeg sg[2];
+        const int ns = ppm_segs(sl, visits_[vi].sliding, P, sg);
+        size_t need = 2 * 3 * size_t(Kh) * 4 + 2 * 3 * size_t(h_) * 4;
+        for (int k = 0; k < ns; ++k) need += 2 * sg[k].n * Kh * 2;
+        if (r + need > n) throw std::runtime_error("ppm: short hand-over");
+        for (uint16_t* dst : {sl.kc, sl.vc})
+            for (int k = 0; k < ns; ++k) { q_.memcpy(dst + sg[k].a * Kh, in + r, sg[k].n * Kh * 2); r += sg[k].n * Kh * 2; }
+        q_.memcpy(sl.khist, in + r, 3 * size_t(Kh) * 4); r += 3 * size_t(Kh) * 4;
+        q_.memcpy(sl.vhist, in + r, 3 * size_t(Kh) * 4); r += 3 * size_t(Kh) * 4;
+        q_.memcpy(sl.ahist, in + r, 3 * size_t(h_) * 4); r += 3 * size_t(h_) * 4;
+        q_.memcpy(sl.mhist, in + r, 3 * size_t(h_) * 4); r += 3 * size_t(h_) * 4;
     }
-    if (r != in.size()) throw std::runtime_error("ppm: hand-over size");
-    std::vector<float> tp(3 * size_t(Kh));
+    if (r != n) throw std::runtime_error("ppm: hand-over size");
     for (int vi = 0; vi < n_visits(); ++vi) {
         if (!ppm_mine(vi)) continue;
         const Slot& sl = S_[visits_[vi].cache_slot];
-        for (float* hh : {sl.khist, sl.vhist}) {
-            q_.memcpy(hk.data(), hh, hk.size() * 4).wait();
-            for (int e = 0; e < 3; ++e) std::memcpy(tp.data() + size_t(e) * Kh, hk.data() + size_t(e) * K + size_t(kvo) * D, size_t(Kh) * 4);
-            q_.memcpy(hh, tp.data(), tp.size() * 4).wait();
-        }
+        for (float* hh : {sl.khist, sl.vhist})
+            for (int e = 0; e < 3; ++e) {
+                const size_t src = size_t(e) * K + size_t(kvo) * D, dst = size_t(e) * Kh;
+                if (src != dst) q_.memcpy(hh + dst, hh + src, size_t(Kh) * 4);
+            }
     }
+    q_.wait();
 }
 
-std::vector<uint8_t> Engine::f2_ctx_pack() {
-    std::vector<uint8_t> out;
-    if (!f2_.ok) return out;
-    const size_t b = size_t(f2_.cap) * f2_.kvh * 128 * 2;
-    q_.wait();
-    for (const auto& L : f2_.Ly) {
-        const size_t o = out.size();
-        out.resize(o + 2 * b);
-        q_.memcpy(out.data() + o, L.kc, b);
-        q_.memcpy(out.data() + o + b, L.vc, b);
-    }
-    q_.wait();
-    return out;
-}
-void Engine::f2_ctx_unpack(const std::vector<uint8_t>& in) {
+size_t Engine::f2_ctx_size() const { return f2_.ok ? 2 * size_t(f2_.cap) * f2_.kvh * 128 * 2 * f2_.Ly.size() : 0; }
+void Engine::f2_ctx_pack(uint8_t* out) {
     if (!f2_.ok) return;
     const size_t b = size_t(f2_.cap) * f2_.kvh * 128 * 2;
-    if (in.size() != 2 * b * f2_.Ly.size()) throw std::runtime_error("ppm: drafter context size");
+    size_t o = 0;
+    q_.wait();
+    for (const auto& L : f2_.Ly) { q_.memcpy(out + o, L.kc, b); q_.memcpy(out + o + b, L.vc, b); o += 2 * b; }
+    q_.wait();
+}
+void Engine::f2_ctx_unpack(const uint8_t* in, size_t n) {
+    if (!f2_.ok) return;
+    const size_t b = size_t(f2_.cap) * f2_.kvh * 128 * 2;
+    if (n != 2 * b * f2_.Ly.size()) throw std::runtime_error("ppm: drafter context size");
     size_t r = 0;
-    for (const auto& L : f2_.Ly) { q_.memcpy(L.kc, in.data() + r, b); q_.memcpy(L.vc, in.data() + r + b, b); r += 2 * b; }
+    for (const auto& L : f2_.Ly) { q_.memcpy(L.kc, in + r, b); q_.memcpy(L.vc, in + r + b, b); r += 2 * b; }
     q_.wait();
 }
 
@@ -1810,6 +1870,124 @@ void Engine::mix(const MixBatch& b, int M, int m0) {
     });
 }
 
+void Engine::mix_norm_p(const MNArgs& A, int M) {
+    // one 256-thread work-group a row; a thread owns elements lid + t * 256 in every step (residual, mix, norm), so it
+    // reads back only what it wrote.  Residual = InkResid's arithmetic, mix = InkMix's (rows, fma order, reductions),
+    // norm = InkRms's formula; outputs bf16 only (prompt rows: the GEMMs, router and expert gather read bf16)
+    float* pool = pool_;
+    const int h = h_;
+    const size_t RS = rs_;
+    const float f = 1.f / std::sqrt(float(h)), eps = c_.eps;
+    const int* posd = pos_d_;
+    constexpr int WG = 256, PT = 9;
+    if (h > WG * PT) throw std::runtime_error("mix_norm_p: hidden > 2304");
+    q_.submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> red(sycl::range<1>(16 * 2 * kMixRows), cgh);
+        sycl::local_accessor<float, 1> tot(sycl::range<1>(2 * kMixRows), cgh);
+        cgh.parallel_for<InkMixNormP>(sycl::nd_range<1>(size_t(M) * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const int m = int(it.get_group(0));
+            const size_t mo = size_t(m) * h;
+            const int lid = int(it.get_local_id(0));
+            auto sg = it.get_sub_group();
+            const int sgid = int(sg.get_group_linear_id()), lane = int(sg.get_local_linear_id());
+            if (A.resid) {
+                const int pos = *posd + m;
+                const float* zr = pool + size_t(Z) * RS;
+                const float* pz = A.pz;
+                const float* hist = A.hist;
+                const uint16_t* w = A.cw;
+                auto zat = [&](int mm, int ch) { return pz ? bfr(zr[size_t(mm) * h + ch] + pz[size_t(mm) * h + ch]) : zr[size_t(mm) * h + ch]; };
+#pragma unroll
+                for (int t = 0; t < PT; ++t) {
+                    const int ch = lid + t * WG;
+                    if (ch >= h) continue;
+                    const float x = bfr(zat(m, ch));
+                    float sum = 0.f;
+#pragma unroll
+                    for (int lag = 0; lag < 4; ++lag) {
+                        const float xl = lag == 0 ? x : (m - lag >= 0 ? bfr(zat(m - lag, ch)) : hist[size_t(((pos - lag) % 3 + 3) % 3) * h + ch]);
+                        if (lag <= pos) sum += xl * bfw(w[ch * 4 + 3 - lag]);
+                    }
+                    const float out = bfr((x + sum) * A.cs);
+                    const size_t o = mo + ch;
+                    const float hid = pool[size_t(HID) * RS + o];
+                    if (A.br >= 0) { pool[size_t(A.br) * RS + o] = hid; pool[size_t(RES) * RS + o] = out; }
+                    else pool[size_t(RES) * RS + o] = out + hid;
+                }
+            }
+            const int n = A.n;
+            float v[kMixRows][PT];
+            float ss[kMixRows];
+#pragma unroll
+            for (int r = 0; r < kMixRows; ++r) {
+                ss[r] = 0.f;
+#pragma unroll
+                for (int t = 0; t < PT; ++t) {
+                    const int i = lid + t * WG;
+                    v[r][t] = (r < n && i < h) ? pool[size_t(A.rows[r]) * RS + mo + i] : 0.f;
+                    ss[r] = sycl::fma(v[r][t], v[r][t], ss[r]);
+                }
+            }
+            for (int j = 0; j < A.cnt; ++j) {
+                const float* query = j == 0 ? A.query[0] : (j == 1 ? A.query[1] : A.query[2]);
+                const uint16_t* nw = j == 0 ? A.nw[0] : (j == 1 ? A.nw[1] : A.nw[2]);
+                uint16_t* yo = j == 0 ? A.nout[0] : (j == 1 ? A.nout[1] : A.nout[2]);
+                float qd[kMixRows];
+#pragma unroll
+                for (int r = 0; r < kMixRows; ++r) {
+                    qd[r] = 0.f;
+#pragma unroll
+                    for (int t = 0; t < PT; ++t) {
+                        const int i = lid + t * WG;
+                        const float qv = i < h ? query[i] : 0.f;
+                        qd[r] = sycl::fma(qv, v[r][t], qd[r]);
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < kMixRows; ++r)
+                    if (r < n) {
+                        const float a = sycl::reduce_over_group(sg, ss[r], sycl::plus<float>());
+                        const float c = sycl::reduce_over_group(sg, qd[r], sycl::plus<float>());
+                        if (lane == 0) { red[sgid * 2 * kMixRows + r] = a; red[sgid * 2 * kMixRows + kMixRows + r] = c; }
+                    }
+                sycl::group_barrier(it.get_group());
+                if (lid < 2 * kMixRows) { float t = 0.f; for (int g = 0; g < 16; ++g) t += red[g * 2 * kMixRows + lid]; tot[lid] = t; }
+                sycl::group_barrier(it.get_group());
+                float inv[kMixRows], sc[kMixRows];
+                float high = -INFINITY;
+#pragma unroll
+                for (int r = 0; r < kMixRows; ++r)
+                    if (r < n) { inv[r] = 1.f / sycl::sqrt(tot[r] / float(h) + 1e-6f); sc[r] = tot[kMixRows + r] * inv[r] * f; high = sycl::fmax(high, sc[r]); }
+                float sum = 0.f;
+#pragma unroll
+                for (int r = 0; r < kMixRows; ++r)
+                    if (r < n) { sc[r] = sycl::exp(sc[r] - high); sum += sc[r]; }
+                float o[PT];
+                float sn = 0.f;
+#pragma unroll
+                for (int t = 0; t < PT; ++t) {
+                    const int i = lid + t * WG;
+                    o[t] = 0.f;
+                    if (i >= h) continue;
+                    float a = 0.f;
+#pragma unroll
+                    for (int r = 0; r < kMixRows; ++r)
+                        if (r < n) a += (v[r][t] * inv[r]) * (sc[r] / sum);
+                    o[t] = a;
+                    sn += a * a;
+                }
+                sn = sycl::reduce_over_group(it.get_group(), sn, sycl::plus<float>());
+                const float rr = 1.f / sycl::sqrt(sn / float(h) + eps);
+#pragma unroll
+                for (int t = 0; t < PT; ++t) {
+                    const int i = lid + t * WG;
+                    if (i < h) yo[mo + i] = tobf(bfr((o[t] * rr) * bfw(nw[i])));
+                }
+            }
+        });
+    });
+}
+
 void Engine::rms(const NormBatch& b, int M, int m0) {
     float* pool = pool_;
     const int h = h_;
@@ -1836,7 +2014,7 @@ void Engine::rms(const NormBatch& b, int M, int m0) {
 }
 
 // gate(cur, msg): low = dense([norm(cur), norm(msg)], down, rank); out = (1 - tanh(forget.low)) cur + tanh(gain.low) msg
-void Engine::gates(const GateBatch& b, const Layer& Ly, const int* ctrl, int M) {
+void Engine::gates(const GateBatch& b, const Layer& Ly, const int* ctrl, int M, const uint16_t* const* nw, uint16_t* const* nout) {
     float* pool = pool_;
     float* xcat = xcat_;
     uint16_t* xcatb = xcatb_;
@@ -1917,6 +2095,38 @@ void Engine::gates(const GateBatch& b, const Layer& Ly, const int* ctrl, int M) 
                 b70::launch_gemm_fast(q_, wf, reinterpret_cast<const bf16x*>(lb), F, M);
             }
             const GateJob J = b.j[j];
+            if (nw && nout) {
+                // the blend and the RMS norm that reads it, one work-group a row (the blended row stays in registers;
+                // same blend and norm formulas as InkGateBlendM + InkRms, bf16 out)
+                const uint16_t* wn = nw[j];
+                uint16_t* yo = nout[j];
+                if (h > 256 * 9) throw std::runtime_error("gates: hidden > 2304");
+                q_.parallel_for<InkGateBlendN>(sycl::nd_range<1>(size_t(M) * 256, 256), [=](sycl::nd_item<1> it) {
+                    const size_t mo = size_t(it.get_group(0)) * h;
+                    const int lid = int(it.get_local_id(0));
+                    float o[9];
+                    float ss = 0.f;
+#pragma unroll
+                    for (int k = 0; k < 9; ++k) {
+                        const int i = lid + k * 256;
+                        o[k] = 0.f;
+                        if (i < h) {
+                            const size_t t = mo + i;
+                            const float c = pool[size_t(J.cur) * RS + t], mm = pool[size_t(J.msg) * RS + t];
+                            o[k] = (1.f - sycl::tanh(F[t])) * c + sycl::tanh(G[t]) * mm;
+                            ss += o[k] * o[k];
+                        }
+                    }
+                    ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
+                    const float r = 1.f / sycl::sqrt(ss / float(h) + eps);
+#pragma unroll
+                    for (int k = 0; k < 9; ++k) {
+                        const int i = lid + k * 256;
+                        if (i < h) yo[mo + i] = tobf(bfr((o[k] * r) * bfw(wn[i])));
+                    }
+                });
+                continue;
+            }
             q_.parallel_for<InkGateBlendM>(sycl::range<1>(size_t(M) * h), [=](sycl::id<1> id) {
                 const size_t t = id[0];
                 const float c = pool[size_t(J.cur) * RS + t], mm = pool[size_t(J.msg) * RS + t];
@@ -2938,7 +3148,23 @@ void Engine::run(int M) {
             mix(mb, M);
         }
         int in[3] = {HID, HID, HID};
-        if (i) {
+        static const bool fuse_glue = !std::getenv("INK_NO_FUSE_GLUE");   // prompt rows: glue chains in one kernel each
+        static const int tapmode_a = std::getenv("INK_TAPMODE") ? std::atoi(std::getenv("INK_TAPMODE")) : 0;
+        const bool fuse_a = fuse_glue && M >= 32 && i && !v.has_message && !(taps_on && tapmode_a == 2);
+        bool normed = false;
+        if (fuse_a) {
+            const int nin = v.sliding ? 1 : 3;
+            const MixJob J = job(bank, HID, Ly.aq, X0);
+            MNArgs A{};
+            for (int r = 0; r < J.n; ++r) A.rows[r] = J.rows[r];
+            A.n = J.n;
+            const uint16_t* w[3] = {Ly.nq, Ly.nk, Ly.nv};
+            for (int j = 0; j < nin; ++j) { A.query[j] = Ly.aq + (v.sliding ? 0 : size_t(j) * h); A.nw[j] = w[j]; A.nout[j] = nb_ + size_t(j) * MM * h; }
+            A.cnt = nin;
+            mix_norm_p(A, M);
+            normed = true;
+        }
+        if (i && !fuse_a) {
             MixBatch mb{};
             const int nin = v.sliding ? 1 : 3;
             for (int j = 0; j < nin; ++j) mb.j[j] = job(bank, HID, Ly.aq + (v.sliding ? 0 : size_t(j) * h), X0 + j);
@@ -2955,12 +3181,19 @@ void Engine::run(int M) {
             int ctrl[3] = {0, 1, 2};
             for (int j = 0; j < 3; ++j) gb.j[j] = GateJob{in[j], M0 + j, G0 + j, Ly.cgain[j], Ly.cforget[j]};
             gb.count = 3;
-            gates(gb, Ly, ctrl, M);
+            const bool fuse_g = fuse_glue && M >= 32;
+            const uint16_t* gw[3] = {Ly.nq, Ly.nk, Ly.nv};
+            uint16_t* go[3] = {nb_, nb_ + size_t(MM) * h, nb_ + 2 * size_t(MM) * h};
+            gates(gb, Ly, ctrl, M, fuse_g ? gw : nullptr, fuse_g ? go : nullptr);
             for (int j = 0; j < 3; ++j) in[j] = G0 + j;
+            normed = fuse_g;
         }
         int nrm[3];
         bool same = false;
-        {
+        if (normed) {   // the fused kernels wrote the bf16 GEMM inputs (nb_)
+            same = v.sliding && !v.has_message;
+            nrm[0] = N0; nrm[1] = same ? N0 : N1; nrm[2] = same ? N0 : N2;
+        } else {
             NormBatch nb{};
             const bool gemm = M >= 32 || (gsm_ && M <= 8);
             const bool pad4 = (i4_ && M <= 8 && Ly.Wp4.pay) || (i8v_ && M >= 2 && M <= 8 && Ly.WpR);
@@ -3578,7 +3811,21 @@ void Engine::run(int M) {
             bank_row = BANK0 + next_bank++;
         }
         static const bool rmn_off = !std::getenv("INK_RMN");   // fused residual/mix/norm: opt-in (measured slower, not bit-identical)
-        if (M == 1 && !rmn_off && h <= 3072 && c_.conv >= 2) {
+        const bool fuse_m = fuse_glue && M >= 32 && !v.has_message && !verify_ && c_.conv == 4;
+        if (fuse_m) {
+            // residual step + MLP mix + MLP norm in one kernel (bf16 out = the router's / experts' input)
+            if (bank_row >= 0) bank.push_back(bank_row);
+            const MixJob J = job(bank, RES, Ly.mq, XM);
+            MNArgs A{};
+            for (int r = 0; r < J.n; ++r) A.rows[r] = J.rows[r];
+            A.n = J.n;
+            A.query[0] = Ly.mq; A.nw[0] = Ly.nm; A.nout[0] = nmb_; A.cnt = 1;
+            A.resid = true; A.pz = peer_in_; A.hist = sl.ahist; A.cw = Ly.aconv; A.cs = conv_static; A.br = bank_row;
+            peer_in_ = nullptr;
+            mix_norm_p(A, M);
+            hist_update(sl.ahist, row(Z), h, h, M);
+            nr_in_ = -1;
+        } else if (M == 1 && !rmn_off && h <= 3072 && c_.conv >= 2) {
             // fused residual + MLP mix (+ norm when no message gate follows)
             if (bank_row >= 0) bank.push_back(bank_row);
             resid_mix_norm(Ly.aconv, sl.ahist, bank_row, job(bank, RES, Ly.mq, XM), Ly.nm, v.has_message ? -1 : NM);
@@ -3659,17 +3906,22 @@ void Engine::run(int M) {
         if (bank_row >= 0) bank.push_back(bank_row);
         { MixBatch mb{}; mb.j[0] = job(bank, RES, Ly.mq, XM); mb.count = 1; mix(mb, M); }
         int xm = XM;
+        bool mlp_normed = false;
         if (v.has_message) {
             GateBatch gb{};
             int ctrl[1] = {3};
             gb.j[0] = GateJob{XM, M3, GM, Ly.cgain[3], Ly.cforget[3]};
             gb.count = 1;
-            gates(gb, Ly, ctrl, M);
+            const bool fuse_g = fuse_glue && M >= 32;
+            const uint16_t* gw[1] = {Ly.nm};
+            uint16_t* go[1] = {nmb_};
+            gates(gb, Ly, ctrl, M, fuse_g ? gw : nullptr, fuse_g ? go : nullptr);
             xm = GM;
+            mlp_normed = fuse_g;
         }
         static const bool norm_route = std::getenv("INK_NORM_ROUTE") != nullptr;   // 2..8 rows: MLP norm + router + top-k in one launch (MEASURED 11-24: no gain, 1 card 33.4 -> 33.3, 2 cards 24.2 -> 24.4 ms/step; opt-in)
         nr_in_ = (norm_route && M >= 2 && M <= 8 && h == 2304 && c_.experts <= 128 && c_.top_k == 8) ? xm : -1;
-        if (nr_in_ < 0) { NormBatch nb{}; nb.j[0] = NormJob{xm, Ly.nm, NM, M >= 2 ? nmb_ : nullptr}; nb.count = 1; rms(nb, M); }
+        if (nr_in_ < 0 && !mlp_normed) { NormBatch nb{}; nb.j[0] = NormJob{xm, Ly.nm, NM, M >= 2 ? nmb_ : nullptr}; nb.count = 1; rms(nb, M); }
         }
         mark(3);
         // router: sigmoid scores, top-k by score + bias, weights = scale * score / sum, sorted by expert id
@@ -4290,15 +4542,20 @@ int serve_main(int argc, char** argv) {
         uint16_t* slot[2] = {nullptr, nullptr};
         int ready[2] = {-1, -1}; bool busy[2] = {false, false};
         Engine::PPState st[2];
-        std::vector<uint8_t> pack[2], f2pack;
+        uint8_t* xb[2] = {nullptr, nullptr}; size_t xcap[2] = {0, 0}, xn[2] = {0, 0}, f2n = 0;   // end hand-over
     } ppc;
+    // host memory pinned for BOTH cards (USM host memory of one card's context is pageable to the other's)
+    auto pin2 = [&](size_t bytes) {
+        const size_t n = (bytes + 4095) / 4096 * 4096;
+        void* p = std::aligned_alloc(4096, n);
+        if (!p) throw std::runtime_error("ppm: host memory");
+        for (int r = 0; r < cards; ++r) sycl::ext::oneapi::experimental::prepare_for_device_copy(p, n, qs[r]);
+        return static_cast<uint8_t*>(p);
+    };
     std::barrier<> ppm_bar(cards);
     if (ppm) {
         const size_t el = size_t(3 + 16 + 2) * chunk * eng[0]->config().hidden;   // crossing rows + TAP0 / TAP1
-        for (int k = 0; k < 2; ++k) {
-            ppc.slot[k] = sycl::malloc_host<uint16_t>(el, qs[0]);
-            if (!ppc.slot[k]) throw std::runtime_error("ppm: pinned slots");
-        }
+        for (int k = 0; k < 2; ++k) ppc.slot[k] = reinterpret_cast<uint16_t*>(pin2(el * sizeof(uint16_t)));
     }
     // the pipeline part of a prompt: ids [0, P) in chunks (the last one may be short), both cards' threads; the chunks
     // within the drafter's reach of the end (its 2,048-position context) carry the taps (card 1 commits the drafter);
@@ -4338,19 +4595,36 @@ int serve_main(int argc, char** argv) {
                 g_tp_progress = now_ms();
             }
         } else {
+            // card 0 is usually a chunk ahead: chunk k + 1's rows are copied on the copy queue while chunk k runs
+            sycl::event fev[2];
+            Engine::PPState sts[2];
+            int fetched = -1;
+            auto try_fetch = [&](size_t k, bool block) {
+                const int sidx = int(k % 2);
+                {
+                    std::unique_lock<std::mutex> l(ppc.mu);
+                    if (block) ppc.cv.wait(l, [&] { return ppc.ready[sidx] == int(k); });
+                    else if (ppc.ready[sidx] != int(k)) return;
+                    sts[sidx] = ppc.st[sidx];
+                }
+                fev[sidx] = E.pp_fetch(ppc.slot[sidx], ch[k].second, sts[sidx], sidx);
+                fetched = int(k);
+            };
             for (size_t k = 0; k < ch.size(); ++k) {
                 const int sidx = int(k % 2);
-                Engine::PPState st;
                 auto a = tic();
-                { std::unique_lock<std::mutex> l(ppc.mu); ppc.cv.wait(l, [&] { return ppc.ready[sidx] == int(k); }); st = ppc.st[sidx]; }
-                t_wait += ms(a); a = tic();
-                E.pp_import(ppc.slot[sidx], ch[k].second, st);
-                E.sync_all();
-                t_x += ms(a);
+                if (fetched < int(k)) try_fetch(k, true);
+                fev[sidx].wait();
+                t_wait += ms(a);
                 { std::lock_guard<std::mutex> l(ppc.mu); ppc.ready[sidx] = -1; ppc.busy[sidx] = false; }
                 ppc.cv.notify_all();
                 a = tic();
-                E.ppm_chunk(ids.data() + ch[k].first, ch[k].second, st.taps);
+                E.pp_unpack(ch[k].second, sts[sidx], sidx, fev[sidx]);
+                if (k + 1 < ch.size()) try_fetch(k + 1, false);
+                t_x += ms(a);
+                a = tic();
+                E.ppm_chunk(ids.data() + ch[k].first, ch[k].second, sts[sidx].taps);
+                if (k + 1 < ch.size() && fetched < int(k + 1)) try_fetch(k + 1, false);
                 if (tm) { E.sync_all(); t_ch.push_back(ms(a)); t_run += t_ch.back(); }
                 g_tp_progress = now_ms();
             }
@@ -4359,11 +4633,24 @@ int serve_main(int argc, char** argv) {
         E.sync_all();
         const double t_loop = ms(t00);
         auto af = tic();
-        ppc.pack[r] = E.ppm_pack(P);
-        if (r == 1) ppc.f2pack = E.f2_ctx_pack();
+        {
+            const size_t pn = E.ppm_pack_size(P), fn = r == 1 ? E.f2_ctx_size() : 0;
+            if (pn + fn > ppc.xcap[r]) {   // grown on demand, kept for later prompts
+                if (ppc.xb[r]) {
+                    for (int c = 0; c < cards; ++c) sycl::ext::oneapi::experimental::release_from_device_copy(ppc.xb[r], qs[c]);
+                    std::free(ppc.xb[r]);
+                }
+                ppc.xcap[r] = (pn + fn) + (pn + fn) / 4;
+                ppc.xb[r] = pin2(ppc.xcap[r]);
+            }
+            E.ppm_pack(P, ppc.xb[r]);
+            if (r == 1) E.f2_ctx_pack(ppc.xb[r] + pn);
+            ppc.xn[r] = pn;
+            if (r == 1) ppc.f2n = fn;
+        }
         ppm_bar.arrive_and_wait();
-        E.ppm_unpack(ppc.pack[1 - r], P);
-        if (r == 0) E.f2_ctx_unpack(ppc.f2pack);
+        E.ppm_unpack(ppc.xb[1 - r], ppc.xn[1 - r], P);
+        if (r == 0) E.f2_ctx_unpack(ppc.xb[1] + ppc.xn[1], ppc.f2n);
         ppm_bar.arrive_and_wait();
         t_fin = ms(af);
         if (tm) {

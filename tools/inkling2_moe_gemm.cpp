@@ -1138,11 +1138,19 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
 sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g) {
     // INK_NVES_TN = n-threads a work-group, 2 (64 columns) or 4 (128 columns); Ne must split into 32 x TN columns
     static const int tn_env = std::getenv("INK_NVES_TN") ? std::atoi(std::getenv("INK_NVES_TN")) : 2;
-    const bool wide = tn_env == 4 && g.Ne % 128 == 0;
+    const bool wide = tn_env == 4 && g.Ne % 128 == 0 && g.rows_tile == 256;   // the 256-row kernels read 256-row tiles only
     if (wide) {
         if (g.tiled) return g.act ? ink_moe_nv_es_impl<0, 1, true, 4>(q, g) : ink_moe_nv_es_impl<0, 0, true, 4>(q, g);
         if (g.fmt == 1) return g.act ? ink_moe_nv_es_impl<1, 1, false, 4>(q, g) : ink_moe_nv_es_impl<1, 0, false, 4>(q, g);
         return g.act ? ink_moe_nv_es_impl<0, 1, false, 4>(q, g) : ink_moe_nv_es_impl<0, 0, false, 4>(q, g);
+    }
+    // 512-row tiles, 128 columns a work-group: opt-in INK_NVES_TN=4 (MEASURED 11-30 one B70: 4,176 -> 4,122 tok/s at 4K, no
+    // gain; an earlier "+10%" was the 256-row kernel reading 512-row tiles = half the rows skipped, fixed above)
+    static const int tn512 = std::getenv("INK_NVES_TN") ? std::atoi(std::getenv("INK_NVES_TN")) : 2;
+    if (g.rows_tile == 512 && tn512 == 4 && g.Ne % 128 == 0) {   // 512 rows x 128 columns a work-group (32 threads)
+        if (g.tiled) return g.act ? ink_moe_nv_es_impl<0, 1, true, 4, 2>(q, g) : ink_moe_nv_es_impl<0, 0, true, 4, 2>(q, g);
+        if (g.fmt == 1) return g.act ? ink_moe_nv_es_impl<1, 1, false, 4, 2>(q, g) : ink_moe_nv_es_impl<1, 0, false, 4, 2>(q, g);
+        return g.act ? ink_moe_nv_es_impl<0, 1, false, 4, 2>(q, g) : ink_moe_nv_es_impl<0, 0, false, 4, 2>(q, g);
     }
     if (g.rows_tile == 512) {   // 512-row tiles: each thread 64 rows (two 32-row halves on one decoded weight tile)
         if (g.tiled) return g.act ? ink_moe_nv_es_impl<0, 1, true, 2, 2>(q, g) : ink_moe_nv_es_impl<0, 0, true, 2, 2>(q, g);
