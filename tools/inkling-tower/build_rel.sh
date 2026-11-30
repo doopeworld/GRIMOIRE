@@ -1,6 +1,6 @@
 #!/bin/bash
-# G31 (B70) + G21 (B60 / B580) builds of the changed Inkling binaries: inkling2_gpu + libink_moe.so (the others are
-# unchanged on main since v1.10.17's image and stay as they are in it)
+# G31 (B70) + G21 (B60 / B580) builds of the Inkling binaries that change: inkling2_gpu, libink_moe.so, libink_xexp.so
+# (libgrimoire_gemm.so / libink_gd.so are unchanged since v1.10.17's image and stay as they are in it)
 set -eo pipefail
 source /opt/intel/oneapi/setvars.sh --force >/dev/null 2>&1 || true
 cd /work/src
@@ -13,9 +13,11 @@ date -Iseconds
      -Xsycl-target-backend=intel_gpu_bmg_g21 "-options \"-cl-intel-256-GRF-per-thread -doubleGRF\"" \
      -fPIC -shared tools/inkling2_moe_gemm.cpp -o /work/rel/libink_moe.so
 echo REL_MOE_OK
-cp -a bin/libgrimoire_gemm.so bin/libink_xexp.so bin/libink_gd.so bin/libdnnl.so* /work/rel/
+[ -e /work/rel/libink_xexp.so ] || icpx $F -fPIC -shared tools/inkling2_xexp.cpp -o /work/rel/libink_xexp.so
+echo REL_XEXP_OK
+cp -a bin/libgrimoire_gemm.so bin/libink_gd.so bin/libdnnl.so* /work/rel/
 icpx $F tools/inkling2_gpu.cpp src/inkling2_checkpoint.cpp src/safetensors.cpp src/quantize.cpp \
   -L /work/rel -lgrimoire_gemm -link_moe -link_xexp -link_gd '-Wl,-rpath,$ORIGIN' -o /work/rel/inkling2_gpu
-rm -f /work/rel/libgrimoire_gemm.so /work/rel/libink_xexp.so /work/rel/libink_gd.so /work/rel/libdnnl.so*
+rm -f /work/rel/libgrimoire_gemm.so /work/rel/libink_gd.so /work/rel/libdnnl.so*
 echo REL_BUILD_OK
 date -Iseconds
