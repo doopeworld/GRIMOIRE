@@ -878,7 +878,7 @@ bool ink_es_gemv_i8(sycl::queue& q, const InkI8Args& a, int ks) {
 // per 32 K from 1 KB SLM block loads.  Decode: byte -> E2M1 bf16 pair through the 1 KB table, x the E4M3 scale of its
 // 16-K half (exact), x outer, RNE to bf16 = Inkling's exact weight bf16((e2m1*sc)*outer).  out fp32 [rows][Ne].
 // ---------------------------------------------------------------------------------------------------------------
-namespace { template <int F, int EPI, bool Tiled> class InkMoeNvEs; }
+namespace { template <int F, int EPI, bool Tiled, int TN> class InkMoeNvEs; }
 struct InkNvEsArgs {
     const uint8_t* pay; const uint8_t* scl; int Ne, K, rows_total;   // rows_total = local experts x Ne
     const uint16_t* A; float* out;
@@ -887,11 +887,14 @@ struct InkNvEsArgs {
     uint16_t* act = nullptr; float gcap = 0.f, ucap = 0.f;          // act != null: fused softcapped SwiGLU epilogue
     int fmt = 0;                                                    // 0 NVFP4 (E4M3 / 16 x outer), 1 MXFP8 (E4M3 x E8M0 / 32)
     bool tiled = false;
+    const int* Tdev = nullptr;   // != null: the tile count on the device (T = launch bound; groups past it return)
 };
-template <int F, int EPI, bool Tiled = false>
+// TN = n-threads a work-group (each 32 columns): a tile's A rows are read from L2 once per work-group, so a wider
+// work-group (TN 4: 128 columns, 32 threads) halves the A traffic of TN 2 (64 columns, 16 threads).
+template <int F, int EPI, bool Tiled = false, int TN = 2>
 static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
     static_assert(!Tiled || F == 0);
-    constexpr int MC2E = 256, MT = 32, TMT = MC2E / MT, TNT = 2, TPW = TMT * TNT;
+    constexpr int MC2E = 256, MT = 32, TMT = MC2E / MT, TNT = TN, TPW = TMT * TNT;
     constexpr int CG = 2 * TNT;                 // 16-column groups per work-group
     constexpr int STEP = 4 * CG * 2 * 512;      // bytes of decoded B per 128 K
     constexpr int NC = 4 * CG / TPW;            // (32-K block, group) pairs a thread decodes
@@ -899,7 +902,7 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
     const int nG = g.Ne / (32 * TNT);
     return q.submit([&](sycl::handler& h) {
         const InkNvEsArgs a = g;
-        h.parallel_for<InkMoeNvEs<F, EPI, Tiled>>(sycl::nd_range<1>(size_t(a.T) * nG * TPW, TPW), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        h.parallel_for<InkMoeNvEs<F, EPI, Tiled, TN>>(sycl::nd_range<1>(size_t(a.T) * nG * TPW, TPW), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
             namespace es = sycl::ext::intel::esimd;
             namespace xmx = sycl::ext::intel::esimd::xmx;
             using bfx = sycl::ext::oneapi::bfloat16;
@@ -908,6 +911,7 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
             const int lid = int(it.get_local_id(0));
             const int grp = int(it.get_group(0));
             const int t = grp / nG, ng = grp % nG;
+            if (a.Tdev && t >= *a.Tdev) return;   // the device-built plan has fewer tiles than the bound (whole group)
             const int u = a.tiles[2 * t], mb = a.tiles[2 * t + 1];
             const int el = a.uinfo[3 * u], M = a.uinfo[3 * u + 2];
             const int64_t rbase = a.uinfo[3 * u + 1];
@@ -1096,6 +1100,14 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
     });
 }
 sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g) {
+    // INK_NVES_TN = n-threads a work-group, 2 (64 columns) or 4 (128 columns); Ne must split into 32 x TN columns
+    static const int tn_env = std::getenv("INK_NVES_TN") ? std::atoi(std::getenv("INK_NVES_TN")) : 2;
+    const bool wide = tn_env == 4 && g.Ne % 128 == 0;
+    if (wide) {
+        if (g.tiled) return g.act ? ink_moe_nv_es_impl<0, 1, true, 4>(q, g) : ink_moe_nv_es_impl<0, 0, true, 4>(q, g);
+        if (g.fmt == 1) return g.act ? ink_moe_nv_es_impl<1, 1, false, 4>(q, g) : ink_moe_nv_es_impl<1, 0, false, 4>(q, g);
+        return g.act ? ink_moe_nv_es_impl<0, 1, false, 4>(q, g) : ink_moe_nv_es_impl<0, 0, false, 4>(q, g);
+    }
     if (g.tiled) return g.act ? ink_moe_nv_es_impl<0, 1, true>(q, g) : ink_moe_nv_es_impl<0, 0, true>(q, g);
     if (g.fmt == 1) return g.act ? ink_moe_nv_es_impl<1, 1>(q, g) : ink_moe_nv_es_impl<1, 0>(q, g);
     return g.act ? ink_moe_nv_es_impl<0, 1>(q, g) : ink_moe_nv_es_impl<0, 0>(q, g);

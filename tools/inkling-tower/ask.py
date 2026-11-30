@@ -5,7 +5,7 @@ ap.add_argument("port", type=int); ap.add_argument("question")
 ap.add_argument("--file"); ap.add_argument("--chars", type=int, default=0)
 ap.add_argument("--filler", type=int, default=0, help="passkey test: this many filler sentences")
 ap.add_argument("--pos", type=float, default=0.5); ap.add_argument("--key", default="")
-ap.add_argument("--max", type=int, default=200); ap.add_argument("--effort", default="none"); ap.add_argument("--dump")
+ap.add_argument("--max", type=int, default=200); ap.add_argument("--effort", default="none"); ap.add_argument("--dump"); ap.add_argument("--tag", default=""); ap.add_argument("--model", default="x")
 A = ap.parse_args()
 ctx = ""
 if A.file:
@@ -16,7 +16,8 @@ if A.filler:
     n = A.filler; k = int(n * A.pos)
     ctx = f * k + "The pass key is " + A.key + ". Remember it. " + A.key + " is the pass key. " + f * (n - k)
 msg = (ctx + "\n\n" + A.question) if ctx else A.question
-body = {"model": "x", "messages": [{"role": "user", "content": msg}], "max_tokens": A.max, "temperature": 0,
+if A.tag: msg = "Session " + A.tag + ".\n" + msg
+body = {"model": A.model, "messages": [{"role": "user", "content": msg}], "max_tokens": A.max, "temperature": 0,
         "reasoning_effort": A.effort, "stream": True, "stream_options": {"include_usage": True}}
 req = urllib.request.Request("http://127.0.0.1:%d/v1/chat/completions" % A.port, data=json.dumps(body).encode(),
                              headers={"Content-Type": "application/json"})

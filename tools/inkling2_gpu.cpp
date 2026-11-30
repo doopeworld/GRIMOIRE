@@ -59,7 +59,7 @@ template <int M> class InkGemvM;
 template <int M> class InkGemvT;
 template <int M> class InkGemvTM;
 class InkAgAsm; class InkAgTo16; class InkAgFrom16; class InkCombineR; class InkDAttS; class InkDAttM; class InkTopK1; class InkTopK2; class InkDXB; class InkNormRoute; class InkCopyOut; class InkResidV; class InkMlpConvV; class InkSplitP; class InkAddRoundS; class InkFoldQ; class InkFinB; class InkPosV2; class InkRouteGrp; class InkArgC1; class InkArgC2; class InkGroupP; class InkGateBlend2; class InkRowQ; class InkGatherS; class InkGroup; class InkGuS; class InkDownS; class InkCombS; class InkCommit; class InkCopy; class InkMixNorm; class InkKVCtx;
-class InkKvWiden; class InkDEmbed; class InkDNorm; class InkAddRes; class InkQKRope; class InkDAtt; class InkSilu; class InkRnnIn; class InkRnn; class InkFold; class InkArgM1; class InkArgMV; class InkHistV; class InkPosV;
+class InkKvWiden; class InkRoutePlan; class InkGatherD; class InkActPD; class InkDEmbed; class InkDNorm; class InkAddRes; class InkQKRope; class InkDAtt; class InkSilu; class InkRnnIn; class InkRnn; class InkFold; class InkArgM1; class InkArgMV; class InkHistV; class InkPosV;
 
 struct InkAttnArgs {
     const float* A; int NA, oq, orel, osink, og;
@@ -118,6 +118,7 @@ struct InkNvEsArgs {
     uint16_t* act = nullptr; float gcap = 0.f, ucap = 0.f;
     int fmt = 0;
     bool tiled = false;
+    const int* Tdev = nullptr;
 };
 sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g);
 struct InkSmArgs {
@@ -532,6 +533,8 @@ private:
     void gates(const GateBatch& b, const Layer& Ly, const int* ctrl, int M);
     void experts_decode(const Layer& Ly);
     void experts_prompt(const Layer& Ly, int M);
+    void experts_combine(int M, int mr0, int mr1);
+    int* troute_ = nullptr;   // the device-built expert plan's tile count
     // two cards, prompt rows: all-gathers (bf16-exact payloads) instead of fp32 all-reduces
     bool tp_ag_ = !std::getenv("INK_TP_AR_PREFILL");
     bool xrow_ = false;                          // experts_prompt: only this card's rows [xr0_, xr1_), every expert
@@ -1020,6 +1023,7 @@ void Engine::load_rest() {
         xs_ = ExpertScratch{dev_.alloc<uint32_t>(size_t(c_.inter) * h_), dev_.alloc<float>(R * std::max<size_t>(2 * c_.inter, h_)), dev_.alloc<bf16x>(R * c_.inter)};
         elist_ = sycl::malloc_host<float>(kTbl, q_.get_context());
         tbl_d_ = dev_.alloc<float>(kTbl);
+        troute_ = dev_.zeros<int>(4);
     }
     q_.wait();
 }
@@ -2083,11 +2087,105 @@ void Engine::experts_decode(const Layer& Ly) {
 // PR's exact launch_expert_ffn (BF16 VNNI expansion + XMX GEMM), then combine per row in slot order.
 void Engine::experts_prompt(const Layer& Ly, int M) {
     const int h = h_, I = c_.inter, TK = c_.top_k, E = c_.experts;
+    const int mr0 = xrow_ ? xr0_ : 0, mr1 = xrow_ ? xr1_ : M;   // two cards, prompt rows: this card's rows, every expert
+    const int NP = (mr1 - mr0) * TK;                             // gathered (row, slot) pairs
+    {
+        // The expert plan on the device: counts, offsets, the used experts' table and the 256-row tiles are built by one
+        // work-group from sel_, and the grouped kernels launch for the largest tile count (groups past the device's
+        // count return).  The host plan below downloaded sel_ and waited on every visit (48 a prompt chunk): the card
+        // sat idle while the host sorted the rows -- MEASURED 11-30, one B70, 4K prompt: ~270 ms of a 1,057 ms pass
+        // outside any kernel.  Rows land in an expert's group in atomic order, not row order: every row's GEMM
+        // output depends on its own A row only (the DPAS chain never meets another row), so the results are the same
+        // bits.  INK_DEV_ROUTE=1 = this device plan (default: the host plan).
+        static const bool host_route = !std::getenv("INK_DEV_ROUTE");   // MEASURED 11-30: no gain (3,904 -> 3,880 tok/s at 4K): opt-in
+        static const bool grouped_d = !std::getenv("INK_EXP_ONEDNN"), nves_d = !std::getenv("INK_NO_NVES"), mxes_d = !std::getenv("INK_NO_MXES");
+        static const bool fuse_act_d = !std::getenv("INK_NO_FUSEACT");
+        const int fg = Ly.fgu == PackedFormat::NVFP4 ? 0 : 1, fd = Ly.fdn == PackedFormat::NVFP4 ? 0 : 1;
+        const bool es_all = grouped_d && nves_d && (fg == 0 || mxes_d) && (fd == 0 || mxes_d);
+        if (!host_route && es_all && E <= 128 && NP > 0) {
+            const int ue0 = xrow_ ? 0 : e0_, ue1 = xrow_ ? E : e0_ + en_, we0 = we0_;
+            const int* sel = sel_;
+            int* gat = gather_;
+            int* ppos = pairpos_;
+            float* tbl = tbl_d_;
+            int* Td = troute_;
+            const float *gua = Ly.gua, *gud = Ly.gud, *dna = Ly.dna, *dnd = Ly.dnd;
+            const bool gnv = fg == 0, dnv = fd == 0;
+            q_.submit([&](sycl::handler& cgh) {
+                sycl::local_accessor<int, 1> cnt(sycl::range<1>(128), cgh), fill(sycl::range<1>(128), cgh);
+                cgh.parallel_for<InkRoutePlan>(sycl::nd_range<1>(1024, 1024), [=](sycl::nd_item<1> it) {
+                    const int lid = int(it.get_local_id(0));
+                    using LA = sycl::atomic_ref<int, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>;
+                    if (lid < 128) cnt[lid] = 0;
+                    sycl::group_barrier(it.get_group());
+                    for (int i = lid; i < NP; i += 1024) LA(cnt[sel[size_t(mr0) * TK + i]]).fetch_add(1);
+                    sycl::group_barrier(it.get_group());
+                    if (lid == 0) {   // offsets over every expert; the used ones (this card's range) in id order, their tiles
+                        int* ids = reinterpret_cast<int*>(tbl);
+                        int* ui = ids + 384;
+                        int* tl = ids + 768;
+                        int o = 0, u = 0, T = 0;
+                        for (int e = 0; e < 128; ++e) {
+                            const int c = cnt[e];
+                            fill[e] = o;
+                            if (c && e >= ue0 && e < ue1) {
+                                ids[u] = e;
+                                tbl[128 + u] = gnv ? gua[e] / gud[0] : 1.f;
+                                tbl[256 + u] = dnv ? dna[e] / dnd[0] : 1.f;
+                                ui[3 * u] = e - we0; ui[3 * u + 1] = o; ui[3 * u + 2] = c;
+                                for (int mb = 0; mb * 256 < c; ++mb) { tl[2 * T] = u; tl[2 * T + 1] = mb; ++T; }
+                                ++u;
+                            }
+                            o += c;
+                        }
+                        *Td = T;
+                    }
+                    sycl::group_barrier(it.get_group());
+                    for (int i = lid; i < NP; i += 1024) {
+                        const int m = mr0 + i / TK, sl = i % TK;
+                        const int p = LA(fill[sel[size_t(m) * TK + sl]]).fetch_add(1);
+                        gat[p] = m;
+                        ppos[size_t(m) * TK + sl] = p;
+                    }
+                });
+            });
+            {
+                const uint16_t* nmb = nmb_;
+                uint16_t* inb = inb_;
+                const int* g = gather_;
+                const size_t total = size_t(NP) * h;
+                q_.parallel_for<InkGatherD>(sycl::range<1>(total), [=](sycl::id<1> id) {
+                    const size_t t = id[0], p = t / h, ch = t % h;
+                    inb[t] = nmb[size_t(g[p]) * h + ch];
+                });
+            }
+            const int Tmax = std::min<int>(int(kTbl - 768) / 2, NP / 256 + (ue1 - ue0));   // sum over experts of ceil(count / 256)
+            float* proj = xs_.projection;
+            uint16_t* act = reinterpret_cast<uint16_t*>(xs_.activation);
+            const int* tiles_d = reinterpret_cast<const int*>(tbl_d_) + 768;
+            const int* ui_d = reinterpret_cast<const int*>(tbl_d_) + 384;
+            const float gcap = c_.gate_cap, ucap = c_.up_cap;
+            InkNvEsArgs ga{Ly.gu, Ly.gus, 2 * I, h, wen_ * 2 * I, inb_, proj, tiles_d, Tmax, ui_d, tbl_d_ + 128, nvlut_,
+                           fuse_act_d ? act : nullptr, fuse_act_d ? gcap : 0.f, fuse_act_d ? ucap : 0.f, fg, Ly.tiled_experts};
+            ga.Tdev = troute_;
+            ink_moe_nv_esimd(q_, ga);
+            if (!fuse_act_d) q_.parallel_for<InkActPD>(sycl::range<1>(size_t(NP) * I), [=](sycl::id<1> id) {
+                const size_t i = id[0];
+                const float g = bfr(proj[2 * i]), u = bfr(proj[2 * i + 1]);
+                const float z = sycl::exp(-sycl::fabs(g));
+                const float sig = (g >= 0.f ? 1.f : z) / (1.f + z);
+                act[i] = tobf((gcap * sycl::tanh(g / gcap)) * sig * (ucap * sycl::tanh(u / ucap)));
+            });
+            InkNvEsArgs da{Ly.dn, Ly.dns, h, I, wen_ * h, act, proj, tiles_d, Tmax, ui_d, tbl_d_ + 256, nvlut_, nullptr, 0.f, 0.f, fd, Ly.tiled_experts};
+            da.Tdev = troute_;
+            ink_moe_nv_esimd(q_, da);
+            experts_combine(M, mr0, mr1);
+            return;
+        }
+    }
     std::vector<int> hsel(size_t(M) * TK);
     q_.memcpy(hsel.data(), sel_, hsel.size() * sizeof(int)).wait();
     std::vector<int> count(E, 0), off(E + 1, 0), gat(size_t(M) * TK), ppos(size_t(M) * TK);
-    const int mr0 = xrow_ ? xr0_ : 0, mr1 = xrow_ ? xr1_ : M;   // two cards, prompt rows: this card's rows, every expert
-    const int NP = (mr1 - mr0) * TK;                             // gathered (row, slot) pairs
     for (int m = mr0; m < mr1; ++m) for (int s = 0; s < TK; ++s) count[hsel[size_t(m) * TK + s]]++;
     for (int e = 0; e < E; ++e) off[e + 1] = off[e] + count[e];
     std::vector<int> fill(off.begin(), off.end() - 1);
@@ -2177,6 +2275,12 @@ void Engine::experts_prompt(const Layer& Ly, int M) {
                 b70::launch_gemm_fast(q_, wd, reinterpret_cast<const bf16x*>(act) + size_t(off[e]) * I, proj + size_t(off[e]) * h, (count[e] + 31) / 32 * 32);
             }
     }
+    experts_combine(M, mr0, mr1);
+}
+
+// the routed experts' weighted sum per row (fp32 outputs bf-rounded), from pairpos_ / wts_
+void Engine::experts_combine(int M, int mr0, int mr1) {
+    const int h = h_, TK = c_.top_k;
     {
         const float* outp = xs_.projection;   // fp32 expert outputs; bf-rounded here (was a separate bf16 pass)
         const int* pp = pairpos_;
