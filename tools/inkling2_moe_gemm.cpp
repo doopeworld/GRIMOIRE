@@ -879,7 +879,7 @@ bool ink_es_gemv_i8(sycl::queue& q, const InkI8Args& a, int ks) {
 // per 32 K from 1 KB SLM block loads.  Decode: byte -> E2M1 bf16 pair through the 1 KB table, x the E4M3 scale of its
 // 16-K half (exact), x outer, RNE to bf16 = Inkling's exact weight bf16((e2m1*sc)*outer).  out fp32 [rows][Ne].
 // ---------------------------------------------------------------------------------------------------------------
-namespace { template <int F, int EPI, bool Tiled, int TN> class InkMoeNvEs; }
+namespace { template <int F, int EPI, bool Tiled, int TN, int RBH> class InkMoeNvEs; }
 struct InkNvEsArgs {
     const uint8_t* pay; const uint8_t* scl; int Ne, K, rows_total;   // rows_total = local experts x Ne
     const uint16_t* A; float* out;
@@ -891,13 +891,18 @@ struct InkNvEsArgs {
     const int* Tdev = nullptr;   // != null: the tile count on the device (T = launch bound; groups past it return)
     int dmode = 0;               // NVFP4 decode: 0 exact bf16((e2m1 sc) outer); 1 bf16(e2m1 sc) (exact) and outer on the sum
                                  // (urakozz's form; not the reference's rounding); 2 TIMING ONLY: no decode (wrong output)
+    uint16_t* outb = nullptr;    // EPI 0: != null -> outputs stored as bf16 (RNE) here instead of fp32 in `out` (the
+                                 // combine rounds every expert output to bf16 first: same values, half the bytes)
+    int rows_tile = 256;         // rows of a tile (the tiles list's row blocks): 256, or 512 = each thread 64 rows (two
+                                 // 32-row halves share one decoded weight tile: half the decode work a row, same sums)
 };
 // TN = n-threads a work-group (each 32 columns): a tile's A rows are read from L2 once per work-group, so a wider
 // work-group (TN 4: 128 columns, 32 threads) halves the A traffic of TN 2 (64 columns, 16 threads).
-template <int F, int EPI, bool Tiled = false, int TN = 2>
+template <int F, int EPI, bool Tiled = false, int TN = 2, int RBH = 1>
 static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
     static_assert(!Tiled || F == 0);
-    constexpr int MC2E = 256, MT = 32, TMT = MC2E / MT, TNT = TN, TPW = TMT * TNT;
+    constexpr int MC2E = 256 * RBH, MT = 32 * RBH, TMT = MC2E / MT, TNT = TN, TPW = TMT * TNT;
+    constexpr int NRB = 4 * RBH;                // 8-row blocks a thread
     constexpr int CG = 2 * TNT;                 // 16-column groups per work-group
     constexpr int STEP = 4 * CG * 2 * 512;      // bytes of decoded B per 128 K
     constexpr int NC = 4 * CG / TPW;            // (32-K block, group) pairs a thread decodes
@@ -905,7 +910,7 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
     const int nG = g.Ne / (32 * TNT);
     return q.submit([&](sycl::handler& h) {
         const InkNvEsArgs a = g;
-        h.parallel_for<InkMoeNvEs<F, EPI, Tiled, TN>>(sycl::nd_range<1>(size_t(a.T) * nG * TPW, TPW), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        h.parallel_for<InkMoeNvEs<F, EPI, Tiled, TN, RBH>>(sycl::nd_range<1>(size_t(a.T) * nG * TPW, TPW), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
             namespace es = sycl::ext::intel::esimd;
             namespace xmx = sycl::ext::intel::esimd::xmx;
             using bfx = sycl::ext::oneapi::bfloat16;
@@ -923,7 +928,7 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
             const int ti = lid / TNT, tj = lid % TNT;
             const int m0 = mb * MC2E + ti * MT;
             const bool active = m0 < M;
-            const int nrb0 = (M - m0 + 7) / 8, nrb = nrb0 < 4 ? nrb0 : 4;
+            const int nrb0 = (M - m0 + 7) / 8, nrb = nrb0 < NRB ? nrb0 : NRB;
             const bfx* Ae = reinterpret_cast<const bfx*>(a.A) + size_t(rbase) * a.K;
             const unsigned AW = unsigned(a.K) * 2 - 1, AH = unsigned(M) - 1;
             const uint32_t* payw = reinterpret_cast<const uint32_t*>(a.pay);
@@ -932,7 +937,7 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
             const unsigned SB = unsigned(a.K) / (F == 0 ? 16 : 32);   // scale bytes a row
             const es::simd<uint32_t, 16> iv(0, 1);
             es::barrier();
-            es::simd<float, 4 * 2 * 128> acc = 0.0f;
+            es::simd<float, NRB * 2 * 128> acc = 0.0f;
             const int nsteps = a.K / 128;
             constexpr int TWN = F == 0 ? 64 : 128, SWN = F == 0 ? 32 : 16;
             es::simd<uint32_t, TWN * NC> tw;   // payload [4 | 8 dwords][16 rows] a pair
@@ -1039,21 +1044,26 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
 #pragma unroll 1
                     for (int mx = 0; mx < 4; ++mx) {
                         const int kk = s * 128 + 32 * mx;
-                        es::simd<bfx, 1024> av = es::load_2d<bfx, 16, 32, 2>(Ae, AW, AH, AW, kk, m0);
 #pragma unroll
-                        for (int hh = 0; hh < 2; ++hh) {
-                            es::simd<uint32_t, 256> vb = es::slm_block_load<uint32_t, 256>(base + unsigned((mx * CG + tj * 2 + hh) * 2) * 512u);
-                            const es::simd<bfx, 256> b0 = vb.template select<128, 1>(0).template bit_cast_view<bfx>().read();
-                            const es::simd<bfx, 256> b1 = vb.template select<128, 1>(128).template bit_cast_view<bfx>().read();
+                        for (int hb = 0; hb < RBH; ++hb) {
+                            if (hb > 0 && nrb <= 4 * hb) continue;   // no rows in this 32-row half
+                            es::simd<bfx, 1024> av = es::load_2d<bfx, 16, 32, 2>(Ae, AW, AH, AW, kk, m0 + 32 * hb);
 #pragma unroll
-                            for (int rb = 0; rb < 4; ++rb) {
-                                if (rb < nrb) {
-                                    const es::simd<bfx, 128> a0 = av.template select<128, 1>(rb * 128);
-                                    const es::simd<bfx, 128> a1 = av.template select<128, 1>(512 + rb * 128);
-                                    es::simd<float, 128> c = acc.template select<128, 1>((rb * 2 + hh) * 128);
-                                    c = xmx::dpas<8, 8, float, float, bfx, bfx>(c, b0, a0);
-                                    c = xmx::dpas<8, 8, float, float, bfx, bfx>(c, b1, a1);
-                                    acc.template select<128, 1>((rb * 2 + hh) * 128) = c;
+                            for (int hh = 0; hh < 2; ++hh) {
+                                es::simd<uint32_t, 256> vb = es::slm_block_load<uint32_t, 256>(base + unsigned((mx * CG + tj * 2 + hh) * 2) * 512u);
+                                const es::simd<bfx, 256> b0 = vb.template select<128, 1>(0).template bit_cast_view<bfx>().read();
+                                const es::simd<bfx, 256> b1 = vb.template select<128, 1>(128).template bit_cast_view<bfx>().read();
+#pragma unroll
+                                for (int rb = 0; rb < 4; ++rb) {
+                                    if (4 * hb + rb < nrb) {
+                                        const int ab = ((4 * hb + rb) * 2 + hh) * 128;
+                                        const es::simd<bfx, 128> a0 = av.template select<128, 1>(rb * 128);
+                                        const es::simd<bfx, 128> a1 = av.template select<128, 1>(512 + rb * 128);
+                                        es::simd<float, 128> c = acc.template select<128, 1>(ab);
+                                        c = xmx::dpas<8, 8, float, float, bfx, bfx>(c, b0, a0);
+                                        c = xmx::dpas<8, 8, float, float, bfx, bfx>(c, b1, a1);
+                                        acc.template select<128, 1>(ab) = c;
+                                    }
                                 }
                             }
                         }
@@ -1081,7 +1091,7 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
                     return r;
                 };
 #pragma unroll
-                for (int rb = 0; rb < 4; ++rb) {
+                for (int rb = 0; rb < NRB; ++rb) {
                     es::simd<uint16_t, 128> ov;
 #pragma unroll
                     for (int hh = 0; hh < 2; ++hh) {
@@ -1100,11 +1110,23 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
                     }
                     es::store_2d<uint16_t, 16, 8>(Hb, HW, AH, HW, nb * 16, m0 + 8 * rb, ov);
                 }
+            } else if (a.outb) {
+                uint16_t* Ob = a.outb + size_t(rbase) * a.Ne;
+                const unsigned OW = unsigned(a.Ne) * 2 - 1;
+#pragma unroll
+                for (int rb = 0; rb < NRB; ++rb)
+#pragma unroll
+                    for (int hh = 0; hh < 2; ++hh) {
+                        es::simd<float, 128> v = acc.template select<128, 1>((rb * 2 + hh) * 128);
+                        es::simd<uint32_t, 128> u = v.template bit_cast_view<uint32_t>().read();
+                        u = (u + 0x7FFFu + ((u >> 16) & 1u)) >> 16;   // RNE to bf16 (finite values) = the combine's bfr
+                        es::store_2d<uint16_t, 16, 8>(Ob, OW, AH, OW, nb * 32 + 16 * hh, m0 + 8 * rb, es::simd<uint16_t, 128>(u));
+                    }
             } else {
                 float* Oe = a.out + size_t(rbase) * a.Ne;
                 const unsigned OW = unsigned(a.Ne) * 4 - 1;
 #pragma unroll
-                for (int rb = 0; rb < 4; ++rb)
+                for (int rb = 0; rb < NRB; ++rb)
 #pragma unroll
                     for (int hh = 0; hh < 2; ++hh)
                         es::store_2d<float, 16, 8>(Oe, OW, AH, OW, nb * 32 + 16 * hh, m0 + 8 * rb,
@@ -1121,6 +1143,11 @@ sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g) {
         if (g.tiled) return g.act ? ink_moe_nv_es_impl<0, 1, true, 4>(q, g) : ink_moe_nv_es_impl<0, 0, true, 4>(q, g);
         if (g.fmt == 1) return g.act ? ink_moe_nv_es_impl<1, 1, false, 4>(q, g) : ink_moe_nv_es_impl<1, 0, false, 4>(q, g);
         return g.act ? ink_moe_nv_es_impl<0, 1, false, 4>(q, g) : ink_moe_nv_es_impl<0, 0, false, 4>(q, g);
+    }
+    if (g.rows_tile == 512) {   // 512-row tiles: each thread 64 rows (two 32-row halves on one decoded weight tile)
+        if (g.tiled) return g.act ? ink_moe_nv_es_impl<0, 1, true, 2, 2>(q, g) : ink_moe_nv_es_impl<0, 0, true, 2, 2>(q, g);
+        if (g.fmt == 1) return g.act ? ink_moe_nv_es_impl<1, 1, false, 2, 2>(q, g) : ink_moe_nv_es_impl<1, 0, false, 2, 2>(q, g);
+        return g.act ? ink_moe_nv_es_impl<0, 1, false, 2, 2>(q, g) : ink_moe_nv_es_impl<0, 0, false, 2, 2>(q, g);
     }
     if (g.tiled) return g.act ? ink_moe_nv_es_impl<0, 1, true>(q, g) : ink_moe_nv_es_impl<0, 0, true>(q, g);
     if (g.fmt == 1) return g.act ? ink_moe_nv_es_impl<1, 1>(q, g) : ink_moe_nv_es_impl<1, 0>(q, g);

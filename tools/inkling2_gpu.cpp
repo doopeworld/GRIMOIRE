@@ -121,6 +121,8 @@ struct InkNvEsArgs {
     bool tiled = false;
     const int* Tdev = nullptr;
     int dmode = 0;
+    uint16_t* outb = nullptr;
+    int rows_tile = 256;
 };
 sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g);
 struct InkSmArgs {
@@ -415,6 +417,7 @@ public:
     double tau() const { return dtau_; }
     int limit() const { return limit_; }
     bool use_graph = true;
+    bool projb_ = false;   // the last expert down pass stored bf16 outputs (experts_combine reads them)
     int gpar_ = 0, gex_ = 0;   // two-card graph: mailbox count at capture, exchanges inside
     // two cards: a step recorded as a chain of graphs split at its exchanges (each segment ends with the copy-out of
     // its exchange; the next one starts with the add); replay = per segment one graph launch + the host exchange.
@@ -1749,9 +1752,11 @@ void Engine::mix(const MixBatch& b, int M, int m0) {
         sycl::local_accessor<float, 1> red(sycl::range<1>(16 * 2 * kMixRows), cgh);
         sycl::local_accessor<float, 1> tot(sycl::range<1>(2 * kMixRows), cgh);
         cgh.parallel_for<InkMix>(sycl::nd_range<1>(size_t(b.count) * M * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-            const int gi = int(it.get_group(0));
-            const MixJob& J = b.j[gi / M];
-            const size_t mo = size_t(m0 + gi % M) * h;
+            // row-major over the jobs: the jobs of one row are neighbours, so the bank rows they share (q / k / v
+            // mixes, the four message mixes) come from DRAM once and from the cache for the other jobs
+            const int gi = int(it.get_group(0)), cnt = b.count;
+            const MixJob& J = b.j[gi % cnt];
+            const size_t mo = size_t(m0 + gi / cnt) * h;
             const int lid = int(it.get_local_id(0));
             auto sg = it.get_sub_group();
             const int sgid = int(sg.get_group_linear_id()), lane = int(sg.get_local_linear_id());
@@ -1864,6 +1869,7 @@ void Engine::gates(const GateBatch& b, const Layer& Ly, const int* ctrl, int M) 
             if (lid == 0) low[size_t(jb) * MM * rank + r] = bfr(acc);
         });
     } else {
+    const bool f32cat = M < 32;
     q_.parallel_for<InkGateCat>(sycl::nd_range<1>(size_t(b.count) * M * 256, 256), [=](sycl::nd_item<1> it) {
         const int gi = int(it.get_group(0)), jb = gi / M, m = gi % M;
         const GateJob& J = b.j[jb];
@@ -1878,7 +1884,7 @@ void Engine::gates(const GateBatch& b, const Layer& Ly, const int* ctrl, int M) 
         const size_t o = (size_t(jb) * MM + m) * 2 * h;
         for (int i = lid; i < h; i += 256) {
             const float a = bfr(cur[i] * ir), c = bfr(msg[i] * im);
-            xcat[o + i] = a; xcat[o + h + i] = c;
+            if (f32cat) { xcat[o + i] = a; xcat[o + h + i] = c; }   // prompt rows (M >= 32): the GEMM reads only bf16
             xcatb[o + i] = tobf(a); xcatb[o + h + i] = tobf(c);
         }
     });
@@ -2351,6 +2357,8 @@ void Engine::experts_prompt(const Layer& Ly, int M) {
             });
             InkNvEsArgs da{Ly.dn, Ly.dns, h, I, wen_ * h, act, proj, tiles_d, Tmax, ui_d, tbl_d_ + 256, nvlut_, nullptr, 0.f, 0.f, fd, Ly.tiled_experts};
             da.Tdev = troute_; da.dmode = dmode;
+            static const bool projb_on = !std::getenv("INK_PROJ_F32");
+            da.outb = projb_on ? reinterpret_cast<uint16_t*>(proj) : nullptr; projb_ = projb_on;
             ink_moe_nv_esimd(q_, da);
             experts_combine(M, mr0, mr1);
             return;
@@ -2394,17 +2402,6 @@ void Engine::experts_prompt(const Layer& Ly, int M) {
         float* proj = xs_.projection;
         uint16_t* act = reinterpret_cast<uint16_t*>(xs_.activation);
         static const bool grouped = !std::getenv("INK_EXP_ONEDNN");
-        int T = 0;
-        int* ui = ids + 384;
-        int* tl = ids + 768;
-        for (int u = 0; u < nu; ++u) {
-            const int e = used[u];
-            ui[3 * u] = e - we0_; ui[3 * u + 1] = off[e]; ui[3 * u + 2] = count[e];
-            for (int mb = 0; mb * 256 < count[e]; ++mb) { tl[2 * T] = u; tl[2 * T + 1] = mb; ++T; }
-        }
-        if (grouped) q_.memcpy(tbl_d_, elist_, (768 + 2 * size_t(T)) * sizeof(float));
-        const int* tiles_d = reinterpret_cast<const int*>(tbl_d_) + 768;
-        const int* ui_d = reinterpret_cast<const int*>(tbl_d_) + 384;
         const int fg = Ly.fgu == PackedFormat::NVFP4 ? 0 : 1, fd = Ly.fdn == PackedFormat::NVFP4 ? 0 : 1;
         static const bool nves = !std::getenv("INK_NO_NVES");   // GRIMOIRE's Ornith ESIMD prompt MoE, NVFP4 port
         static const bool fuse_act = !std::getenv("INK_NO_FUSEACT");   // softcapped SwiGLU in the gate_up epilogue
@@ -2412,11 +2409,27 @@ void Engine::experts_prompt(const Layer& Ly, int M) {
         static const bool mxes = !std::getenv("INK_NO_MXES");   // the same ESIMD kernel for the MXFP8 layers
         bool act_done = false;
         const bool es_g = grouped && nves && (fg == 0 || mxes), es_d = grouped && nves && (fd == 0 || mxes);
-        if (es_g && fuse_act) {
-            ink_moe_nv_esimd(q_, InkNvEsArgs{Ly.gu, Ly.gus, 2 * I, h, wen_ * 2 * I, inb_, proj, tiles_d, T, ui_d, tbl_d_ + 128, nvlut_, act, gcap, ucap, fg, Ly.tiled_experts});
-            act_done = true;
-        } else if (es_g)
-            ink_moe_nv_esimd(q_, InkNvEsArgs{Ly.gu, Ly.gus, 2 * I, h, wen_ * 2 * I, inb_, proj, tiles_d, T, ui_d, tbl_d_ + 128, nvlut_, nullptr, 0.f, 0.f, fg, Ly.tiled_experts});
+        // 512-row tiles when both expert passes run the ESIMD kernel (INK_TILE_ROWS=256: the old 256-row tiles)
+        static const int tile_env = std::getenv("INK_TILE_ROWS") ? std::atoi(std::getenv("INK_TILE_ROWS")) : 512;
+        const int TH = es_g && es_d && tile_env == 512 ? 512 : 256;
+        int T = 0;
+        int* ui = ids + 384;
+        int* tl = ids + 768;
+        for (int u = 0; u < nu; ++u) {
+            const int e = used[u];
+            ui[3 * u] = e - we0_; ui[3 * u + 1] = off[e]; ui[3 * u + 2] = count[e];
+            for (int mb = 0; mb * TH < count[e]; ++mb) { tl[2 * T] = u; tl[2 * T + 1] = mb; ++T; }
+        }
+        if (grouped) q_.memcpy(tbl_d_, elist_, (768 + 2 * size_t(T)) * sizeof(float));
+        const int* tiles_d = reinterpret_cast<const int*>(tbl_d_) + 768;
+        const int* ui_d = reinterpret_cast<const int*>(tbl_d_) + 384;
+        if (es_g) {
+            InkNvEsArgs ga{Ly.gu, Ly.gus, 2 * I, h, wen_ * 2 * I, inb_, proj, tiles_d, T, ui_d, tbl_d_ + 128, nvlut_,
+                           fuse_act ? act : nullptr, fuse_act ? gcap : 0.f, fuse_act ? ucap : 0.f, fg, Ly.tiled_experts};
+            ga.rows_tile = TH;
+            ink_moe_nv_esimd(q_, ga);
+            act_done = fuse_act;
+        }
         else if (grouped)
             ink_moe_grouped(q_, fg, Ly.gu, Ly.gus, rbg, sbg, 2 * I, h, inb_, proj, tiles_d, T, ui_d, tbl_d_ + 128, {});
         else
@@ -2435,9 +2448,14 @@ void Engine::experts_prompt(const Layer& Ly, int M) {
             const float sig = (g >= 0.f ? 1.f : z) / (1.f + z);
             act[i] = tobf((gcap * sycl::tanh(g / gcap)) * sig * (ucap * sycl::tanh(u / ucap)));
         });
-        if (es_d)
-            ink_moe_nv_esimd(q_, InkNvEsArgs{Ly.dn, Ly.dns, h, I, wen_ * h, act, proj, tiles_d, T, ui_d, tbl_d_ + 256, nvlut_, nullptr, 0.f, 0.f, fd, Ly.tiled_experts});
-        else if (grouped)
+        static const bool projb_on = !std::getenv("INK_PROJ_F32");   // =1: expert outputs fp32 (old)
+        projb_ = false;
+        if (es_d) {
+            InkNvEsArgs da{Ly.dn, Ly.dns, h, I, wen_ * h, act, proj, tiles_d, T, ui_d, tbl_d_ + 256, nvlut_, nullptr, 0.f, 0.f, fd, Ly.tiled_experts};
+            if (projb_on) { da.outb = reinterpret_cast<uint16_t*>(proj); projb_ = true; }
+            da.rows_tile = TH;
+            ink_moe_nv_esimd(q_, da);
+        } else if (grouped)
             ink_moe_grouped(q_, fd, Ly.dn, Ly.dns, rbd, sbd, h, I, act, proj, tiles_d, T, ui_d, tbl_d_ + 256, {});
         else
             for (int u = 0; u < nu; ++u) {
@@ -2456,6 +2474,8 @@ void Engine::experts_combine(int M, int mr0, int mr1) {
     const int h = h_, TK = c_.top_k;
     {
         const float* outp = xs_.projection;   // fp32 expert outputs; bf-rounded here (was a separate bf16 pass)
+        const uint16_t* outq = projb_ ? reinterpret_cast<const uint16_t*>(xs_.projection) : nullptr;   // or already bf16
+        projb_ = false;
         const int* pp = pairpos_;
         const int* sl = sel_;
         const float* w = wts_;
@@ -2468,7 +2488,10 @@ void Engine::experts_combine(int M, int mr0, int mr1) {
             q_.parallel_for<InkCombineR>(sycl::range<1>(size_t(mr1 - mr0) * h), [=](sycl::id<1> id) {
                 const size_t t = id[0], m = r0 + t / h, ch = t % h;
                 float acc = 0.f;
-                for (int s = 0; s < TK; ++s) acc += w[m * TK + s] * bfr(outp[size_t(pp[m * TK + s]) * h + ch]);
+                for (int s = 0; s < TK; ++s) {
+                    const size_t at = size_t(pp[m * TK + s]) * h + ch;
+                    acc += w[m * TK + s] * (outq ? bfw(outq[at]) : bfr(outp[at]));
+                }
                 yb[m * h + ch] = bfr(acc);
             });
             return;
@@ -2478,7 +2501,10 @@ void Engine::experts_combine(int M, int mr0, int mr1) {
             float acc = 0.f;
             for (int s = 0; s < TK; ++s) {
                 const int e = sl[m * TK + s];
-                if (e >= e0 && e < e0 + en) acc += w[m * TK + s] * bfr(outp[size_t(pp[m * TK + s]) * h + ch]);
+                if (e >= e0 && e < e0 + en) {
+                    const size_t at = size_t(pp[m * TK + s]) * h + ch;
+                    acc += w[m * TK + s] * (outq ? bfw(outq[at]) : bfr(outp[at]));
+                }
             }
             yb[t] = tp ? acc : bfr(acc);
         });
@@ -4290,6 +4316,7 @@ int serve_main(int argc, char** argv) {
         // INK_PPM_TIME=1: per card, host wall ms of compute (chunk + its sync), hand-over and waiting
         static const bool tm = std::getenv("INK_PPM_TIME") != nullptr;
         double t_run = 0, t_x = 0, t_wait = 0, t_fin = 0;
+        std::vector<double> t_ch;   // per chunk compute ms (INK_PPM_TIME)
         auto tic = [] { return std::chrono::steady_clock::now(); };
         auto ms = [](std::chrono::steady_clock::time_point a) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count(); };
         const auto t00 = tic();
@@ -4300,7 +4327,7 @@ int serve_main(int argc, char** argv) {
                 const bool taps = ch[k].first + ch[k].second > reach;
                 auto a = tic();
                 E.ppm_chunk(ids.data() + ch[k].first, ch[k].second, taps);
-                if (tm) { E.sync_all(); t_run += ms(a); }
+                if (tm) { E.sync_all(); t_ch.push_back(ms(a)); t_run += t_ch.back(); }
                 a = tic();
                 { std::unique_lock<std::mutex> l(ppc.mu); ppc.cv.wait(l, [&] { return !ppc.busy[sidx]; }); }
                 t_wait += ms(a); a = tic();
@@ -4324,7 +4351,7 @@ int serve_main(int argc, char** argv) {
                 ppc.cv.notify_all();
                 a = tic();
                 E.ppm_chunk(ids.data() + ch[k].first, ch[k].second, st.taps);
-                if (tm) { E.sync_all(); t_run += ms(a); }
+                if (tm) { E.sync_all(); t_ch.push_back(ms(a)); t_run += t_ch.back(); }
                 g_tp_progress = now_ms();
             }
         }
@@ -4339,8 +4366,12 @@ int serve_main(int argc, char** argv) {
         if (r == 0) E.f2_ctx_unpack(ppc.f2pack);
         ppm_bar.arrive_and_wait();
         t_fin = ms(af);
-        if (tm) std::printf("ppm card %d: %d ids, %zu chunks, loop %.0f ms (compute %.0f, hand-over %.0f, wait %.0f), kv hand-over %.0f ms\n",
-                            r, P, ch.size(), t_loop, t_run, t_x, t_wait, t_fin);
+        if (tm) {
+            std::string cs;
+            for (size_t k = 0; k < t_ch.size(); ++k) cs += (k ? " " : "") + std::to_string(ch[k].second) + ":" + std::to_string(int(t_ch[k]));
+            std::printf("ppm card %d: %d ids, %zu chunks, loop %.0f ms (compute %.0f, hand-over %.0f, wait %.0f), kv hand-over %.0f ms; rows:ms %s\n",
+                        r, P, ch.size(), t_loop, t_run, t_x, t_wait, t_fin, cs.c_str());
+        }
         g_tp_progress = now_ms();
     };
     g_tp_progress = now_ms();
