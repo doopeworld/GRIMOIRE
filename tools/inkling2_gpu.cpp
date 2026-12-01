@@ -82,6 +82,7 @@ sycl::event ink_attn_esimd(sycl::queue& q, const InkAttnArgs& g);
 sycl::event ink_dense_bf16(sycl::queue& q, const uint16_t* W, int N, int K, const uint16_t* x, float* y, int M);
 sycl::event ink_dense_es(sycl::queue& q, const uint16_t* W, int N, int K, const uint16_t* x, float* y, int M);
 sycl::event ink_seg_wait(sycl::queue& q, const uint32_t* flag, const uint32_t* epoch, uint32_t* err);
+sycl::event ink_seg_send(sycl::queue& q, const float* src, float* dst, int n, const uint32_t* epoch, uint32_t* flag);
 // INK_SEG_DEV=1: two-card decode segments wait on the device for the peer's partial (flag after data), all segments of
 // a step submitted at once (no host meeting between them)
 static bool seg_dev_on() { static const bool m = std::getenv("INK_SEG_DEV") && std::atoi(std::getenv("INK_SEG_DEV")) == 1; return m; }
@@ -3150,16 +3151,25 @@ void Engine::allreduce(float* buf, size_t n) {
         static const bool direct = !std::getenv("INK_SEG_HOSTCOPY");   // D2H straight into the peer's IN slot (MEASURED 26.2 -> 25.7 ms/step)
         float* mine = direct ? x.ib[peer][k] : x.hb[me][k];
         static const bool kcopy = std::getenv("INK_SEG_KCOPY") != nullptr;   // copy-out as a compute kernel (no copy-engine handoff)
-        if (kcopy && n % 4 == 0) {
-            const sycl::float4* src4 = reinterpret_cast<const sycl::float4*>(buf);
-            sycl::float4* dst4 = reinterpret_cast<sycl::float4*>(mine);
-            q_.parallel_for<InkCopyOut>(sycl::range<1>(n / 4), [=](sycl::id<1> i) { dst4[i[0]] = src4[i[0]]; });
-        } else q_.memcpy(mine, buf, n * sizeof(float));
         const bool sdev = seg_dev_on() && direct && x.flg[peer] && epoch_d_;
         const size_t jf = seg_dst_->g.size();   // this exchange's flag (the segment it closes)
-        if (sdev) {
-            if (jf >= 256) throw std::runtime_error("segment flags: too many exchanges");
-            q_.memcpy(x.flg[peer] + jf * 16, epoch_d_, sizeof(uint32_t));   // after the data (in-order queue)
+        if (sdev && jf >= 256) throw std::runtime_error("segment flags: too many exchanges");
+        // INK_SEG_SEND=0: device waits keep the copy-engine data + flag copies
+        static const bool ksend = !(std::getenv("INK_SEG_SEND") && std::atoi(std::getenv("INK_SEG_SEND")) == 0);
+        // INK_SEG_ABL (TIMING ONLY, wrong output; with INK_SEG_DEV=1): 1 no device waits, 2 no partial copy-out,
+        // 4 the add reads a device buffer instead of the pinned IN slot (no PCIe read)
+        static const int sabl = std::getenv("INK_SEG_ABL") ? std::atoi(std::getenv("INK_SEG_ABL")) : 0;
+        if (sdev && (sabl & 2)) {
+            q_.memcpy(x.flg[peer] + jf * 16, epoch_d_, sizeof(uint32_t));
+        } else if (sdev && ksend && n % 64 == 0) {
+            ink_seg_send(q_, buf, mine, int(n), epoch_d_, x.flg[peer] + jf * 16);
+        } else {
+            if (kcopy && n % 4 == 0) {
+                const sycl::float4* src4 = reinterpret_cast<const sycl::float4*>(buf);
+                sycl::float4* dst4 = reinterpret_cast<sycl::float4*>(mine);
+                q_.parallel_for<InkCopyOut>(sycl::range<1>(n / 4), [=](sycl::id<1> i) { dst4[i[0]] = src4[i[0]]; });
+            } else q_.memcpy(mine, buf, n * sizeof(float));
+            if (sdev) q_.memcpy(x.flg[peer] + jf * 16, epoch_d_, sizeof(uint32_t));   // after the data (in-order queue)
         }
         seg_cur_->end_recording(q_);
         seg_dst_->g.push_back(std::make_unique<sycl_ext::command_graph<sycl_ext::graph_state::executable>>(seg_cur_->finalize()));
@@ -3167,8 +3177,8 @@ void Engine::allreduce(float* buf, size_t n) {
         seg_dst_->n.push_back(n);
         seg_cur_ = std::make_unique<sycl_ext::command_graph<sycl_ext::graph_state::modifiable>>(q_.get_context(), q_.get_device());
         seg_cur_->begin_recording(q_);
-        if (sdev) { ink_seg_wait(q_, x.flg[me] + jf * 16, epoch_d_, x.ferr[me]); ++seg_waits_; }
-        const float* in = x.ib[me][k];
+        if (sdev && !(sabl & 1)) { ink_seg_wait(q_, x.flg[me] + jf * 16, epoch_d_, x.ferr[me]); ++seg_waits_; }
+        const float* in = (sdev && (sabl & 4)) ? peer_ : x.ib[me][k];
         if (fold_add_) { peer_in_ = in; return; }
         q_.parallel_for<InkAddRoundS>(sycl::range<1>(n), [=](sycl::id<1> i) { buf[i[0]] = bfr(buf[i[0]] + in[i[0]]); });
         return;
@@ -4468,9 +4478,17 @@ void Engine::run(int M) {
 #pragma unroll
                     for (int l = 1; l <= 3; ++l) win[l - 1] = hist[size_t(((pos0 - l) % 3 + 3) % 3) * h + ch];
                     const float w0 = bfw(w[ch * 4 + 3]), w1 = bfw(w[ch * 4 + 2]), w2 = bfw(w[ch * 4 + 1]), w3 = bfw(w[ch * 4 + 0]);
-                    for (int m = 0; m < M; ++m) {
+                    // the peer's partials (pinned host memory, over PCIe) all requested before the first is used:
+                    // one round trip instead of M (the same values and arithmetic)
+                    float zin[8];
+#pragma unroll
+                    for (int m = 0; m < 8; ++m)
+                        if (m < M) zin[m] = pz ? bfr(zr[size_t(m) * h + ch] + pz[size_t(m) * h + ch]) : zr[size_t(m) * h + ch];
+#pragma unroll
+                    for (int m = 0; m < 8; ++m) {
+                        if (m >= M) break;
                         const int pos = pos0 + m;
-                        const float zv = pz ? bfr(zr[size_t(m) * h + ch] + pz[size_t(m) * h + ch]) : zr[size_t(m) * h + ch];
+                        const float zv = zin[m];
                         const float x = bfr(zv);
                         if (vbZ) vbZ[size_t(m) * h + ch] = x;
                         float sum = 0.f;
@@ -4765,9 +4783,15 @@ void Engine::run(int M) {
 #pragma unroll
                     for (int l = 1; l <= 3; ++l) win[l - 1] = hist[size_t(((pos0 - l) % 3 + 3) % 3) * h + ch];
                     const float w0 = bfw(w[ch * 4 + 3]), w1 = bfw(w[ch * 4 + 2]), w2 = bfw(w[ch * 4 + 1]), w3 = bfw(w[ch * 4 + 0]);
-                    for (int m = 0; m < M; ++m) {
+                    float yin[8];   // the peer's partials requested up front (see InkResidV)
+#pragma unroll
+                    for (int m = 0; m < 8; ++m)
+                        if (m < M) yin[m] = py ? bfr(yb[size_t(m) * h + ch] + py[size_t(m) * h + ch]) : yb[size_t(m) * h + ch];
+#pragma unroll
+                    for (int m = 0; m < 8; ++m) {
+                        if (m >= M) break;
                         const int pos = pos0 + m;
-                        const float x = py ? bfr(yb[size_t(m) * h + ch] + py[size_t(m) * h + ch]) : yb[size_t(m) * h + ch];
+                        const float x = yin[m];
                         if (vbY) vbY[size_t(m) * h + ch] = bfr(x);
                         float sum = 0.f;
                         if (0 <= pos) sum += x * w0;

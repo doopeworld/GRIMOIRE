@@ -1484,6 +1484,33 @@ sycl::event ink_seg_wait(sycl::queue& q, const uint32_t* flag, const uint32_t* e
     });
 }
 
+// INK_SEG_DEV send: this card's partial straight into the peer's pinned IN slot by uncached stores (no copy-engine
+// hand-over), a system fence, then the step epoch into the peer's flag.  One work-group; n a multiple of 64.
+namespace { class InkSegSend; }
+sycl::event ink_seg_send(sycl::queue& q, const float* src, float* dst, int n, const uint32_t* epoch, uint32_t* flag) {
+    constexpr int T = 32;
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for<InkSegSend>(sycl::nd_range<1>(T, T), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            namespace es = sycl::ext::intel::esimd;
+            constexpr auto ST = sycl::ext::oneapi::experimental::properties{es::cache_hint_L1<es::cache_hint::uncached>,
+                                                                            es::cache_hint_L2<es::cache_hint::uncached>};
+            const int t = int(it.get_local_id(0));
+            const int nb = n / 64;
+            for (int b = t; b < nb; b += T) {
+                const es::simd<float, 64> v = es::block_load<float, 64>(src + size_t(b) * 64);
+                es::block_store<float, 64>(dst + size_t(b) * 64, v, ST);
+            }
+            es::fence<es::memory_kind::global, es::fence_flush_op::none, es::fence_scope::system>();
+            es::barrier();
+            if (t == 0) {
+                const es::simd<uint32_t, 4> e = es::block_load<uint32_t, 4>(epoch);
+                es::block_store<uint32_t, 4>(flag, e, ST);
+                es::fence<es::memory_kind::global, es::fence_flush_op::none, es::fence_scope::system>();
+            }
+        });
+    });
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Dense BF16 GEMM, ESIMD: y [M][N] fp32 = x [M][K] bf16 . W^T, W [N][K] bf16 (any M, N; K % 32 == 0).  A thread owns
 // 32 rows x 64 columns (16 DPAS accumulators); A comes in 32 x 32 2-D block loads, W in transposed 2-D block loads
@@ -1907,10 +1934,19 @@ static sycl::event ink_attn_merge(sycl::queue& q, const InkAttnArgs& a) {
         constexpr float L2E = 1.4426950408889634f;
         const int d = int(id[0] % 128), j = int((id[0] / 128) % a.H), r = int(id[0] / (128 * size_t(a.H)));
         const float* pml = a.part + size_t(a.nsplit) * a.H * 8 * 128;
+        // the key slices past the last key are empty (m = -inf, skipped below): stop at the last live one -- the
+        // split kernel's own slice plan (ink_attn_es_impl SPLIT: rows 0..M-1, slices of sch keys from klo0)
+        const int base = *a.posd, khi = base + a.M - 1;
+        const int klo0 = (base + 1 - sycl::min(base + 1, a.win)) & ~15;
+        const int BK = a.chunk % 64 == 0 ? 64 : 32;
+        int sch = a.chunk;
+        const int need = (khi - klo0 + a.nsplit) / a.nsplit;
+        if (need > sch) sch = (need + BK - 1) / BK * BK;
+        const int nl = sycl::min(a.nsplit, (khi - klo0) / sch + 1);
         float mx = -INFINITY;
-        for (int s = 0; s < a.nsplit; ++s) mx = sycl::fmax(mx, pml[((size_t(s) * a.H + j) * 8 + r) * 2]);
+        for (int s = 0; s < nl; ++s) mx = sycl::fmax(mx, pml[((size_t(s) * a.H + j) * 8 + r) * 2]);
         float l = 0.f, o = 0.f;
-        for (int s = 0; s < a.nsplit; ++s) {
+        for (int s = 0; s < nl; ++s) {
             const float ms = pml[((size_t(s) * a.H + j) * 8 + r) * 2];
             if (ms == -INFINITY) continue;
             const float w = sycl::exp2((ms - mx) * L2E);
