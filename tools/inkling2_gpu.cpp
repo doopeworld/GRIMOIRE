@@ -3625,10 +3625,10 @@ void Engine::run(int M) {
 #pragma unroll
                                 for (int e = 0; e < 8; ++e) b[e] += rl * bfw(tv[e]);
                             }
-                            sycl::vec<uint16_t, 8> o;
+                            sycl::vec<uint16_t, 8> o;   // the table is stored distance-reversed (see InkAttnArgs::bias)
 #pragma unroll
-                            for (int e = 0; e < 8; ++e) o[e] = tobf(b[e]);
-                            *reinterpret_cast<sycl::vec<uint16_t, 8>*>(bsp + (size_t(m) * H + j) * Eb + eb) = o;
+                            for (int e = 0; e < 8; ++e) o[7 - e] = tobf(b[e]);
+                            *reinterpret_cast<sycl::vec<uint16_t, 8>*>(bsp + (size_t(m) * H + j) * Eb + (Eb - 8 - eb)) = o;
                         }
                     }
                     return;
@@ -3720,10 +3720,10 @@ void Engine::run(int M) {
 #pragma unroll
                                     for (int e = 0; e < 8; ++e) b[e] += rv * tv[r][e];
                                 }
-                                sycl::vec<uint16_t, 8> o;
+                                sycl::vec<uint16_t, 8> o;   // distance-reversed (see InkAttnArgs::bias)
 #pragma unroll
-                                for (int e = 0; e < 8; ++e) o[e] = tobf(b[e]);
-                                *reinterpret_cast<sycl::vec<uint16_t, 8>*>(bo + (size_t(m) * Hq + j) * Eb + eb) = o;
+                                for (int e = 0; e < 8; ++e) o[7 - e] = tobf(b[e]);
+                                *reinterpret_cast<sycl::vec<uint16_t, 8>*>(bo + (size_t(m) * Hq + j) * Eb + (Eb - 8 - eb)) = o;
                             }
                         }
                     });
@@ -3890,10 +3890,10 @@ void Engine::run(int M) {
 #pragma unroll
                         for (int e = 0; e < 16; ++e) b[e] += rl * bfw(tv[e]);
                     }
-                    sycl::vec<uint16_t, 16> o;
+                    sycl::vec<uint16_t, 16> o;   // distance-reversed (see InkAttnArgs::bias)
 #pragma unroll
-                    for (int e = 0; e < 16; ++e) o[e] = tobf(b[e]);
-                    *reinterpret_cast<sycl::vec<uint16_t, 16>*>(bs + mj * E + d0) = o;
+                    for (int e = 0; e < 16; ++e) o[15 - e] = tobf(b[e]);
+                    *reinterpret_cast<sycl::vec<uint16_t, 16>*>(bs + mj * E + (E - 16 - d0)) = o;
                 });
                 static const bool att_es = !std::getenv("INK_NO_ATTES");   // ESIMD flash (GRIMOIRE flash_esimd design)
                 static const bool att_cmp = std::getenv("INK_ATT_CMP") != nullptr;

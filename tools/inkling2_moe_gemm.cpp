@@ -208,7 +208,8 @@ struct InkAttnArgs {
     int cap, K, win; float scale;
     float* aout; uint16_t* aoutb; int Q;
     const int* posd; int M;
-    const uint16_t* bias;   // [M][H][E] bf16 = bf(sum_r rel[r] * table[r][d])
+    const uint16_t* bias;   // [M][H][E] bf16 = bf(sum_r rel[r] * table[r][d]), distance-REVERSED: d at E - 1 - d (a row's
+                            // keys in order read ascending; distances outside [0, E) fall outside the surface: 0)
     int nsplit = 0, chunk = 0; float* part = nullptr;   // > 0: key-split partials (verify rows, M <= 8)
     // int8 KV cache (full-attention slots, key-split verify only): kc / vc hold int8 rows, ks / vs = fp32 scale per
     // (kv head, row) at [kv head][capS]
@@ -340,7 +341,7 @@ sycl::event ink_attn_prompt(sycl::queue& q, const InkAttnArgs& g) {
                     for (int c4 = 0; c4 < 4; ++c4) {
                         const int distance = base + m - (k0 + c4 * 16 + lane);
                         const int dc = sycl::clamp(distance, 0, a.E - 1);
-                        const float v = bfw_(a.bias[(size_t(m) * (a.Hb ? a.Hb : a.H) + j) * a.E + dc]);
+                        const float v = bfw_(a.bias[(size_t(m) * (a.Hb ? a.Hb : a.H) + j) * a.E + (a.E - 1 - dc)]);
                         bv[r][c4] = distance < a.E ? v : 0.f;
                     }
                 }
@@ -1623,36 +1624,47 @@ static sycl::event ink_attn_es_impl(sycl::queue& q, const InkAttnArgs& g) {
                             }
                         }
                     }
+                    // the bias of rows r0..r0+7 and keys kc0..kc0+15: in the distance-reversed table row r's keys sit at
+                    // columns x0 - r .. x0 - r + 15 (x0 = E - 1 - p0 + kc0): ONE 8 x 32 block holds every row's window;
+                    // columns outside [0, E) (distances out of range) read 0.  A 2-D block's start column must be even
+                    // (dword) for 16-bit data: the block starts at the even column xs <= x0 - 7 and row r's window at
+                    // 7 - r + DL (DL = x0 - 7 - xs, the same for the whole tile: p0's parity, kc0 % 16 == 0)
+                    const int Hx = a.Hb ? a.Hb : a.H;
+                    const unsigned BW = unsigned(a.E) * 2 - 1, BP = unsigned(Hx) * unsigned(a.E) * 2 - 1, BHt = unsigned(a.M) - 1;
+                    const int x07 = a.E - 1 - p0 - 7, dl = x07 & 1;
+                    auto score_post = [&](auto DLc) SYCL_ESIMD_FUNCTION {
+                        constexpr int DL = decltype(DLc)::value;
 #pragma unroll
-                    for (int b = 0; b < NB; ++b)
-#pragma unroll
-                        for (int r = 0; r < RB; ++r) {
+                        for (int b = 0; b < NB; ++b) {
                             const int kc0 = s0 + b * 16;
-                            es::simd<float, 16> v = sc.template select<16, 1>((b * RB + r) * 16);
-                            if constexpr (KV8) v = v * es::simd<float, 16>(kscl.template select<16, 1>(b * 16));
-                            v = es::simd<float, 16>(es::simd<bfx, 16>(v));
-                            v = es::simd<float, 16>(es::simd<bfx, 16>(v * a.scale));
-                            const int m = imin_(r0 + r, a.M - 1), pos = base + m;
-                            if (!nobias) {
-                                const es::simd<int, 16> dist = (pos - kc0) - col;
-                                const es::simd<int, 16> dc = es::max(es::min(dist, es::simd<int, 16>(a.E - 1)), es::simd<int, 16>(0));
-                                const es::simd<uint32_t, 16> off = (es::simd<uint32_t, 16>(dc) + unsigned((m * (a.Hb ? a.Hb : a.H) + j) * a.E)) * 2u;
-                                es::simd<uint16_t, 16> bw = es::gather<uint16_t, 16>(a.bias, off);
-                                es::simd<uint32_t, 16> bu = es::simd<uint32_t, 16>(bw) << 16;
-                                es::simd<float, 16> bf = bu.template bit_cast_view<float>().read();
-                                bf.merge(es::simd<float, 16>(0.0f), (dist < 0) | (dist >= a.E));
-                                v = es::simd<float, 16>(es::simd<bfx, 16>(v + bf));
-                            }
-                            if (needmask) {
-                                if (r0 + r >= a.M) v = NINF;
-                                else {
-                                    const int first = pos + 1 - imin_(pos + 1, a.win);
-                                    const es::simd<int, 16> kp = col + kc0;
-                                    v.merge(es::simd<float, 16>(NINF), (kp > pos) | (kp < first));
+                            es::simd<uint16_t, 256> bblk;
+                            if (!nobias) bblk = es::load_2d<uint16_t, 32, 8, 1>(a.bias + size_t(j) * a.E, BW, BHt, BP, x07 + kc0 - DL, r0);
+#pragma unroll
+                            for (int r = 0; r < RB; ++r) {
+                                es::simd<float, 16> v = sc.template select<16, 1>((b * RB + r) * 16);
+                                if constexpr (KV8) v = v * es::simd<float, 16>(kscl.template select<16, 1>(b * 16));
+                                v = es::simd<float, 16>(es::simd<bfx, 16>(v));
+                                v = es::simd<float, 16>(es::simd<bfx, 16>(v * a.scale));
+                                const int m = imin_(r0 + r, a.M - 1), pos = base + m;
+                                if (!nobias) {
+                                    es::simd<uint32_t, 16> bu = es::simd<uint32_t, 16>(es::simd<uint16_t, 16>(bblk.template select<16, 1>(r * 32 + 7 - r + DL))) << 16;
+                                    es::simd<float, 16> bf = bu.template bit_cast_view<float>().read();
+                                    v = es::simd<float, 16>(es::simd<bfx, 16>(v + bf));
                                 }
+                                if (needmask) {
+                                    if (r0 + r >= a.M) v = NINF;
+                                    else {
+                                        const int first = pos + 1 - imin_(pos + 1, a.win);
+                                        const es::simd<int, 16> kp = col + kc0;
+                                        v.merge(es::simd<float, 16>(NINF), (kp > pos) | (kp < first));
+                                    }
+                                }
+                                sc.template select<16, 1>((b * RB + r) * 16) = v;
                             }
-                            sc.template select<16, 1>((b * RB + r) * 16) = v;
                         }
+                    };
+                    if (dl) score_post(std::integral_constant<int, 1>{});
+                    else score_post(std::integral_constant<int, 0>{});
                     es::simd<float, RB> bm;
 #pragma unroll
                     for (int r = 0; r < RB; ++r) {
