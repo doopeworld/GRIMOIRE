@@ -5339,7 +5339,9 @@ static void on_term(int) { g_term = 1; }
 // on both cards (faster) / split; INK_HOST_EXPERTS=auto|N: expert layers in pinned system RAM (slower).
 // Forced by INK_KV=bf16|int8, INK_NO_EPREP=1 / INK_EPREP=1.  INK_VRAM_GB=x plans for an x GiB card (e.g. a 24 GB
 // B60 on a B70), INK_VRAM_RESERVE_GB (0.5) is kept free for the driver, kernels and graphs.
-static void plan_memory(std::unique_ptr<Engine>* eng, int cards, const std::vector<sycl::device>& devs, bool ctx_max, int& ctx) {
+// users > 1 (INK_USERS): ctx is each user's context; every user takes its own context buffers (counted as one engine's,
+// a little more than they are) plus ~0.1 GiB (its drafter rows)
+static void plan_memory(std::unique_ptr<Engine>* eng, int cards, const std::vector<sycl::device>& devs, bool ctx_max, int& ctx, int users = 1) {
     constexpr double GiB = 1073741824.0;
     const auto& cf = eng[0]->config();
     const int model_max = cf.max_context;
@@ -5388,7 +5390,7 @@ static void plan_memory(std::unique_ptr<Engine>* eng, int cards, const std::vect
     const auto order = eng[0]->host_order();
     auto layers_of = [&](int n) { return std::vector<int>(order.begin(), order.begin() + n); };
     auto need = [&](int r, const Cfg& c, int len) {
-        double b = double(eng[r]->ctx_bytes(len, c.kvm));
+        double b = double(eng[r]->ctx_bytes(len, c.kvm)) * users + 0.1 * GiB * (users - 1);
         const auto hl = layers_of(c.nhost);
         for (int i = 0; i < cf.layers; ++i)
             if (std::find(hl.begin(), hl.end(), i) == hl.end()) b += double(eng[r]->expert_layer_bytes(i, c.rep));
@@ -5422,6 +5424,7 @@ static void plan_memory(std::unique_ptr<Engine>* eng, int cards, const std::vect
     }
     if (pick < 0) {
         std::string msg = ctx_max ? "no setup holds even a 4096-token context" : "INK_CTX=" + std::to_string(ctx) + " does not fit";
+        if (users > 1) msg += " for INK_USERS=" + std::to_string(users) + " (each user its own context)";
         msg += " (" + std::to_string(cards) + " card" + (cards > 1 ? "s" : "") + ", " + std::to_string(budget[0] / GiB).substr(0, 5) +
                " GiB left after the dense weights and the drafter). Longest context per setup:";
         for (const auto& c : cand) {
@@ -5450,6 +5453,7 @@ static void plan_memory(std::unique_ptr<Engine>* eng, int cards, const std::vect
     for (int r = 0; r < cards; ++r)
         std::printf("memory plan, card %d: experts %.2f GiB + context %.2f GiB of %.2f GiB\n", r,
                     (need(r, c, ctx) - double(eng[r]->ctx_bytes(ctx, c.kvm))) / GiB, double(eng[r]->ctx_bytes(ctx, c.kvm)) / GiB, budget[r] / GiB);
+    if (users > 1) std::printf("memory plan: %d users, each its own context\n", users);
     std::printf("memory plan: context %d tokens, %s%s\n", ctx, name(c).c_str(),
                 pick > 0 ? " (the faster setups above do not hold this context)" : "");
     std::vector<std::thread> th;
@@ -5506,10 +5510,10 @@ int serve_main(int argc, char** argv) {
         const int S = std::getenv("INK_PP_SPLIT") ? std::atoi(std::getenv("INK_PP_SPLIT")) : eng[0]->n_visits() / 2 + 1;
         on_ranks([&](int r) { eng[r]->load_ppm(S); });
     }
-    plan_memory(eng, cards, devs, ctx_max, ctx);   // sets ctx; loads the experts and the context buffers
-    // INK_USERS=N (2..8): up to N requests decode together (the greedy ones in one verify pass a step); INK_CTX is each
-    // user's context (the memory plan sizes one user's; the others are taken here, before the warm-up records graphs)
+    // INK_USERS=N (2..8): up to N requests decode together in one verify pass a step; INK_CTX is each user's context
+    // (the memory plan counts N contexts; users 2..N are taken here, before the warm-up records graphs)
     const int users = std::getenv("INK_USERS") ? std::max(1, std::min(8, std::atoi(std::getenv("INK_USERS")))) : 1;
+    plan_memory(eng, cards, devs, ctx_max, ctx, users);   // sets ctx; loads the experts and the context buffers
     if (users > 1) on_ranks([&](int r) { eng[r]->add_users(users); });
     if (cards > 1) for (int r = 0; r < 2; ++r) eng[r]->use_graph = false;
     const bool ppm = cards == 2 && eng[0]->ppm_on() && eng[1]->ppm_on();
