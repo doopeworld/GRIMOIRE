@@ -54,7 +54,8 @@ using bf16x = sycl::ext::oneapi::bfloat16;
 template <int M> class InkGemv;
 class InkMix; class InkRms; class InkGateCat; class InkGateBlend; class InkEmbed; class InkPost; class InkAtt1; class InkAtt2;
 class InkAttB; class InkAtt3; class InkResid; class InkTopk; class InkMlpConv; class InkArg1; class InkArg2; class InkPos; class InkGu; class InkDown;
-class InkQuantT; template <int> class InkGemvT8; class InkMail; class InkRMN; class InkPosP; class InkPPPack; class InkPPUnpack; class InkGateLow; class InkRouteTopk; class InkAddRoundH; class InkMixS; class InkBias; class InkBiasT; class InkPostR; class InkPostS; class InkMixQ; class InkPPPackA; class InkCombineV; class InkHist; class InkGather; class InkCombine; class InkDqNv; class InkDqMx; class InkActP; class InkOutB; class InkLowB; class InkGateBlendM; class InkMixNormP; class InkGateBlendN; class InkPPUnpack2; class InkAttT; class InkAddRound; class InkPartial;
+class InkQuantT; template <int> class InkGemvT8; class InkMail; class InkRMN; class InkPosP; class InkPPPack; class InkPPUnpack; class InkGateLow; class InkRouteTopk; class InkAddRoundH; class InkMixS; class InkBias; class InkBiasT; class InkPostR; class InkPostS; class InkMixQ; class InkPPPackA;
+template <int> class InkMixNormPT; template <int> class InkMixT; template <int> class InkMixQT; class InkCombineV; class InkHist; class InkGather; class InkCombine; class InkDqNv; class InkDqMx; class InkActP; class InkOutB; class InkLowB; class InkGateBlendM; class InkMixNormP; class InkGateBlendN; class InkPPUnpack2; class InkAttT; class InkAddRound; class InkPartial;
 template <int M> class InkGemvM;
 template <int M> class InkGemvT;
 template <int M> class InkGemvTM;
@@ -660,7 +661,9 @@ private:
     template <int MODE> void gemv(const uint16_t* W, int rows, int K, const float* x0, float* y0, int end0, const float* x1, float* y1, int end1,
                                   const float* x2, float* y2, float cap = 0.f);
     void mix(const MixBatch& b, int M, int m0 = 0);
+    template <int NR> void mix_t(const MixBatch& b, int M, int m0);
     void mix_norm_p(const MNArgs& A, int M);
+    template <int NR> void mix_norm_p_t(const MNArgs& A, int M);
     void mix_small(const MixBatch& b, int M, int m0);
     void resid_mix_norm(const uint16_t* aconv, float* ahist, int br, const MixJob& J, const uint16_t* nw, int nout);
     void rms(const NormBatch& b, int M, int m0 = 0);
@@ -1871,6 +1874,16 @@ void Engine::mix(const MixBatch& b, int M, int m0) {
     // decode / verify rows: the 1024-thread kernel (more work-groups' worth of threads for few rows)
     static const bool verify_reg_mix = std::getenv("INK_MIX_REGV") != nullptr;   // 2..8 rows on the register (one-pass) kernel
     if (M * b.count < 64 && !(verify_reg_mix && M >= 2)) { mix_small(b, M, m0); return; }
+    static const bool r5 = !(std::getenv("INK_MIX5") && std::atoi(std::getenv("INK_MIX5")) == 0);
+    int nmax = 0;
+    for (int jx = 0; jx < b.count; ++jx) nmax = std::max(nmax, b.j[jx].n);
+    if (r5 && nmax <= 5) mix_t<5>(b, M, m0);
+    else mix_t<kMixRows>(b, M, m0);
+}
+
+template <int NR>
+void Engine::mix_t(const MixBatch& b, int M, int m0) {
+    // prompt rows: one 256-thread work-group per (job, row); each thread keeps its <= 9 elements of every bank row in registers
     // prompt rows: one 256-thread work-group per (job, row); each thread keeps its <= 9 elements of every bank row in registers
     float* pool = pool_;
     const int h = h_;
@@ -1892,11 +1905,11 @@ void Engine::mix(const MixBatch& b, int M, int m0) {
     static const bool mixq_on = !(std::getenv("INK_MIXQ") && std::atoi(std::getenv("INK_MIXQ")) == 0);
     if (mixq_on && same) {
         q_.submit([&](sycl::handler& cgh) {
-            sycl::local_accessor<float, 1> redS(sycl::range<1>(16 * kMixRows), cgh);
-            sycl::local_accessor<float, 1> redQ(sycl::range<1>(4 * 16 * kMixRows), cgh);
-            sycl::local_accessor<float, 1> totS(sycl::range<1>(kMixRows), cgh);
-            sycl::local_accessor<float, 1> totQ(sycl::range<1>(4 * kMixRows), cgh);
-            cgh.parallel_for<InkMixQ>(sycl::nd_range<1>(size_t(M) * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            sycl::local_accessor<float, 1> redS(sycl::range<1>(16 * NR), cgh);
+            sycl::local_accessor<float, 1> redQ(sycl::range<1>(4 * 16 * NR), cgh);
+            sycl::local_accessor<float, 1> totS(sycl::range<1>(NR), cgh);
+            sycl::local_accessor<float, 1> totQ(sycl::range<1>(4 * NR), cgh);
+            cgh.parallel_for<InkMixQT<NR>>(sycl::nd_range<1>(size_t(M) * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
                 const int gi = int(it.get_group(0)), cnt = b.count;
                 const size_t mo = size_t(m0 + gi) * h;
                 const int lid = int(it.get_local_id(0));
@@ -1904,9 +1917,9 @@ void Engine::mix(const MixBatch& b, int M, int m0) {
                 const int sgid = int(sg.get_group_linear_id()), lane = int(sg.get_local_linear_id());
                 const MixJob& J0 = b.j[0];
                 const int n = J0.n;
-                float v[kMixRows][PT], ss[kMixRows];
+                float v[NR][PT], ss[NR];
 #pragma unroll
-                for (int r = 0; r < kMixRows; ++r) {
+                for (int r = 0; r < NR; ++r) {
                     ss[r] = 0.f;
 #pragma unroll
                     for (int t = 0; t < PT; ++t) {
@@ -1916,16 +1929,16 @@ void Engine::mix(const MixBatch& b, int M, int m0) {
                     }
                 }
 #pragma unroll
-                for (int r = 0; r < kMixRows; ++r)
+                for (int r = 0; r < NR; ++r)
                     if (r < n) {
                         const float a = sycl::reduce_over_group(sg, ss[r], sycl::plus<float>());
-                        if (lane == 0) redS[sgid * kMixRows + r] = a;
+                        if (lane == 0) redS[sgid * NR + r] = a;
                     }
                 for (int jx = 0; jx < cnt; ++jx) {
                     const float* query = b.j[jx].query;
-                    float qd[kMixRows];
+                    float qd[NR];
 #pragma unroll
-                    for (int r = 0; r < kMixRows; ++r) {
+                    for (int r = 0; r < NR; ++r) {
                         qd[r] = 0.f;
 #pragma unroll
                         for (int t = 0; t < PT; ++t) {
@@ -1935,34 +1948,34 @@ void Engine::mix(const MixBatch& b, int M, int m0) {
                         }
                     }
 #pragma unroll
-                    for (int r = 0; r < kMixRows; ++r)
+                    for (int r = 0; r < NR; ++r)
                         if (r < n) {
                             const float c = sycl::reduce_over_group(sg, qd[r], sycl::plus<float>());
-                            if (lane == 0) redQ[(jx * 16 + sgid) * kMixRows + r] = c;
+                            if (lane == 0) redQ[(jx * 16 + sgid) * NR + r] = c;
                         }
                 }
                 sycl::group_barrier(it.get_group());
-                if (lid < kMixRows) { float t = 0.f; for (int g = 0; g < 16; ++g) t += redS[g * kMixRows + lid]; totS[lid] = t; }
-                else if (lid < kMixRows + cnt * kMixRows) {
-                    const int q = lid - kMixRows, jx = q / kMixRows, r = q % kMixRows;
+                if (lid < NR) { float t = 0.f; for (int g = 0; g < 16; ++g) t += redS[g * NR + lid]; totS[lid] = t; }
+                else if (lid < NR + cnt * NR) {
+                    const int q = lid - NR, jx = q / NR, r = q % NR;
                     float t = 0.f;
-                    for (int g = 0; g < 16; ++g) t += redQ[(jx * 16 + g) * kMixRows + r];
-                    totQ[jx * kMixRows + r] = t;
+                    for (int g = 0; g < 16; ++g) t += redQ[(jx * 16 + g) * NR + r];
+                    totQ[jx * NR + r] = t;
                 }
                 sycl::group_barrier(it.get_group());
-                float inv[kMixRows];
+                float inv[NR];
 #pragma unroll
-                for (int r = 0; r < kMixRows; ++r) if (r < n) inv[r] = 1.f / sycl::sqrt(totS[r] / float(h) + 1e-6f);
+                for (int r = 0; r < NR; ++r) if (r < n) inv[r] = 1.f / sycl::sqrt(totS[r] / float(h) + 1e-6f);
                 for (int jx = 0; jx < cnt; ++jx) {
                     const MixJob& J = b.j[jx];
-                    float sc[kMixRows];
+                    float sc[NR];
                     float high = -INFINITY;
 #pragma unroll
-                    for (int r = 0; r < kMixRows; ++r)
-                        if (r < n) { sc[r] = totQ[jx * kMixRows + r] * inv[r] * f; high = sycl::fmax(high, sc[r]); }
+                    for (int r = 0; r < NR; ++r)
+                        if (r < n) { sc[r] = totQ[jx * NR + r] * inv[r] * f; high = sycl::fmax(high, sc[r]); }
                     float sum = 0.f;
 #pragma unroll
-                    for (int r = 0; r < kMixRows; ++r)
+                    for (int r = 0; r < NR; ++r)
                         if (r < n) { sc[r] = sycl::exp(sc[r] - high); sum += sc[r]; }
                     float* out = pool + size_t(J.out) * RS + mo;
                     float ov[PT];
@@ -1973,7 +1986,7 @@ void Engine::mix(const MixBatch& b, int M, int m0) {
                         if (i >= h) continue;
                         float o = 0.f;
 #pragma unroll
-                        for (int r = 0; r < kMixRows; ++r)
+                        for (int r = 0; r < NR; ++r)
                             if (r < n) o += (v[r][t] * inv[r]) * (sc[r] / sum);
                         out[i] = o;
                         ov[t] = o;
@@ -2000,9 +2013,9 @@ void Engine::mix(const MixBatch& b, int M, int m0) {
         return;
     }
     q_.submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> red(sycl::range<1>(16 * 2 * kMixRows), cgh);
-        sycl::local_accessor<float, 1> tot(sycl::range<1>(2 * kMixRows), cgh);
-        cgh.parallel_for<InkMix>(sycl::nd_range<1>(size_t(b.count) * M * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        sycl::local_accessor<float, 1> red(sycl::range<1>(16 * 2 * NR), cgh);
+        sycl::local_accessor<float, 1> tot(sycl::range<1>(2 * NR), cgh);
+        cgh.parallel_for<InkMixT<NR>>(sycl::nd_range<1>(size_t(b.count) * M * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             // row-major over the jobs: the jobs of one row are neighbours, so the bank rows they share (q / k / v
             // mixes, the four message mixes) come from DRAM once and from the cache for the other jobs
             const int gi = int(it.get_group(0)), cnt = b.count;
@@ -2012,12 +2025,12 @@ void Engine::mix(const MixBatch& b, int M, int m0) {
             auto sg = it.get_sub_group();
             const int sgid = int(sg.get_group_linear_id()), lane = int(sg.get_local_linear_id());
             const int n = J.n;
-            float v[kMixRows][PT], qv[PT];
+            float v[NR][PT], qv[PT];
 #pragma unroll
             for (int t = 0; t < PT; ++t) { const int i = lid + t * WG; qv[t] = i < h ? J.query[i] : 0.f; }
-            float ss[kMixRows], qd[kMixRows];
+            float ss[NR], qd[NR];
 #pragma unroll
-            for (int r = 0; r < kMixRows; ++r) {
+            for (int r = 0; r < NR; ++r) {
                 ss[r] = 0.f; qd[r] = 0.f;
 #pragma unroll
                 for (int t = 0; t < PT; ++t) {
@@ -2028,23 +2041,23 @@ void Engine::mix(const MixBatch& b, int M, int m0) {
                 }
             }
 #pragma unroll
-            for (int r = 0; r < kMixRows; ++r)
+            for (int r = 0; r < NR; ++r)
                 if (r < n) {
                     const float a = sycl::reduce_over_group(sg, ss[r], sycl::plus<float>());
                     const float c = sycl::reduce_over_group(sg, qd[r], sycl::plus<float>());
-                    if (lane == 0) { red[sgid * 2 * kMixRows + r] = a; red[sgid * 2 * kMixRows + kMixRows + r] = c; }
+                    if (lane == 0) { red[sgid * 2 * NR + r] = a; red[sgid * 2 * NR + NR + r] = c; }
                 }
             sycl::group_barrier(it.get_group());
-            if (lid < 2 * kMixRows) { float t = 0.f; for (int g = 0; g < 16; ++g) t += red[g * 2 * kMixRows + lid]; tot[lid] = t; }
+            if (lid < 2 * NR) { float t = 0.f; for (int g = 0; g < 16; ++g) t += red[g * 2 * NR + lid]; tot[lid] = t; }
             sycl::group_barrier(it.get_group());
-            float inv[kMixRows], sc[kMixRows];
+            float inv[NR], sc[NR];
             float high = -INFINITY;
 #pragma unroll
-            for (int r = 0; r < kMixRows; ++r)
-                if (r < n) { inv[r] = 1.f / sycl::sqrt(tot[r] / float(h) + 1e-6f); sc[r] = tot[kMixRows + r] * inv[r] * f; high = sycl::fmax(high, sc[r]); }
+            for (int r = 0; r < NR; ++r)
+                if (r < n) { inv[r] = 1.f / sycl::sqrt(tot[r] / float(h) + 1e-6f); sc[r] = tot[NR + r] * inv[r] * f; high = sycl::fmax(high, sc[r]); }
             float sum = 0.f;
 #pragma unroll
-            for (int r = 0; r < kMixRows; ++r)
+            for (int r = 0; r < NR; ++r)
                 if (r < n) { sc[r] = sycl::exp(sc[r] - high); sum += sc[r]; }
             float* out = pool + size_t(J.out) * RS + mo;
             float ov[PT];
@@ -2055,7 +2068,7 @@ void Engine::mix(const MixBatch& b, int M, int m0) {
                 if (i >= h) continue;
                 float o = 0.f;
 #pragma unroll
-                for (int r = 0; r < kMixRows; ++r)
+                for (int r = 0; r < NR; ++r)
                     if (r < n) o += (v[r][t] * inv[r]) * (sc[r] / sum);
                 out[i] = o;
                 ov[t] = o;
@@ -2080,7 +2093,8 @@ void Engine::mix(const MixBatch& b, int M, int m0) {
     });
 }
 
-void Engine::mix_norm_p(const MNArgs& A, int M) {
+template <int NR>
+void Engine::mix_norm_p_t(const MNArgs& A, int M) {
     // one 256-thread work-group a row; a thread owns elements lid + t * 256 in every step (residual, mix, norm), so it
     // reads back only what it wrote.  Residual = InkResid's arithmetic, mix = InkMix's (rows, fma order, reductions),
     // norm = InkRms's formula; outputs bf16 only (prompt rows: the GEMMs, router and expert gather read bf16)
@@ -2096,10 +2110,10 @@ void Engine::mix_norm_p(const MNArgs& A, int M) {
     constexpr int WG = 256, PT = 9;
     if (h > WG * PT) throw std::runtime_error("mix_norm_p: hidden > 2304");
     q_.submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> red(sycl::range<1>(16 * 2 * kMixRows), cgh);
-        sycl::local_accessor<float, 1> tot(sycl::range<1>(2 * kMixRows), cgh);
+        sycl::local_accessor<float, 1> red(sycl::range<1>(16 * 2 * NR), cgh);
+        sycl::local_accessor<float, 1> tot(sycl::range<1>(2 * NR), cgh);
         // 128 registers (spills ~43): MEASURED 12-01 grf_size<256> 50 -> 86 ms a 4K pass (half the threads)
-        cgh.parallel_for<InkMixNormP>(sycl::nd_range<1>(size_t(M) * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        cgh.parallel_for<InkMixNormPT<NR>>(sycl::nd_range<1>(size_t(M) * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const int m = int(it.get_group(0));
             const size_t mo = size_t(m) * h;
             const int lid = int(it.get_local_id(0));
@@ -2131,10 +2145,10 @@ void Engine::mix_norm_p(const MNArgs& A, int M) {
                 }
             }
             const int n = A.n;
-            float v[kMixRows][PT];
-            float ss[kMixRows];
+            float v[NR][PT];
+            float ss[NR];
 #pragma unroll
-            for (int r = 0; r < kMixRows; ++r) {
+            for (int r = 0; r < NR; ++r) {
                 ss[r] = 0.f;
 #pragma unroll
                 for (int t = 0; t < PT; ++t) {
@@ -2147,9 +2161,9 @@ void Engine::mix_norm_p(const MNArgs& A, int M) {
                 const float* query = j == 0 ? A.query[0] : (j == 1 ? A.query[1] : A.query[2]);
                 const uint16_t* nw = j == 0 ? A.nw[0] : (j == 1 ? A.nw[1] : A.nw[2]);
                 uint16_t* yo = j == 0 ? A.nout[0] : (j == 1 ? A.nout[1] : A.nout[2]);
-                float qd[kMixRows];
+                float qd[NR];
 #pragma unroll
-                for (int r = 0; r < kMixRows; ++r) {
+                for (int r = 0; r < NR; ++r) {
                     qd[r] = 0.f;
 #pragma unroll
                     for (int t = 0; t < PT; ++t) {
@@ -2159,23 +2173,23 @@ void Engine::mix_norm_p(const MNArgs& A, int M) {
                     }
                 }
 #pragma unroll
-                for (int r = 0; r < kMixRows; ++r)
+                for (int r = 0; r < NR; ++r)
                     if (r < n) {
                         const float a = sycl::reduce_over_group(sg, ss[r], sycl::plus<float>());
                         const float c = sycl::reduce_over_group(sg, qd[r], sycl::plus<float>());
-                        if (lane == 0) { red[sgid * 2 * kMixRows + r] = a; red[sgid * 2 * kMixRows + kMixRows + r] = c; }
+                        if (lane == 0) { red[sgid * 2 * NR + r] = a; red[sgid * 2 * NR + NR + r] = c; }
                     }
                 sycl::group_barrier(it.get_group());
-                if (lid < 2 * kMixRows) { float t = 0.f; for (int g = 0; g < 16; ++g) t += red[g * 2 * kMixRows + lid]; tot[lid] = t; }
+                if (lid < 2 * NR) { float t = 0.f; for (int g = 0; g < 16; ++g) t += red[g * 2 * NR + lid]; tot[lid] = t; }
                 sycl::group_barrier(it.get_group());
-                float inv[kMixRows], sc[kMixRows];
+                float inv[NR], sc[NR];
                 float high = -INFINITY;
 #pragma unroll
-                for (int r = 0; r < kMixRows; ++r)
-                    if (r < n) { inv[r] = 1.f / sycl::sqrt(tot[r] / float(h) + 1e-6f); sc[r] = tot[kMixRows + r] * inv[r] * f; high = sycl::fmax(high, sc[r]); }
+                for (int r = 0; r < NR; ++r)
+                    if (r < n) { inv[r] = 1.f / sycl::sqrt(tot[r] / float(h) + 1e-6f); sc[r] = tot[NR + r] * inv[r] * f; high = sycl::fmax(high, sc[r]); }
                 float sum = 0.f;
 #pragma unroll
-                for (int r = 0; r < kMixRows; ++r)
+                for (int r = 0; r < NR; ++r)
                     if (r < n) { sc[r] = sycl::exp(sc[r] - high); sum += sc[r]; }
                 float o[PT];
                 float sn = 0.f;
@@ -2186,7 +2200,7 @@ void Engine::mix_norm_p(const MNArgs& A, int M) {
                     if (i >= h) continue;
                     float a = 0.f;
 #pragma unroll
-                    for (int r = 0; r < kMixRows; ++r)
+                    for (int r = 0; r < NR; ++r)
                         if (r < n) a += (v[r][t] * inv[r]) * (sc[r] / sum);
                     o[t] = a;
                     sn += a * a;
@@ -2201,6 +2215,14 @@ void Engine::mix_norm_p(const MNArgs& A, int M) {
             }
         });
     });
+}
+
+// the mixes have at most 5 rows here (a bank of <= 4 + the partial row): the 5-row form keeps its row values in registers
+// (the 8-row form spilled ~43 registers at 128); the same arithmetic and order
+void Engine::mix_norm_p(const MNArgs& A, int M) {
+    static const bool r5 = !(std::getenv("INK_MIX5") && std::atoi(std::getenv("INK_MIX5")) == 0);
+    if (r5 && A.n <= 5) mix_norm_p_t<5>(A, M);
+    else mix_norm_p_t<kMixRows>(A, M);
 }
 
 void Engine::rms(const NormBatch& b, int M, int m0) {
