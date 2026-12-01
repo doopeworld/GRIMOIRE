@@ -231,15 +231,23 @@ class H(BaseHTTPRequestHandler):
             self._json(404, {"error": {"message": "not found"}})
 
     def do_POST(self):
-        if self.path.rstrip("/") not in ("/v1/chat/completions", "/chat/completions"):
+        path = self.path.rstrip("/")
+        if path not in ("/v1/chat/completions", "/chat/completions", "/v1/completions", "/completions"):
             self._json(404, {"error": {"message": "not found"}})
             return
+        # /v1/completions: the prompt as given (a string, tokenized without the chat template, or a list of token
+        # ids), the text continued; non-streaming, with the engine's prompt / generation times ("timings")
+        raw = path.endswith("/completions") and "chat" not in path
         try:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
-            ctk = body.get("chat_template_kwargs") or {}
-            effort = ctk.get("reasoning_effort", body.get("reasoning_effort"))
-            text = render(body.get("messages") or [], effort)
-            ids = TOK.encode(text, add_special_tokens=False).ids
+            if raw:
+                p = body.get("prompt", "")
+                ids = [int(x) for x in p] if isinstance(p, list) else TOK.encode(p, add_special_tokens=False).ids
+            else:
+                ctk = body.get("chat_template_kwargs") or {}
+                effort = ctk.get("reasoning_effort", body.get("reasoning_effort"))
+                text = render(body.get("messages") or [], effort)
+                ids = TOK.encode(text, add_special_tokens=False).ids
         except Exception as e:  # noqa: BLE001
             self._json(400, {"error": {"message": "bad request: %s" % e, "type": "invalid_request_error"}})
             return
@@ -258,7 +266,7 @@ class H(BaseHTTPRequestHandler):
         mx = body.get("max_completion_tokens") or body.get("max_tokens") or (A.ctx - len(ids) - 9)
         seed = body.get("seed")
         seed = random.getrandbits(62) if seed is None else int(seed) & ((1 << 62) - 1)
-        stream = bool(body.get("stream"))
+        stream = bool(body.get("stream")) and not raw
         inc_usage = bool((body.get("stream_options") or {}).get("include_usage"))
         rid = "chatcmpl-" + uuid.uuid4().hex[:24]
         created = int(time.time())
@@ -333,6 +341,12 @@ class H(BaseHTTPRequestHandler):
             return
         if err:
             self._json(500, {"error": {"message": err}})
+            return
+        if raw:
+            tm = {"prompt_ms": end.get("prefill_ms"), "generation_ms": end.get("decode_ms"), "steps": end.get("steps")} if end else None
+            self._json(200, {"id": rid.replace("chatcmpl", "cmpl"), "object": "text_completion", "created": created, "model": A.name,
+                             "choices": [{"index": 0, "text": "".join(rtxt) + "".join(ctxt), "finish_reason": "stop" if end["reason"] == "stop" else "length"}],
+                             "usage": usage, "timings": tm, **({"token_ids": all_ids} if body.get("debug_ids") else {})})
             return
         msg = {"role": "assistant", "content": "".join(ctxt)}
         if any(rtxt):
