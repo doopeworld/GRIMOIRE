@@ -964,6 +964,12 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
                         const auto* scales = sclw + ink::expert_tile_offset(rh, k1, a.K, 2);
                         tw.template select<64, 1>(64 * i) = es::block_load<uint32_t, 64>(tile + 64 * mxc);
                         sw.template select<32, 1>(32 * i) = es::block_load<uint32_t, 32>(scales);
+                        // step st + 2's words into L1 now: with the decode interleaved into the DPAS (ILV 1) a step's
+                        // words are loaded right before their decode, so the load would otherwise wait for DRAM
+                        if (st + 2 < nsteps) {
+                            es::prefetch<uint32_t, 64>(payw + ink::expert_tile_offset(rh, k1 + 256, a.K, 16) + 64 * mxc, 0, PFH);
+                            es::prefetch<uint32_t, 32>(sclw + ink::expert_tile_offset(rh, k1 + 256, a.K, 2), 0, PFH);
+                        }
                     } else if constexpr (F == 0) {
                         tw.template select<64, 1>(64 * i) = es::load_2d<uint32_t, 4, 16, 1, true, false>(payw, PW, PH, PP, (k1 + 32 * mxc) / 8, rh);
                         const es::simd<uint32_t, 16> so = (iv + unsigned(rh)) * SB + unsigned(k1 / 16);
@@ -1387,6 +1393,70 @@ sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g0) {
     if (g.tiled) return g.act ? ink_moe_nv_es_impl<0, 1, true>(q, g) : ink_moe_nv_es_impl<0, 0, true>(q, g);
     if (g.fmt == 1) return g.act ? ink_moe_nv_es_impl<1, 1>(q, g) : ink_moe_nv_es_impl<1, 0>(q, g);
     return g.act ? ink_moe_nv_es_impl<0, 1>(q, g) : ink_moe_nv_es_impl<0, 0>(q, g);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Dense BF16 GEMM, ESIMD: y [M][N] fp32 = x [M][K] bf16 . W^T, W [N][K] bf16 (any M, N; K % 32 == 0).  A thread owns
+// 32 rows x 64 columns (16 DPAS accumulators); A comes in 32 x 32 2-D block loads, W in transposed 2-D block loads
+// (8 dwords = 16 k of 16 rows -> the DPAS B register image), both from L1 / L2 (no SLM, no barrier), the next
+// 128 K prefetched into L1.  Sums run k ascending 16 at a time.  Work-group 4 x 4 threads = 128 x 256.  Unlike oneDNN
+// it needs no per-M setup, so a prompt's odd last chunk runs as fast as a full one.
+// ---------------------------------------------------------------------------------------------------------------
+namespace { class InkDenseEs; }
+sycl::event ink_dense_es(sycl::queue& q, const uint16_t* W, int N, int K, const uint16_t* x, float* y, int M) {
+    constexpr int MT = 32, NT = 64, WM = 4, WN = 4, TPW = WM * WN;
+    static const bool plainb_env = std::getenv("INK_DENSE_PLAINB") != nullptr;   // TIMING ONLY: untransposed B loads (wrong output)
+    const bool plainb = plainb_env;
+    const int gm = (M + MT * WM - 1) / (MT * WM), gn = (N + NT * WN - 1) / (NT * WN);
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for<InkDenseEs>(sycl::nd_range<1>(size_t(gm) * gn * TPW, TPW), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            namespace es = sycl::ext::intel::esimd;
+            namespace xmx = sycl::ext::intel::esimd::xmx;
+            using bfx = sycl::ext::oneapi::bfloat16;
+            constexpr auto PFH = sycl::ext::oneapi::experimental::properties{es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>};
+            const int lid = int(it.get_local_id(0)), grp = int(it.get_group(0));
+            const int bm = grp / gn, bn = grp % gn, ti = lid / WN, tj = lid % WN;
+            const int m0 = (bm * WM + ti) * MT, n0 = (bn * WN + tj) * NT;
+            if (m0 >= M || n0 >= N) return;
+            const bfx* A = reinterpret_cast<const bfx*>(x);
+            const uint32_t* B = reinterpret_cast<const uint32_t*>(W);
+            const unsigned AW = unsigned(K) * 2 - 1, AH = unsigned(M) - 1, BH = unsigned(N) - 1;
+            es::simd<float, MT * NT> acc = 0.0f;   // [rb 4][nb 4][8 rows][16 columns]
+            for (int k = 0; k < K; k += 32) {
+                if (k + 128 < K) {
+                    es::prefetch_2d<bfx, 32, 32, 1>(A, AW, AH, AW, k + 128, m0, PFH);
+                    es::prefetch_2d<uint32_t, 16, 32, 1>(B, AW, BH, AW, (k + 128) / 2, n0, PFH);
+                    es::prefetch_2d<uint32_t, 16, 32, 1>(B, AW, BH, AW, (k + 128) / 2, n0 + 32, PFH);
+                }
+                es::simd<bfx, 1024> av = es::load_2d<bfx, 16, 32, 2>(A, AW, AH, AW, k, m0);
+#pragma unroll
+                for (int kh = 0; kh < 2; ++kh) {
+                    es::simd<uint32_t, 512> bv;
+#pragma unroll
+                    for (int nb = 0; nb < 4; ++nb)
+                        if (plainb) bv.template select<128, 1>(128 * nb) = es::load_2d<uint32_t, 16, 8, 1, false, false>(B, AW, BH, AW, (k + 16 * kh) / 2, n0 + 16 * nb);   // TIMING ONLY
+                        else bv.template select<128, 1>(128 * nb) = es::load_2d<uint32_t, 8, 16, 1, true, false>(B, AW, BH, AW, (k + 16 * kh) / 2, n0 + 16 * nb);
+#pragma unroll
+                    for (int nb = 0; nb < 4; ++nb) {
+                        const es::simd<bfx, 256> bk = bv.template select<128, 1>(128 * nb).template bit_cast_view<bfx>().read();
+#pragma unroll
+                        for (int rb = 0; rb < 4; ++rb) {
+                            const es::simd<bfx, 128> ak = av.template select<128, 1>(512 * kh + 128 * rb);
+                            const int ab = (rb * 4 + nb) * 128;
+                            acc.template select<128, 1>(ab) = xmx::dpas<8, 8, float, float, bfx, bfx>(
+                                es::simd<float, 128>(acc.template select<128, 1>(ab)), bk, ak);
+                        }
+                    }
+                }
+            }
+            const unsigned YW = unsigned(N) * 4 - 1;
+#pragma unroll
+            for (int rb = 0; rb < 4; ++rb)
+#pragma unroll
+                for (int nb = 0; nb < 4; ++nb)
+                    es::store_2d<float, 16, 8>(y, YW, AH, YW, n0 + 16 * nb, m0 + 8 * rb, es::simd<float, 128>(acc.template select<128, 1>((rb * 4 + nb) * 128)));
+        });
+    });
 }
 
 // ---------------------------------------------------------------------------------------------------------------

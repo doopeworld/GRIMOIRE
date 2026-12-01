@@ -54,7 +54,7 @@ using bf16x = sycl::ext::oneapi::bfloat16;
 template <int M> class InkGemv;
 class InkMix; class InkRms; class InkGateCat; class InkGateBlend; class InkEmbed; class InkPost; class InkAtt1; class InkAtt2;
 class InkAttB; class InkAtt3; class InkResid; class InkTopk; class InkMlpConv; class InkArg1; class InkArg2; class InkPos; class InkGu; class InkDown;
-class InkQuantT; template <int> class InkGemvT8; class InkMail; class InkRMN; class InkPosP; class InkPPPack; class InkPPUnpack; class InkGateLow; class InkRouteTopk; class InkAddRoundH; class InkMixS; class InkBias; class InkHist; class InkGather; class InkCombine; class InkDqNv; class InkDqMx; class InkActP; class InkOutB; class InkLowB; class InkGateBlendM; class InkMixNormP; class InkGateBlendN; class InkPPUnpack2; class InkAttT; class InkAddRound; class InkPartial;
+class InkQuantT; template <int> class InkGemvT8; class InkMail; class InkRMN; class InkPosP; class InkPPPack; class InkPPUnpack; class InkGateLow; class InkRouteTopk; class InkAddRoundH; class InkMixS; class InkBias; class InkBiasT; class InkPostR; class InkHist; class InkGather; class InkCombine; class InkDqNv; class InkDqMx; class InkActP; class InkOutB; class InkLowB; class InkGateBlendM; class InkMixNormP; class InkGateBlendN; class InkPPUnpack2; class InkAttT; class InkAddRound; class InkPartial;
 template <int M> class InkGemvM;
 template <int M> class InkGemvT;
 template <int M> class InkGemvTM;
@@ -79,6 +79,10 @@ struct InkAttnArgs {
 sycl::event ink_attn_prompt(sycl::queue& q, const InkAttnArgs& g);
 sycl::event ink_attn_esimd(sycl::queue& q, const InkAttnArgs& g);
 sycl::event ink_dense_bf16(sycl::queue& q, const uint16_t* W, int N, int K, const uint16_t* x, float* y, int M);
+sycl::event ink_dense_es(sycl::queue& q, const uint16_t* W, int N, int K, const uint16_t* x, float* y, int M);
+// INK_DENSE_ES: 0 = oneDNN for full chunks, the joint_matrix GEMM (InkMoeG<2>) otherwise (old); 1 = the ESIMD GEMM
+// for the rows oneDNN does not take (default); 2 = the ESIMD GEMM for every prompt GEMM
+static int dense_es_mode() { static const int m = std::getenv("INK_DENSE_ES") ? std::atoi(std::getenv("INK_DENSE_ES")) : 1; return m; }
 struct InkXArgs {
     const uint8_t* codes; const uint8_t* scales;
     const float* amax; const float* den;
@@ -1624,9 +1628,10 @@ void Engine::dense(const uint16_t* W, int N, int K, const float* x, size_t ldx, 
     // full prompt chunks: oneDNN (faster; its per-M kernels are built once for M = chunk); any other row count:
     // the own BF16 GEMM, which needs no per-M setup (oneDNN cost ~450 ms on a new 512-row prompt)
     static const bool use_onednn = std::getenv("INK_DENSE_ONEDNN") != nullptr;
-    if (M >= 32 && xb && !use_onednn && K % 32 == 0 && M != mmax_) {
+    if (M >= 32 && xb && !use_onednn && K % 32 == 0 && (M != mmax_ || dense_es_mode() == 2)) {
         if (ldy != size_t(N)) throw std::runtime_error("dense: output pitch must be N");
-        ink_dense_bf16(q_, W, N, K, xb, y, M);
+        if (dense_es_mode() >= 1) ink_dense_es(q_, W, N, K, xb, y, M);
+        else ink_dense_bf16(q_, W, N, K, xb, y, M);
         return;
     }
     if (M >= 32 && xb) {
@@ -2088,9 +2093,14 @@ void Engine::gates(const GateBatch& b, const Layer& Ly, const int* ctrl, int M, 
             wg.fmt = wf.fmt = b70::Fmt::BF16; wg.N = wf.N = h; wg.K = wf.K = rank; wg.row_bytes = wf.row_bytes = int64_t(rank) * 2;
             wg.payload = reinterpret_cast<const uint8_t*>(b.j[j].gain);
             wf.payload = reinterpret_cast<const uint8_t*>(b.j[j].forget);
-            if (rank % 32 == 0 && !std::getenv("INK_DENSE_ONEDNN") && M != mmax_) {
-                ink_dense_bf16(q_, b.j[j].gain, h, rank, lb, G, M);
-                ink_dense_bf16(q_, b.j[j].forget, h, rank, lb, F, M);
+            if (rank % 32 == 0 && !std::getenv("INK_DENSE_ONEDNN") && (M != mmax_ || dense_es_mode() == 2)) {
+                if (dense_es_mode() >= 1) {
+                    ink_dense_es(q_, b.j[j].gain, h, rank, lb, G, M);
+                    ink_dense_es(q_, b.j[j].forget, h, rank, lb, F, M);
+                } else {
+                    ink_dense_bf16(q_, b.j[j].gain, h, rank, lb, G, M);
+                    ink_dense_bf16(q_, b.j[j].forget, h, rank, lb, F, M);
+                }
             } else {
                 b70::launch_gemm_fast(q_, wg, reinterpret_cast<const bf16x*>(lb), G, M);
                 b70::launch_gemm_fast(q_, wf, reinterpret_cast<const bf16x*>(lb), F, M);
@@ -3279,7 +3289,11 @@ void Engine::run(int M) {
             static const bool post_bias = !std::getenv("INK_SEP_BIAS");
             const bool pb = post_bias && M >= 2 && D == 128 && !std::getenv("INK_ATT_SIMT") && !std::getenv("INK_NO_ATTES") && Ly.E % 1024 == 0;
             if (pb && !bias_) bias_ = dev_.alloc<uint16_t>(size_t(mmax_) * std::max(c_.local.heads, c_.full.heads) * std::max(c_.window, c_.rel_extent));
-            uint16_t* bsp = pb ? bias_ : nullptr;
+            // INK_BIAS_T (default 1): the table built by its own kernel after InkPost, 16 rows a work-group (the
+            // table columns read once for 16 rows); 0 = inside InkPost, one row a work-group (MEASURED 12-01: InkPost
+            // 91 ms a 4K pass, ~1.9 ms a visit for ~0.4 ms of work)
+            static const bool bias_t = !(std::getenv("INK_BIAS_T") && std::atoi(std::getenv("INK_BIAS_T")) == 0);
+            uint16_t* bsp = pb && !bias_t ? bias_ : nullptr;
             post_bias_done_ = pb;
             const uint16_t* tbl = Ly.table;
             const int Eb = Ly.E;
@@ -3287,7 +3301,118 @@ void Engine::run(int M) {
             const bool hvf = fold_hv && M > 1 && verify_ && !std::getenv("INK_HV_NOK");
             float* vbK = hvf ? vbuf_ + (size_t(v.cache_slot) * 4 + 0) * 8 * size_t(h) : nullptr;
             float* vbV = hvf ? vbuf_ + (size_t(v.cache_slot) * 4 + 1) * 8 * size_t(h) : nullptr;
-            q_.submit([&](sycl::handler& cgh) {
+            // INK_POST_R (default 1): prompt rows, 8 rows of one head a work-group (InkPost's per-row arithmetic and
+            // group reductions, so the same bits); the rows' loads are issued together and the convolution's earlier
+            // rows come from registers.  MEASURED 12-01: InkPost 58 ms a 4K pass as one row a work-group (latency).
+            static const bool post_r = !(std::getenv("INK_POST_R") && std::atoi(std::getenv("INK_POST_R")) == 0);
+            constexpr int RP = 8;
+            if (post_r && M >= 32 && !bsp && !vbK) q_.submit([&](sycl::handler& cgh) {
+            cgh.parallel_for<InkPostR>(sycl::nd_range<1>(size_t((M + RP - 1) / RP) * G * 128, 128), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int ga = int(it.get_group(0)), mb = ga / G, grp = ga % G, d = int(it.get_local_id(0));
+                auto g = it.get_group();
+                const int m0 = mb * RP, nr = sycl::min(RP, M - m0);   // uniform
+                const int pos0 = *posd;
+                if (grp < H) {
+                    const int j = grp;
+                    const float qw = bfw(qs[j * D + d]);
+                    float pv[RP];
+#pragma unroll
+                    for (int r = 0; r < RP; ++r) pv[r] = r < nr ? bfr(pA[size_t(m0 + r) * NA + oq + j * D + d]) * qw : 0.f;
+                    auto sg = it.get_sub_group();
+                    const bool sg0 = sg.get_group_linear_id() == 0;
+                    const float rw = sg0 ? bfw(rsc[j * R + d]) : 0.f;
+                    float rr[RP];
+#pragma unroll
+                    for (int r = 0; r < RP; ++r) rr[r] = sg0 && r < nr ? bfr(pA[size_t(m0 + r) * NA + orel + j * R + d]) * rw : 0.f;
+#pragma unroll
+                    for (int r = 0; r < RP; ++r) {
+                        if (r >= nr) break;
+                        const int pos = pos0 + m0 + r;
+                        const float tau = sliding ? 1.f : 1.f + alpha * sycl::log(sycl::fmax(1.f, float(pos + 1) / lfloor));
+                        float* A = pA + size_t(m0 + r) * NA;
+                        const float p = pv[r];
+                        const float s = sycl::reduce_over_group(g, p * p, sycl::plus<float>());
+                        const float f = sycl::fmin(1.f, qk_clip / (sycl::sqrt(s) + 1e-6f));
+                        A[oq + j * D + d] = bfr(bfr(p * f) * tau);
+                        if (sg0) {
+                            const float rv0 = rr[r];
+                            const float s2 = sycl::reduce_over_group(sg, rv0 * rv0, sycl::plus<float>());
+                            const float f2 = sycl::fmin(1.f, rel_clip / (sycl::sqrt(s2) + 1e-6f));
+                            A[orel + j * R + d] = bfr(bfr(rv0 * f2) * tau);
+                        }
+                    }
+                    return;
+                }
+                const bool isk = grp < H + KVH;
+                const int kh_i = isk ? grp - H : grp - H - KVH;
+                const int ch = kh_i * D + d;
+                const float* hist = isk ? kh : vh;
+                const uint16_t* w = isk ? kw : vw;
+                const float* P = isk ? pB : pC;
+                const int ld = isk ? NB : NC;
+                float xr[RP + 3];   // rows m0 - 3 .. m0 + nr - 1 (the chunk's rows only; earlier ones come from hist)
+#pragma unroll
+                for (int i = 0; i < RP + 3; ++i) {
+                    const int mm = m0 - 3 + i;
+                    xr[i] = (mm >= 0 && mm < m0 + nr) ? bfr(P[size_t(mm) * ld + ch]) : 0.f;
+                }
+                float wst[4];
+                if (sliding) {
+#pragma unroll
+                    for (int lag = 0; lag < 4; ++lag) wst[lag] = bfw(w[ch * 4 + 3 - lag]);
+                } else {
+#pragma unroll
+                    for (int lag = 0; lag < 4; ++lag) wst[lag] = bfw(w[lag * kfull + koff + ch]);
+                }
+#pragma unroll
+                for (int r = 0; r < RP; ++r) {
+                    if (r >= nr) break;
+                    const int m = m0 + r, pos = pos0 + m;
+                    const float x = xr[r + 3];
+                    const float* dyn = P + size_t(m) * ld + K;
+                    float sum = 0.f;
+#pragma unroll
+                    for (int lag = 0; lag < 4; ++lag) {
+                        const bool on = lag <= pos;
+                        const float xl = lag == 0 ? x : (m - lag >= 0 ? xr[r + 3 - lag] : hist[size_t(((pos - lag) % 3 + 3) % 3) * K + ch]);
+                        const float wt = sliding ? wst[lag] : wst[lag] + bfr(dyn[kh_i * 4 + lag]);
+                        if (on) sum += xl * wt;
+                    }
+                    float z = bfr((x + sum) * cscale);
+                    const float ss = sycl::reduce_over_group(g, z * z, sycl::plus<float>());
+                    if (isk) {
+                        const float f = sycl::fmin(1.f, qk_clip / (sycl::sqrt(ss) + 1e-6f));
+                        z = bfr(bfr(z * f) * 1.f);
+                    } else {
+                        const float f = 1.f / sycl::sqrt(ss / float(D) + eps);
+                        z = bfr(z * f);
+                    }
+                    if (q8 && v4 && !isk) {
+                        const float lo = sycl::reduce_over_group(g, z, sycl::minimum<float>());
+                        const float hi = sycl::reduce_over_group(g, z, sycl::maximum<float>());
+                        const float sc = sycl::fmax((hi - lo) / 15.f, 1.0e-8f);
+                        const float zp = sycl::fmax(0.f, sycl::fmin(15.f, sycl::floor(-lo / sc + 0.5f)));
+                        const uint32_t qi = uint32_t(sycl::fmax(0.f, sycl::fmin(15.f, sycl::floor(z / sc + zp + 0.5f))));
+                        auto sgv = it.get_sub_group();
+                        const uint32_t qn = sycl::select_from_group(sgv, qi, sgv.get_local_linear_id() ^ 1u);
+                        if ((d & 1) == 0) reinterpret_cast<uint8_t*>(vc)[size_t(pos % cap) * (K / 2) + ch / 2] = uint8_t(qi | (qn << 4));
+                        if (d == 0) { vsc[size_t(kh_i) * capS + pos % cap] = sc; vzc[size_t(kh_i) * capS + pos % cap] = zp; }
+                    } else if (q8) {
+                        const float am = sycl::reduce_over_group(g, sycl::fabs(z), sycl::maximum<float>());
+                        const float sc = am / 127.f;
+                        const float qv = am > 0.f ? sycl::rint(z * (127.f / am)) : 0.f;
+                        reinterpret_cast<int8_t*>(isk ? kc : vc)[size_t(pos % cap) * K + ch] = int8_t(sycl::clamp(qv, -127.f, 127.f));
+                        if (d == 0) (isk ? ksc : vsc)[size_t(kh_i) * capS + pos % cap] = sc;
+                    } else if (pw) {
+                        const bool mine = kh_i >= kvo && kh_i < kvo + kvh2;
+                        const int c2 = (mine ? kh_i - kvo : (kh_i < kvo ? kh_i : kh_i - kvh2)) * D + d;
+                        (mine ? (isk ? kc : vc) : (isk ? kc2 : vc2))[size_t(pos % cap) * Kh + c2] = tobf(z);
+                    } else
+                        (isk ? kc : vc)[size_t(pos % cap) * K + ch] = tobf(z);
+                }
+            });
+            });
+            else q_.submit([&](sycl::handler& cgh) {
             sycl::local_accessor<float, 1> rls(sycl::range<1>(16), cgh);
             cgh.parallel_for<InkPost>(sycl::nd_range<1>(size_t(M) * G * 128, 128), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
                 const int ga = int(it.get_group(0)), m = ga / G, grp = ga % G, d = int(it.get_local_id(0));
@@ -3384,6 +3509,50 @@ void Engine::run(int M) {
                     (isk ? kc : vc)[size_t(pos % cap) * K + ch] = tobf(z);
             });
             });
+            if (pb && bias_t) {
+                // bias[m][j][e] = bf(sum_r rel[m][j][r] * table[r][e]), r = 0..15 (InkPost's order and arithmetic)
+                const float* pAc = pA;
+                uint16_t* bo = bias_;
+                const int Hq = H, NAq = NA, orq = orel;
+                constexpr int RBT = 16;
+                q_.submit([&](sycl::handler& cgh) {
+                    sycl::local_accessor<float, 1> rl(sycl::range<1>(RBT * 16), cgh);
+                    cgh.parallel_for<InkBiasT>(sycl::nd_range<1>(size_t((M + RBT - 1) / RBT) * Hq * 128, 128), [=](sycl::nd_item<1> it) {
+                        const int g = int(it.get_group(0)), j = g % Hq, m0 = (g / Hq) * RBT, d = int(it.get_local_id(0));
+                        for (int t = d; t < RBT * 16; t += 128) {
+                            const int mm = m0 + t / 16;
+                            rl[t] = mm < M ? pAc[size_t(mm) * NAq + orq + j * 16 + t % 16] : 0.f;
+                        }
+                        sycl::group_barrier(it.get_group());
+                        for (int eb = d * 8; eb < Eb; eb += 128 * 8) {
+                            float tv[16][8];
+#pragma unroll
+                            for (int r = 0; r < 16; ++r) {
+                                const sycl::vec<uint16_t, 8> t8 = *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(tbl + size_t(r) * Eb + eb);
+#pragma unroll
+                                for (int e = 0; e < 8; ++e) tv[r][e] = bfw(t8[e]);
+                            }
+                            for (int mi = 0; mi < RBT; ++mi) {
+                                const int m = m0 + mi;
+                                if (m >= M) break;
+                                float b[8];
+#pragma unroll
+                                for (int e = 0; e < 8; ++e) b[e] = 0.f;
+#pragma unroll
+                                for (int r = 0; r < 16; ++r) {
+                                    const float rv = rl[mi * 16 + r];
+#pragma unroll
+                                    for (int e = 0; e < 8; ++e) b[e] += rv * tv[r][e];
+                                }
+                                sycl::vec<uint16_t, 8> o;
+#pragma unroll
+                                for (int e = 0; e < 8; ++e) o[e] = tobf(b[e]);
+                                *reinterpret_cast<sycl::vec<uint16_t, 8>*>(bo + (size_t(m) * Hq + j) * Eb + eb) = o;
+                            }
+                        }
+                    });
+                });
+            }
             if (M > 1 && verify_) { if (!hvf) { hist_update_v(v.cache_slot, 0, projB_, NB, K, M); hist_update_v(v.cache_slot, 1, projC_, NC, K, M); } }
             else if (M > 1) { hist_update(sl.khist, projB_, NB, K, M); hist_update(sl.vhist, projC_, NC, K, M); }
         }
@@ -4564,12 +4733,27 @@ int serve_main(int argc, char** argv) {
     auto ppm_prefill = [&](int r, const std::vector<int>& ids, int P) {
         Engine& E = *eng[r];
         // a short first chunk starts card 1 sooner (it waits for card 0's first chunk); INK_PPM_FIRST rows (1024)
+        // INK_PPM_EQUAL (default 1): n equal chunks.  The pipeline's time is about card 1's work (n chunks x the fixed
+        // cost a + P x the row cost b) plus ONE chunk of the largest size (card 1 waits that long for card 0, whatever
+        // the first chunk's size: a short first chunk only moves the wait to the next one).  n = max(the chunk count,
+        // sqrt(P b / a)); MEASURED 12-01 a stage: a ~93 ms, b ~0.087 ms a row (b / a ~ 1 / 1070).
+        // INK_PPM_EQUAL=0: the old plan (a short first chunk of INK_PPM_FIRST rows, then full chunks).
+        static const bool equal = !(std::getenv("INK_PPM_EQUAL") && std::atoi(std::getenv("INK_PPM_EQUAL")) == 0);
         static const int first = std::getenv("INK_PPM_FIRST") ? std::atoi(std::getenv("INK_PPM_FIRST")) : 1024;
         std::vector<std::pair<int, int>> ch;
         int at = 0;
-        if (first > 8 && first < chunk && P > chunk) { ch.push_back({0, first}); at = first; }
-        for (; at < P; at += chunk) ch.push_back({at, std::min(chunk, P - at)});
-        if (ch.size() > 1 && ch.back().second <= 8) { ch[ch.size() - 2].second += ch.back().second; ch.pop_back(); }
+        if (equal) {
+            // chunk sizes multiples of 256 rows but the last (MEASURED 12-01: 3,842-row chunks ran ~2x the per-chunk
+            // growth of 4,096-row ones; a remainder path somewhere)
+            const int n = std::max({1, (P + chunk - 1) / chunk, int(std::lround(std::sqrt(double(P) / 1070.0)))});
+            const int c = std::min(chunk, (P / n + 255) / 256 * 256);
+            for (; at < P; at += c) ch.push_back({at, std::min(c, P - at)});
+            if (ch.size() > 1 && ch.back().second <= 8) { ch[ch.size() - 2].second += ch.back().second; ch.pop_back(); }
+        } else {
+            if (first > 8 && first < chunk && P > chunk) { ch.push_back({0, first}); at = first; }
+            for (; at < P; at += chunk) ch.push_back({at, std::min(chunk, P - at)});
+            if (ch.size() > 1 && ch.back().second <= 8) { ch[ch.size() - 2].second += ch.back().second; ch.pop_back(); }
+        }
         const int reach = P - 2048;
         // INK_PPM_TIME=1: per card, host wall ms of compute (chunk + its sync), hand-over and waiting
         static const bool tm = std::getenv("INK_PPM_TIME") != nullptr;
