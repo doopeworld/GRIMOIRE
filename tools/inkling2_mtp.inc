@@ -414,6 +414,27 @@ void Engine::experts_small(const Layer& Ly, int M) {
 
 // After a verify block of M rows at positions p..: keep rows 0..a.  The short-conv rings get the
 // inputs of positions p + a - 2 .. p + a back from the verify buffer (older entries were not touched).
+void Engine::commit_verify(int p, int a) { commit_user(user_, p, a, 0); }
+
+// user u's block of verify rows (from row0): its conv rings get the inputs of positions p + a - 2 .. p + a back
+void Engine::commit_user(int u, int p, int a, int row0) {
+    const SeqSlot* st = seqtab_ + size_t(u) * S_.size();
+    const float* vb = vbuf_;
+    const int h = h_, S = int(S_.size()), Kh = c_.local.kv_heads * c_.local.head_dim;
+    q_.parallel_for<InkCommitU>(sycl::range<1>(size_t(S) * 4 * 3 * h), [=](sycl::id<1> id) {
+        const size_t t = id[0];
+        const int ch = int(t % h), j = int((t / h) % 3), kind = int((t / (size_t(h) * 3)) % 4), s = int(t / (size_t(h) * 12));
+        const int n = kind < 2 ? Kh : h;
+        if (ch >= n) return;
+        const int qpos = p + a + 1 - 3 + j;
+        if (qpos < p) return;
+        const SeqSlot& U = st[s];
+        float* ring = kind == 0 ? U.khist : kind == 1 ? U.vhist : kind == 2 ? U.ahist : U.mhist;
+        ring[size_t(qpos % 3) * n + ch] = vb[((size_t(s) * 4 + kind) * kMaxRows + row0 + (qpos - p)) * h + ch];
+    });
+}
+
+#if 0   // the single-user version (rings through slotptr_), kept for reference
 void Engine::commit_verify(int p, int a) {
     const SlotPtrs* sp = slotptr_;
     const float* vb = vbuf_;
@@ -428,6 +449,7 @@ void Engine::commit_verify(int p, int a) {
         sp[s].ring[kind][size_t(qpos % 3) * n + ch] = vb[((size_t(s) * 4 + kind) * kMaxRows + (qpos - p)) * h + ch];
     });
 }
+#endif
 
 // ---------------------------------------------------------------- DSpark drafter
 void Engine::load_mtp(const std::string& path) {
@@ -1239,6 +1261,57 @@ std::vector<int> Engine::mtp_step(int t, const int* forced) {
     if (mtime) { q_.wait(); mtp_ms_[2] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tA).count(); }
     std::vector<int> out(dr + 1, dr + 1 + a);
     out.push_back(nx[a]);
+    return out;
+}
+
+// Several users in one verify pass (greedy): each user drafts on its own context (the drafter runs once a user), the
+// rows of all users go through the target together (blocks: one user's rows each), then each user keeps its accepted
+// rows -- its conv rings, its drafter context and its position.  Per row the same arithmetic as the user alone.
+std::vector<std::vector<int>> Engine::mtp_step_multi(const std::vector<int>& us, const std::vector<int>& ts, int rows_each) {
+    if (!f2_.ok) throw std::runtime_error("mtp_step_multi: the DFlash2 drafter");
+    const int nu = int(us.size());
+    if (nu < 1 || nu > kMaxSeq || ts.size() != us.size()) throw std::invalid_argument("mtp_step_multi: users");
+    rows_each = std::max(2, std::min(8, rows_each));
+    std::vector<UBlock> bl;
+    int row = 0;
+    int dr[kMaxRows];
+    for (int i = 0; i < nu; ++i) {
+        use_user(us[i]);
+        const int p = pos_;
+        if (p + 8 > limit_) throw std::runtime_error("context full");
+        dmax_ = rows_each - 1;
+        draft_block(ts[i], p);
+        dmax_ = 7;
+        const int M = std::min(dn_, rows_each - 1) + 1;
+        if (row + M > 8) throw std::runtime_error("mtp_step_multi: more than 8 verify rows (not yet)");
+        q_.memcpy(tok_ + row, d_.dtok, size_t(M) * sizeof(int));
+        q_.memcpy(dr + row, d_.dtok, size_t(M) * sizeof(int));   // before the next user's drafts (in-order queue)
+        bl.push_back(UBlock{us[i], row, M, p});
+        row += M;
+    }
+    const int R = row;
+    set_blocks(bl);
+    last_rows_ = R;
+    verify_ = all_logits_ = true;
+    run_seg(R);
+    verify_ = all_logits_ = false;
+    int nx[kMaxRows];
+    final_tokens(R, nx);
+    std::vector<std::vector<int>> out;
+    out.resize(size_t(nu));
+    for (int i = 0; i < nu; ++i) {
+        const UBlock& B = bl[size_t(i)];
+        int a = 0;
+        while (a < B.M - 1 && nx[B.r0 + a] == dr[B.r0 + a + 1]) ++a;
+        use_user(B.u);
+        commit_user(B.u, B.p, a, B.r0);
+        draft_commit(B.p, B.r0, a + 1);
+        pos_ = B.p + a + 1;
+        upos_[size_t(B.u)] = pos_;
+        q_.memcpy(pos_d_, &upos_[size_t(B.u)], sizeof(int));
+        out[size_t(i)].assign(dr + B.r0 + 1, dr + B.r0 + 1 + a);
+        out[size_t(i)].push_back(nx[B.r0 + a]);
+    }
     return out;
 }
 

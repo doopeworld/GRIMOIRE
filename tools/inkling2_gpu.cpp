@@ -59,7 +59,7 @@ template <int> class InkMixNormPT; template <int> class InkMixT; template <int> 
 template <int M> class InkGemvM;
 template <int M> class InkGemvT;
 template <int M> class InkGemvTM;
-class InkAgAsm; class InkAgTo16; class InkAgFrom16; class InkCombineR; class InkDAttS; class InkDAttM; class InkTopK1; class InkTopK2; class InkDXB; class InkNormRoute; class InkCopyOut; class InkResidV; class InkMlpConvV; class InkSplitP; class InkAddRoundS; class InkFoldQ; class InkFinB; class InkPosV2; class InkRouteGrp; class InkArgC1; class InkArgC2; class InkGroupP; class InkGateBlend2; class InkRowQ; class InkGatherS; class InkGroup; class InkGuS; class InkDownS; class InkCombS; class InkCommit; class InkCopy; class InkMixNorm; class InkKVCtx;
+class InkAgAsm; class InkAgTo16; class InkAgFrom16; class InkCombineR; class InkDAttS; class InkDAttM; class InkTopK1; class InkTopK2; class InkDXB; class InkNormRoute; class InkCopyOut; class InkResidV; class InkMlpConvV; class InkSplitP; class InkAddRoundS; class InkFoldQ; class InkFinB; class InkPosV2; class InkRouteGrp; class InkArgC1; class InkArgC2; class InkGroupP; class InkGateBlend2; class InkRowQ; class InkGatherS; class InkGroup; class InkGuS; class InkDownS; class InkCombS; class InkCommit; class InkCommitU; class InkCopy; class InkMixNorm; class InkKVCtx;
 class InkKvWiden; class InkRoutePlan; class InkGatherD; class InkActPD; class InkDEmbed; class InkDNorm; class InkAddRes; class InkQKRope; class InkDAtt; class InkSilu; class InkRnnIn; class InkRnn; class InkFold; class InkArgM1; class InkArgMV; class InkHistV; class InkPosV;
 
 struct InkAttnArgs {
@@ -528,6 +528,15 @@ public:
     void ppm_unpack(const uint8_t* in, size_t n, int P);
     void load_mtp(const std::string& path);
     std::vector<int> mtp_step(int t, const int* forced = nullptr);
+    // several users (docs/inkling-batched-verify-plan.md): user 0 = the engine's own slots; add_users(n) gives users
+    // 1..n-1 their own K/V caches, conv rings and drafter rings (after alloc_context and the drafter); use_user(u) makes u
+    // the host-side state (prompts, the drafter); mtp_step_multi drafts for each user, verifies every user's rows in one
+    // pass (greedy) and returns each user's accepted tokens.  rows_each: at most that many verify rows a user.
+    void add_users(int n);
+    void use_user(int u);
+    int user() const { return user_; }
+    int users() const { return int(uS_.size()); }
+    std::vector<std::vector<int>> mtp_step_multi(const std::vector<int>& us, const std::vector<int>& ts, int rows_each);
     // ---- sampling (OpenAI server): temperature / top-k / top-p, exact speculative sampling on the verify rows
     static constexpr int KC = 32;   // candidates kept per row (top_k above 32 or off is clamped to 32)
     struct Samp { float temp = 0.f, top_p = 1.f; int top_k = 0; };
@@ -755,6 +764,13 @@ private:
     template <int MODE> void gemvm(const uint16_t* W, int rows, int K, const float* x, size_t ldx, float* y, size_t ldy, int M, float cap = 0.f);
     void experts_small(const Layer& Ly, int M);
     void commit_verify(int p, int a);
+    void commit_user(int u, int p, int a, int row0);   // commit_verify for user u's block (its rings, rows from row0)
+    struct UBlock { int u, r0, M, p; };
+    void set_blocks(const std::vector<UBlock>& bl);
+    int user_ = 0;                                     // the active user
+    std::vector<std::vector<Slot>> uS_;                // each user's slots (host copies; S_ = the active user's)
+    std::vector<int> upos_;
+    std::vector<std::vector<uint16_t*>> uf2_;          // each user's drafter rings: kc, vc per drafter layer
     void argmax_rows(const float* lg, int V, int n, int* out);
     // DSpark drafter
     struct DLayer { uint16_t *Wqkv, *Wkvc, *Wo, *Wgu, *Wd, *nin, *npost, *qn, *kn, *knc, *dfn, *kc, *vc; bool sliding; int cap = 0;   // cap: K/V ring rows (sliding layers: 2048 >= window 1024 + 8)
@@ -1150,14 +1166,87 @@ void Engine::alloc_context(int limit, int kvm) {
     ctx_ready_ = true;
 }
 
-void Engine::set_blocks_one(int M, int p) {
+void Engine::set_blocks_one(int M, int p) { set_blocks({UBlock{user_, 0, M, p}}); }
+
+void Engine::set_blocks(const std::vector<UBlock>& bl) {
+    if (bl.empty() || bl.size() > size_t(kMaxSeq)) throw std::runtime_error("set_blocks: 1..8 blocks");
     int b[128] = {};
-    b[0] = 1;
-    b[1] = 0; b[2] = 0; b[3] = M; b[4] = p;
-    for (int r = 0; r < M; ++r) b[64 + r] = 0;
+    b[0] = int(bl.size());
+    for (size_t i = 0; i < bl.size(); ++i) {
+        const UBlock& B = bl[i];
+        if (B.M < 1 || B.M > 8 || B.r0 < 0 || B.r0 + B.M > kMaxRows) throw std::runtime_error("set_blocks: rows");
+        b[1 + 4 * i] = B.u; b[2 + 4 * i] = B.r0; b[3 + 4 * i] = B.M; b[4 + 4 * i] = B.p;
+        for (int r = 0; r < B.M; ++r) b[64 + B.r0 + r] = int(i);
+    }
     if (std::memcmp(b, blk_h_, sizeof(b)) == 0) return;
+    q_.wait();   // the previous copy out of blk_h_ is done before it changes
     std::memcpy(blk_h_, b, sizeof(b));
     q_.memcpy(blk_, blk_h_, sizeof(blk_h_));
+}
+
+void Engine::add_users(int n) {
+    if (!ctx_ready_) throw std::runtime_error("add_users: after alloc_context");
+    if (n < 1 || n > kMaxSeq) throw std::invalid_argument("add_users: 1..8 users");
+    if (!uS_.empty()) throw std::runtime_error("add_users twice");
+    if (n > 1 && !f2_.ok) throw std::runtime_error("several users: the DFlash2 drafter");
+    uS_.assign(1, S_);
+    upos_.assign(size_t(kMaxSeq), 0);
+    upos_[0] = pos_;
+    uf2_.assign(1, {});
+    for (auto& L : f2_.Ly) { uf2_[0].push_back(L.kc); uf2_[0].push_back(L.vc); }
+    if (n == 1) return;
+    const size_t Kl = size_t(c_.local.kv_heads) * c_.local.head_dim / world_, KVHl = size_t(c_.local.kv_heads) / world_;
+    const size_t Kh = size_t(c_.local.kv_heads) * c_.local.head_dim;   // conv ring width (load)
+    const size_t nsl = S_.size();
+    std::vector<SeqSlot> t(size_t(kMaxSeq) * nsl);
+    q_.memcpy(t.data(), seqtab_, t.size() * sizeof(SeqSlot)).wait();
+    const size_t KD = size_t(f2_.kvh) * 128;
+    for (int u = 1; u < n; ++u) {
+        std::vector<Slot> T = S_;   // the same geometry; the prompt staging rows (kc2 / vc2) are shared
+        for (size_t i = 0; i < nsl; ++i) {
+            Slot& sl = T[i];
+            if (sl.khist) {
+                sl.khist = dev_.zeros<float>(3 * Kh); sl.vhist = dev_.zeros<float>(3 * Kh);
+                sl.ahist = dev_.zeros<float>(3 * size_t(h_)); sl.mhist = dev_.zeros<float>(3 * size_t(h_));
+            }
+            if (sl.cap) {
+                if (sl.kv8) {
+                    sl.kc = reinterpret_cast<uint16_t*>(dev_.zeros<int8_t>(size_t(sl.cap) * Kl));
+                    sl.vc = reinterpret_cast<uint16_t*>(dev_.zeros<int8_t>(size_t(sl.cap) * (sl.v4 ? Kl / 2 : Kl)));
+                    sl.ks = dev_.zeros<float>(KVHl * sl.capS); sl.vs = dev_.zeros<float>(KVHl * sl.capS);
+                    if (sl.v4) sl.vz = dev_.zeros<float>(KVHl * sl.capS);
+                } else {
+                    sl.kc = dev_.zeros<uint16_t>(size_t(sl.cap) * Kl); sl.vc = dev_.zeros<uint16_t>(size_t(sl.cap) * Kl);
+                }
+            }
+            t[size_t(u) * nsl + i] = SeqSlot{sl.kc, sl.vc, sl.ks, sl.vs, sl.vz, sl.khist, sl.vhist, sl.ahist, sl.mhist};
+        }
+        uS_.push_back(T);
+        std::vector<uint16_t*> f;
+        for (size_t l = 0; l < f2_.Ly.size(); ++l) {
+            f.push_back(dev_.zeros<uint16_t>(size_t(f2_.cap) * KD));
+            f.push_back(dev_.zeros<uint16_t>(size_t(f2_.cap) * KD));
+        }
+        uf2_.push_back(f);
+    }
+    q_.memcpy(seqtab_, t.data(), t.size() * sizeof(SeqSlot));
+    // the key-split attention's partials: one region a block (a block = one user's rows)
+    attpart_n_ *= size_t(n);
+    attpart_ = dev_.alloc<float>(attpart_n_);
+    q_.wait();
+    std::printf("users: %d (each its own K/V caches, conv rings and drafter rings; context %d tokens each)\n", n, limit_);
+}
+
+void Engine::use_user(int u) {
+    if (uS_.empty()) { if (u != 0) throw std::runtime_error("use_user: add_users first"); return; }
+    if (u < 0 || u >= int(uS_.size())) throw std::invalid_argument("use_user");
+    if (u == user_) return;
+    upos_[size_t(user_)] = pos_;
+    S_ = uS_[u];
+    pos_ = upos_[u];
+    q_.memcpy(pos_d_, &upos_[u], sizeof(int));   // upos_[u] holds until this user's position changes again
+    for (size_t l = 0; l < f2_.Ly.size(); ++l) { f2_.Ly[l].kc = uf2_[u][2 * l]; f2_.Ly[l].vc = uf2_[u][2 * l + 1]; }
+    user_ = u;
 }
 
 // ---- ppm: the pipeline prompt pass of two cards.  The TP engines read a prompt's chunks as a two-stage pipeline:
@@ -5909,6 +5998,65 @@ int main(int argc, char** argv) try {
             std::fflush(stdout);
         }
         return 0;
+    }
+    if (mode == "umulti") {
+        // inkling2_gpu MODEL umulti IDS CTX PP N [ROWS] [USERS]: USERS (2) users on one card, prompts = the first PP,
+        // PP * 2 / 3, PP / 2, ... tokens of IDS; greedy with DFlash2, at most ROWS (4) verify rows a user: each user
+        // alone, then all users in one verify pass a step -- the token sequences must match
+        const int pp = std::atoi(argv[5]);
+        const int n = argc > 6 ? std::atoi(argv[6]) : 128;
+        const int rows = argc > 7 ? std::atoi(argv[7]) : 4;
+        const int nus = argc > 8 ? std::atoi(argv[8]) : 2;
+        Engine eng(q, argv[1], ctx, 2048);
+        eng.load_drafter(argv[1]);
+        eng.add_users(nus);
+        std::vector<std::vector<int>> prm(static_cast<size_t>(nus));
+        for (int u = 0; u < nus; ++u) {
+            const int len = std::max(16, pp * (3 - (u % 3)) / 3);
+            prm[size_t(u)].assign(ids.begin(), ids.begin() + std::min<size_t>(ids.size(), size_t(len)));
+        }
+        auto run = [&](bool together) {
+            std::vector<std::vector<int>> got(static_cast<size_t>(nus));
+            for (int u = 0; u < nus; ++u) { eng.use_user(u); eng.reset(); got[size_t(u)] = {eng.prefill(prm[size_t(u)])}; }
+            eng.sync_all();
+            int steps = 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            if (together) {
+                for (;;) {
+                    std::vector<int> us, ts;
+                    for (int u = 0; u < nus; ++u) if (int(got[size_t(u)].size()) < n) { us.push_back(u); ts.push_back(got[size_t(u)].back()); }
+                    if (us.empty()) break;
+                    const auto o = eng.mtp_step_multi(us, ts, rows);
+                    for (size_t i = 0; i < us.size(); ++i) got[size_t(us[i])].insert(got[size_t(us[i])].end(), o[i].begin(), o[i].end());
+                    ++steps;
+                }
+            } else {
+                for (int u = 0; u < nus; ++u)
+                    while (int(got[size_t(u)].size()) < n) {
+                        const auto o = eng.mtp_step_multi({u}, {got[size_t(u)].back()}, rows)[0];
+                        got[size_t(u)].insert(got[size_t(u)].end(), o.begin(), o.end());
+                        ++steps;
+                    }
+            }
+            eng.sync_all();
+            const double ms = ms_since(t0);
+            long toks = 0;
+            for (auto& g : got) { g.resize(size_t(n)); toks += long(g.size()) - 1; }
+            std::printf("%s: %d users, %d steps, %.1f ms -> %.1f tok/s in all\n", together ? "together" : "alone   ", nus, steps, ms, 1000.0 * double(toks) / ms);
+            return got;
+        };
+        run(true);   // warm-up
+        const auto solo = run(false);
+        const auto tog = run(true);
+        bool ok = true;
+        for (int u = 0; u < nus; ++u) {
+            int same = 0;
+            while (same < n && solo[size_t(u)][size_t(same)] == tog[size_t(u)][size_t(same)]) ++same;
+            std::printf("user %d (prompt %zu): %d of %d tokens the same alone and together\n", u, prm[size_t(u)].size(), same, n);
+            if (same < n) ok = false;
+        }
+        std::printf(ok ? "MULTI_OK\n" : "MULTI_DIFFERENT\n");
+        return ok ? 0 : 2;
     }
     if (mode == "mtp") {
         // inkling2_gpu MODEL mtp IDS CTX PP N [CHUNK]: plain greedy vs DSpark MTP after a PP-token prompt
