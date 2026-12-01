@@ -425,7 +425,7 @@ void Engine::commit_verify(int p, int a) {
         if (ch >= n) return;
         const int qpos = p + a + 1 - 3 + j;
         if (qpos < p) return;
-        sp[s].ring[kind][size_t(qpos % 3) * n + ch] = vb[((size_t(s) * 4 + kind) * 8 + (qpos - p)) * h + ch];
+        sp[s].ring[kind][size_t(qpos % 3) * n + ch] = vb[((size_t(s) * 4 + kind) * kMaxRows + (qpos - p)) * h + ch];
     });
 }
 
@@ -1213,6 +1213,7 @@ std::vector<int> Engine::mtp_step(int t, const int* forced) {
     last_rows_ = M;
     if (mtime) { q_.wait(); const auto t = std::chrono::steady_clock::now(); mtp_ms_[0] += std::chrono::duration<double, std::milli>(t - tA).count(); tA = t; }
     q_.memcpy(tok_, d_.dtok, 8 * sizeof(int));
+    set_blocks_one(M, p);
     verify_ = all_logits_ = true;
     run_seg(M);
     verify_ = all_logits_ = false;
@@ -1397,6 +1398,7 @@ std::vector<int> Engine::mtp_step_s(int t, const Samp& sp, std::mt19937_64& rng,
     }
     last_rows_ = M;
     q_.memcpy(tok_, d_.dtok, size_t(M) * sizeof(int));
+    set_blocks_one(M, p);
     verify_ = all_logits_ = true;
     run_seg(M);
     verify_ = all_logits_ = false;

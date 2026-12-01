@@ -76,6 +76,9 @@ struct InkAttnArgs {
     const float *ks = nullptr, *vs = nullptr; int capS = 0;
     const float* vz = nullptr;   // k8v4: V is 4-bit (two a byte, low nibble first), value = (q - vz) * vs
     int Hb = 0;                  // bias rows' head stride (0 = H): ppm launches half the heads of a [M][H full][E] table
+    // several users (key-split verify only): blk = the verify rows' block table (Engine::blk_); stab / nsl = this visit's
+    // column of the per-user slot table (user u's slot at ((const InkSeqSlot*) stab)[u * nsl]); partials a block apart
+    const int* blk = nullptr; const void* stab = nullptr; int nsl = 0;
 };
 sycl::event ink_attn_prompt(sycl::queue& q, const InkAttnArgs& g);
 sycl::event ink_attn_esimd(sycl::queue& q, const InkAttnArgs& g);
@@ -714,6 +717,17 @@ private:
     struct SlotPtrs { float* ring[4]; int n[4]; };
     bool verify_ = false, all_logits_ = false, mtp_ = false;
     float *vbuf_ = nullptr, *actS_ = nullptr, *dbufS_ = nullptr, *logitsM_ = nullptr;
+    // several users (docs/inkling-batched-verify-plan.md): the verify kernels read each user's slots from a device table
+    // and each row's block from blk_ (graphs bake host values, so nothing per user is a kernel argument)
+public:
+    static constexpr int kMaxSeq = 8, kMaxRows = 64;
+    struct SeqSlot { uint16_t *kc = nullptr, *vc = nullptr; float *ks = nullptr, *vs = nullptr, *vz = nullptr;
+                     float *khist = nullptr, *vhist = nullptr, *ahist = nullptr, *mhist = nullptr; };
+private:
+    SeqSlot* seqtab_ = nullptr;   // device [kMaxSeq][S_.size()]
+    int* blk_ = nullptr;          // device: [0] blocks, [1 + 4 b ..] {user, first row, rows, first position}, [64 + r] block of row r
+    int blk_h_[128] = {};         // host copy of the last blocks written
+    void set_blocks_one(int M, int p);   // one user's M verify rows at positions p..
     float *logitsR_ = nullptr, *amxm_v_ = nullptr; int* amxm_i_ = nullptr;
     float *tkv_ = nullptr, *tkpv_ = nullptr; int *tki_ = nullptr, *tkpi_ = nullptr;   // top-KC: final [8][KC], partial [8][64][KC]
     const float* vlog_ = nullptr; int vlog_ld_ = 0, vlog_n_ = 0, vlog_base_ = 0; float vlog_cap_ = 0.f;   // where the verify rows' logits are
@@ -1123,8 +1137,27 @@ void Engine::alloc_context(int limit, int kvm) {
     if (kv8) { kvwk_ = dev_.alloc<uint16_t>(size_t(limit_) * Kl); kvwv_ = dev_.alloc<uint16_t>(size_t(limit_) * Kl); }
     for (auto& L : d_.L)   // DSpark: its full-attention layer's cache waited for the context
         if (L.cap < 0) { L.cap = limit_; L.kc = dev_.zeros<uint16_t>(size_t(L.cap) * 1024); L.vc = dev_.zeros<uint16_t>(size_t(L.cap) * 1024); }
+    {   // user 0's row of the per-user slot table (the verify kernels read their caches and rings from it)
+        std::vector<SeqSlot> t(size_t(kMaxSeq) * S_.size());
+        for (size_t i = 0; i < S_.size(); ++i) {
+            const Slot& sl = S_[i];
+            t[i] = SeqSlot{sl.kc, sl.vc, sl.ks, sl.vs, sl.vz, sl.khist, sl.vhist, sl.ahist, sl.mhist};
+        }
+        seqtab_ = dev_.alloc<SeqSlot>(t.size());
+        q_.memcpy(seqtab_, t.data(), t.size() * sizeof(SeqSlot));
+    }
     q_.wait();
     ctx_ready_ = true;
+}
+
+void Engine::set_blocks_one(int M, int p) {
+    int b[128] = {};
+    b[0] = 1;
+    b[1] = 0; b[2] = 0; b[3] = M; b[4] = p;
+    for (int r = 0; r < M; ++r) b[64 + r] = 0;
+    if (std::memcmp(b, blk_h_, sizeof(b)) == 0) return;
+    std::memcpy(blk_h_, b, sizeof(b));
+    q_.memcpy(blk_, blk_h_, sizeof(blk_h_));
 }
 
 // ---- ppm: the pipeline prompt pass of two cards.  The TP engines read a prompt's chunks as a two-stage pipeline:
@@ -1335,7 +1368,8 @@ void Engine::load_rest() {
     }
     amx_v_ = dev_.zeros<float>(4096); amx_i_ = dev_.zeros<int>(4096);
     tok_ = dev_.zeros<int>(std::max<size_t>(mm, 8)); next_ = dev_.zeros<int>(16); pos_d_ = dev_.zeros<int>(1);
-    vbuf_ = dev_.zeros<float>(S_.size() * 4 * 8 * size_t(h_));
+    vbuf_ = dev_.zeros<float>(S_.size() * 4 * size_t(kMaxRows) * size_t(h_));
+    blk_ = dev_.zeros<int>(128);
     actS_ = dev_.zeros<float>(128 * size_t(c_.inter)); dbufS_ = dev_.zeros<float>(128 * size_t(h_));
     xgS_ = dev_.zeros<uint16_t>(128 * size_t(h_)); actSb_ = dev_.zeros<uint16_t>(128 * size_t(c_.inter));
     logitsM_ = dev_.zeros<float>(8 * size_t(c_.output_vocab));
@@ -3137,7 +3171,7 @@ void Engine::hist_update(float* hist, const float* src, size_t ld, int n, int M)
 }
 
 void Engine::hist_update_v(int slot, int kind, const float* src, size_t ld, int n, int M) {
-    float* vb = vbuf_ + (size_t(slot) * 4 + kind) * 8 * size_t(h_);
+    float* vb = vbuf_ + (size_t(slot) * 4 + kind) * kMaxRows * size_t(h_);
     const int h = h_;
     q_.parallel_for<InkHistV>(sycl::range<1>(size_t(M) * n), [=](sycl::id<1> id) {
         const int m = int(id[0] / n), ch = int(id[0] % n);
@@ -3659,12 +3693,14 @@ void Engine::run(int M) {
             const bool pw = ppm;
             const int kvo = rank_ * (KVH / 2), kvh2 = KVH / 2, Kh = K / 2;
             uint16_t *kc2 = sl.kc2, *vc2 = sl.vc2;
-            float *kh = sl.khist, *vh = sl.vhist;
-            uint16_t *kc = sl.kc, *vc = sl.vc;
+            float *kh0 = sl.khist, *vh0 = sl.vhist;
+            uint16_t *kc0 = sl.kc, *vc0 = sl.vc;
             const int cap = sl.cap;
             const bool q8 = sl.kv8;   // int8 rows + one scale per (kv head, row): absmax / 127
             const bool v4 = sl.v4;    // k8v4: V 4-bit
-            float *ksc = sl.ks, *vsc = sl.vs, *vzc = sl.vz;
+            float *ksc0 = sl.ks, *vsc0 = sl.vs, *vzc0 = sl.vz;
+            float *kh = kh0, *vh = vh0, *ksc = ksc0, *vsc = vsc0, *vzc = vzc0;   // the prompt-row kernels: the active user's
+            uint16_t *kc = kc0, *vc = vc0;
             const int capS = sl.capS;
             const bool sliding = v.sliding;
             const float qk_clip = c_.qk_clip, rel_clip = c_.rel_clip, cscale = v.sliding ? conv_static : conv_dyn;
@@ -3687,8 +3723,8 @@ void Engine::run(int M) {
             const int Eb = Ly.E;
             static const bool fold_hv = !std::getenv("INK_SEP_HISTV");   // verify ring inputs stored by the kernels that read them
             const bool hvf = fold_hv && M > 1 && verify_ && !std::getenv("INK_HV_NOK");
-            float* vbK = hvf ? vbuf_ + (size_t(v.cache_slot) * 4 + 0) * 8 * size_t(h) : nullptr;
-            float* vbV = hvf ? vbuf_ + (size_t(v.cache_slot) * 4 + 1) * 8 * size_t(h) : nullptr;
+            float* vbK = hvf ? vbuf_ + (size_t(v.cache_slot) * 4 + 0) * kMaxRows * size_t(h) : nullptr;
+            float* vbV = hvf ? vbuf_ + (size_t(v.cache_slot) * 4 + 1) * kMaxRows * size_t(h) : nullptr;
             // INK_POST_R (default 1): prompt rows, 8 rows of one head a work-group (InkPost's per-row arithmetic and
             // group reductions, so the same bits); the rows' loads are issued together and the convolution's earlier
             // rows come from registers.  MEASURED 12-01: InkPost 58 ms a 4K pass as one row a work-group (latency).
@@ -3910,10 +3946,23 @@ void Engine::run(int M) {
             });
             else q_.submit([&](sycl::handler& cgh) {
             sycl::local_accessor<float, 1> rls(sycl::range<1>(16), cgh);
+            // verify rows: each row's user, position and row-in-block from the block table, that user's caches / rings
+            const int* bk = verify_ && M <= kMaxRows && !pw ? blk_ : nullptr;
+            const SeqSlot* stab = seqtab_ + v.cache_slot;
+            const size_t nsl = S_.size();
             cgh.parallel_for<InkPost>(sycl::nd_range<1>(size_t(M) * G * 128, 128), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
                 const int ga = int(it.get_group(0)), m = ga / G, grp = ga % G, d = int(it.get_local_id(0));
                 auto g = it.get_group();
-                const int pos = *posd + m;
+                int pos = *posd + m, jr = m;   // jr: the row within its user's block (the conv's earlier rows)
+                float *kh = kh0, *vh = vh0, *ksc = ksc0, *vsc = vsc0, *vzc = vzc0;
+                uint16_t *kc = kc0, *vc = vc0;
+                if (bk) {
+                    const int* bb = bk + 1 + 4 * bk[64 + m];
+                    jr = m - bb[1];
+                    pos = bb[3] + jr;
+                    const SeqSlot& U = stab[size_t(bb[0]) * nsl];
+                    kh = U.khist; vh = U.vhist; kc = U.kc; vc = U.vc; ksc = U.ks; vsc = U.vs; vzc = U.vz;
+                }
                 const float tau = sliding ? 1.f : 1.f + alpha * sycl::log(sycl::fmax(1.f, float(pos + 1) / lfloor));
                 float* A = pA + size_t(m) * NA;
                 if (grp < H) {
@@ -3967,7 +4016,7 @@ void Engine::run(int M) {
 #pragma unroll
                 for (int lag = 0; lag < 4; ++lag) {   // taps == 4 (geometry check); loads not serialized by a variable bound
                     const bool on = lag <= pos;
-                    const float xl = lag == 0 ? x : (m - lag >= 0 ? bfr(P[size_t(m - lag) * ld + ch]) : hist[size_t(((pos - lag) % 3 + 3) % 3) * K + ch]);
+                    const float xl = lag == 0 ? x : (jr - lag >= 0 ? bfr(P[size_t(m - lag) * ld + ch]) : hist[size_t(((pos - lag) % 3 + 3) % 3) * K + ch]);
                     const float wt = sliding ? bfw(w[ch * 4 + 3 - lag]) : bfw(w[lag * kfull + koff + ch]) + bfr(dyn[kh_i * 4 + lag]);
                     if (on) sum += xl * wt;
                 }
@@ -4259,6 +4308,9 @@ void Engine::run(int M) {
                         }
                         if (size_t(nsplit) * H * 8 * 130 > attpart_n_) throw std::runtime_error("attention partials");
                         aa.nsplit = nsplit; aa.chunk = chunk; aa.part = attpart_;
+                        if (verify_ && M <= kMaxRows) {   // each block of rows: its user's caches (blk_ / seqtab_)
+                            aa.blk = blk_; aa.stab = seqtab_ + v.cache_slot; aa.nsl = int(S_.size());
+                        }
                     }
                     ink_attn_esimd(q_, aa);
                 }
@@ -4515,15 +4567,23 @@ void Engine::run(int M) {
             const int br = bank_row;
             uint16_t* bbr = bankb_;
             static const bool fold_hv2 = !std::getenv("INK_SEP_HISTV");
-            float* vbZ = fold_hv2 && M > 1 && verify_ && !std::getenv("INK_HV_NOZ") ? vbuf_ + (size_t(v.cache_slot) * 4 + 2) * 8 * size_t(h) : nullptr;
+            float* vbZ = fold_hv2 && M > 1 && verify_ && !std::getenv("INK_HV_NOZ") ? vbuf_ + (size_t(v.cache_slot) * 4 + 2) * kMaxRows * size_t(h) : nullptr;
             const float* pz = peer_in_;   // two cards: the peer's partial of row(Z), added here (exchange add folded)
             peer_in_ = nullptr;
             if (M > 1 && M <= 8 && verify_ && !std::getenv("INK_OLD_RESIDV")) {
                 // verify rows: a work-item per channel walks the rows with the conv window in registers (each Z value
                 // and peer partial read once; the same per-row arithmetic as InkResid)
-                q_.parallel_for<InkResidV>(sycl::range<1>(size_t(h)), [=](sycl::id<1> id) {
-                    const int ch = int(id[0]);
-                    const int pos0 = *posd;
+                // a work-item per (channel, block): one user's rows (<= 8) with that user's ring (blk_ / seqtab_)
+                const int* bk = blk_;
+                const SeqSlot* stab = seqtab_ + v.cache_slot;
+                const size_t nsl = S_.size();
+                const int NBK = (M + 1) / 2;
+                q_.parallel_for<InkResidV>(sycl::range<1>(size_t(h) * NBK), [=](sycl::id<1> id) {
+                    const int ch = int(id[0] % h), b = int(id[0] / h);
+                    if (b >= bk[0]) return;
+                    const int* bb = bk + 1 + 4 * b;
+                    const int r0 = bb[1], nr = bb[2], pos0 = bb[3];
+                    const float* hist = stab[size_t(bb[0]) * nsl].ahist;
                     const float* zr = pool + size_t(Z) * RS;
                     float win[3];   // inputs at lags 1, 2, 3 of the current row
 #pragma unroll
@@ -4533,13 +4593,16 @@ void Engine::run(int M) {
                     // one round trip instead of M (the same values and arithmetic)
                     float zin[8];
 #pragma unroll
-                    for (int m = 0; m < 8; ++m)
-                        if (m < M) zin[m] = pz ? bfr(zr[size_t(m) * h + ch] + pz[size_t(m) * h + ch]) : zr[size_t(m) * h + ch];
+                    for (int jj = 0; jj < 8; ++jj) {
+                        const size_t mm = size_t(r0 + jj);
+                        if (jj < nr) zin[jj] = pz ? bfr(zr[mm * h + ch] + pz[mm * h + ch]) : zr[mm * h + ch];
+                    }
 #pragma unroll
-                    for (int m = 0; m < 8; ++m) {
-                        if (m >= M) break;
-                        const int pos = pos0 + m;
-                        const float zv = zin[m];
+                    for (int jj = 0; jj < 8; ++jj) {
+                        if (jj >= nr) break;
+                        const int m = r0 + jj;
+                        const int pos = pos0 + jj;
+                        const float zv = zin[jj];
                         const float x = bfr(zv);
                         if (vbZ) vbZ[size_t(m) * h + ch] = x;
                         float sum = 0.f;
@@ -4867,14 +4930,22 @@ void Engine::run(int M) {
             const float cs = conv_static;
             const bool tp = W > 1;
             static const bool fold_hv3 = !std::getenv("INK_SEP_HISTV");
-            float* vbY = fold_hv3 && M > 1 && verify_ && !std::getenv("INK_HV_NOY") ? vbuf_ + (size_t(v.cache_slot) * 4 + 3) * 8 * size_t(h) : nullptr;
+            float* vbY = fold_hv3 && M > 1 && verify_ && !std::getenv("INK_HV_NOY") ? vbuf_ + (size_t(v.cache_slot) * 4 + 3) * kMaxRows * size_t(h) : nullptr;
             const float* py = peer_in_;   // two cards: the peer's partial of row(YB), added here (exchange add folded)
             peer_in_ = nullptr;
             if (M > 1 && M <= 8 && verify_ && !std::getenv("INK_OLD_RESIDV")) {
                 // verify rows: a work-item per channel walks the rows (each YB value and peer partial read once)
-                q_.parallel_for<InkMlpConvV>(sycl::range<1>(size_t(h)), [=](sycl::id<1> id) {
-                    const int ch = int(id[0]);
-                    const int pos0 = *posd;
+                // a work-item per (channel, block), as InkResidV
+                const int* bk = blk_;
+                const SeqSlot* stab = seqtab_ + v.cache_slot;
+                const size_t nsl = S_.size();
+                const int NBK = (M + 1) / 2;
+                q_.parallel_for<InkMlpConvV>(sycl::range<1>(size_t(h) * NBK), [=](sycl::id<1> id) {
+                    const int ch = int(id[0] % h), b = int(id[0] / h);
+                    if (b >= bk[0]) return;
+                    const int* bb = bk + 1 + 4 * b;
+                    const int r0 = bb[1], nr = bb[2], pos0 = bb[3];
+                    const float* hist = stab[size_t(bb[0]) * nsl].mhist;
                     const float* yb = pool + size_t(YB) * RS;
                     float win[3];
 #pragma unroll
@@ -4882,13 +4953,16 @@ void Engine::run(int M) {
                     const float w0 = bfw(w[ch * 4 + 3]), w1 = bfw(w[ch * 4 + 2]), w2 = bfw(w[ch * 4 + 1]), w3 = bfw(w[ch * 4 + 0]);
                     float yin[8];   // the peer's partials requested up front (see InkResidV)
 #pragma unroll
-                    for (int m = 0; m < 8; ++m)
-                        if (m < M) yin[m] = py ? bfr(yb[size_t(m) * h + ch] + py[size_t(m) * h + ch]) : yb[size_t(m) * h + ch];
+                    for (int jj = 0; jj < 8; ++jj) {
+                        const size_t mm = size_t(r0 + jj);
+                        if (jj < nr) yin[jj] = py ? bfr(yb[mm * h + ch] + py[mm * h + ch]) : yb[mm * h + ch];
+                    }
 #pragma unroll
-                    for (int m = 0; m < 8; ++m) {
-                        if (m >= M) break;
-                        const int pos = pos0 + m;
-                        const float x = yin[m];
+                    for (int jj = 0; jj < 8; ++jj) {
+                        if (jj >= nr) break;
+                        const int m = r0 + jj;
+                        const int pos = pos0 + jj;
+                        const float x = yin[jj];
                         if (vbY) vbY[size_t(m) * h + ch] = bfr(x);
                         float sum = 0.f;
                         if (0 <= pos) sum += x * w0;

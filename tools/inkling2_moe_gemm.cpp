@@ -201,6 +201,8 @@ sycl::event ink_dense_bf16(sycl::queue& q, const uint16_t* W, int N, int K, cons
 // s = bf(qk + bf(bias)), bias = sum_r rel[r] * table[r][distance] for distance < E; sink in the softmax;
 // out = bf(bf(acc) * sigmoid(bf(gate))).  Only the fp32 summation order of q.k and P.V differs.
 // ---------------------------------------------------------------------------------------------------------------
+// Engine::SeqSlot (tools/inkling2_gpu.cpp): one user's view of a cache slot -- keep identical
+struct InkSeqSlot { uint16_t *kc, *vc; float *ks, *vs, *vz; float *khist, *vhist, *ahist, *mhist; };
 struct InkAttnArgs {
     const float* A; int NA, oq, orel, osink, og;
     int H, groups, E;
@@ -216,6 +218,9 @@ struct InkAttnArgs {
     const float *ks = nullptr, *vs = nullptr; int capS = 0;
     const float* vz = nullptr;   // k8v4: V is 4-bit (two a byte, low nibble first), value = (q - vz) * vs
     int Hb = 0;                  // bias rows' head stride (0 = H)
+    // several users (key-split verify only): blk = the verify rows' block table (Engine::blk_); stab / nsl = this visit's
+    // column of the per-user slot table (user u's slot at ((const InkSeqSlot*) stab)[u * nsl]); partials a block apart
+    const int* blk = nullptr; const void* stab = nullptr; int nsl = 0;
 };
 
 namespace {
@@ -1763,15 +1768,37 @@ static sycl::event ink_attn_es_impl(sycl::queue& q, const InkAttnArgs& g) {
     constexpr int RB = 8, D = 128, DT = D / 16, NB = BK / 16;
     const int tiles = (g.M + RB - 1) / RB, nrb = (tiles + TPW - 1) / TPW;
     return q.submit([&](sycl::handler& h) {
-        const InkAttnArgs a = g;
-        const size_t nthr = SPLIT ? size_t(a.H) * a.nsplit : size_t(nrb) * a.H * TPW;
+        const InkAttnArgs a0 = g;
+        // several users (split mode with a block table): one thread set a block; the blocks a step can have (unused exit)
+        const int nblk = (SPLIT && g.blk) ? (g.M + 1) / 2 : 1;
+        const size_t nthr = SPLIT ? size_t(g.H) * g.nsplit * nblk : size_t(nrb) * g.H * TPW;
         h.parallel_for<InkAttE<BK, TPW, SPLIT, SHARE_KV, KV8, V4>>(sycl::nd_range<1>(nthr, SPLIT ? 1 : TPW), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
             namespace es = sycl::ext::intel::esimd;
             namespace xmx = sycl::ext::intel::esimd::xmx;
             using bfx = sycl::ext::oneapi::bfloat16;
             constexpr float NINF = -std::numeric_limits<float>::infinity();
             constexpr float LOG2E = 1.4426950408889634f;
-            const int gi = int(it.get_group(0)), lt = int(it.get_local_id(0));
+            const int gi0 = int(it.get_group(0)), lt = int(it.get_local_id(0));
+            InkAttnArgs a = a0;
+            int gi = gi0;
+            if constexpr (SPLIT) {
+                if (a0.blk) {   // the block's rows (surfaces offset to its first row), positions, user's caches, partials
+                    const int per = a0.H * a0.nsplit, bi = gi0 / per;
+                    gi = gi0 % per;
+                    if (bi >= a0.blk[0]) return;
+                    const int* bb = a0.blk + 1 + 4 * bi;
+                    const int r0b = bb[1];
+                    a.M = bb[2];
+                    a.posd = bb + 3;
+                    a.A = a0.A + size_t(r0b) * a0.NA;
+                    a.aout = a0.aout + size_t(r0b) * a0.Q;
+                    a.aoutb = a0.aoutb + size_t(r0b) * a0.Q;
+                    if (a0.bias) a.bias = a0.bias + size_t(r0b) * (a0.Hb ? a0.Hb : a0.H) * a0.E;
+                    a.part = a0.part + size_t(bi) * a0.nsplit * a0.H * 8 * 130;
+                    const InkSeqSlot& U = static_cast<const InkSeqSlot*>(a0.stab)[size_t(bb[0]) * a0.nsl];
+                    a.kc = U.kc; a.vc = U.vc; a.ks = U.ks; a.vs = U.vs; a.vz = U.vz;
+                }
+            }
             const int rb = SPLIT ? 0 : nrb - 1 - gi / a.H, j = gi % a.H;   // heaviest row blocks first
             const int sp = SPLIT ? gi / a.H : 0;                        // key slice (split mode: one thread each)
             const int r0 = SPLIT ? 0 : (rb * TPW + lt) * RB;
@@ -2098,10 +2125,19 @@ static sycl::event ink_attn_merge(sycl::queue& q, const InkAttnArgs& a) {
     return q.parallel_for<InkAttMerge>(sycl::range<1>(size_t(a.M) * a.H * 128), [=](sycl::id<1> id) {
         constexpr float L2E = 1.4426950408889634f;
         const int d = int(id[0] % 128), j = int((id[0] / 128) % a.H), r = int(id[0] / (128 * size_t(a.H)));
-        const float* pml = a.part + size_t(a.nsplit) * a.H * 8 * 128;
+        // several users: the row's block = its own partials region, row within the block, the block's positions
+        int rr = r, Mb = a.M, base = *a.posd;
+        const float* prt = a.part;
+        if (a.blk) {
+            const int b = a.blk[64 + r];
+            const int* bb = a.blk + 1 + 4 * b;
+            rr = r - bb[1]; Mb = bb[2]; base = bb[3];
+            prt = a.part + size_t(b) * a.nsplit * a.H * 8 * 130;
+        }
+        const float* pml = prt + size_t(a.nsplit) * a.H * 8 * 128;
         // the key slices past the last key are empty (m = -inf, skipped below): stop at the last live one -- the
         // split kernel's own slice plan (ink_attn_es_impl SPLIT: rows 0..M-1, slices of sch keys from klo0)
-        const int base = *a.posd, khi = base + a.M - 1;
+        const int khi = base + Mb - 1;
         const int klo0 = (base + 1 - sycl::min(base + 1, a.win)) & ~15;
         const int BK = a.chunk % 64 == 0 ? 64 : 32;
         int sch = a.chunk;
@@ -2109,14 +2145,14 @@ static sycl::event ink_attn_merge(sycl::queue& q, const InkAttnArgs& a) {
         if (need > sch) sch = (need + BK - 1) / BK * BK;
         const int nl = sycl::min(a.nsplit, (khi - klo0) / sch + 1);
         float mx = -INFINITY;
-        for (int s = 0; s < nl; ++s) mx = sycl::fmax(mx, pml[((size_t(s) * a.H + j) * 8 + r) * 2]);
+        for (int s = 0; s < nl; ++s) mx = sycl::fmax(mx, pml[((size_t(s) * a.H + j) * 8 + rr) * 2]);
         float l = 0.f, o = 0.f;
         for (int s = 0; s < nl; ++s) {
-            const float ms = pml[((size_t(s) * a.H + j) * 8 + r) * 2];
+            const float ms = pml[((size_t(s) * a.H + j) * 8 + rr) * 2];
             if (ms == -INFINITY) continue;
             const float w = sycl::exp2((ms - mx) * L2E);
-            l += pml[((size_t(s) * a.H + j) * 8 + r) * 2 + 1] * w;
-            o += a.part[((size_t(s) * a.H + j) * 8 + r) * 128 + d] * w;
+            l += pml[((size_t(s) * a.H + j) * 8 + rr) * 2 + 1] * w;
+            o += prt[((size_t(s) * a.H + j) * 8 + rr) * 128 + d] * w;
         }
         const float sk = bfr_(a.A[size_t(r) * a.NA + a.osink + j]);
         const float mf = sycl::fmax(mx, sk);
