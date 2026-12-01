@@ -897,6 +897,7 @@ struct InkNvEsArgs {
     int rows_tile = 256;         // rows of a tile (the tiles list's row blocks): 256, or 512 = each thread 64 rows (two
                                  // 32-row halves share one decoded weight tile: half the decode work a row, same sums)
     bool pfa = false;            // prefetch the next 128-K step's A rows into L1 (INK_NVES_PFA, set in ink_moe_nv_esimd)
+    bool t16 = false;            // ILV kernels: tiles of <= 128 rows run 16 rows a thread (INK_NVES_T16, set in ink_moe_nv_esimd)
 };
 // TN = n-threads a work-group (each 32 columns): a tile's A rows are read from L2 once per work-group, so a wider
 // work-group (TN 4: 128 columns, 32 threads) halves the A traffic of TN 2 (64 columns, 16 threads).
@@ -934,8 +935,11 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
             const int ti = lid / TNT, tj = lid % TNT;
             // a 512-row tile holding <= 256 rows (most experts of a 4K chunk): 32 rows a thread, so all 8 m-threads run
             // DPAS instead of half of them (the same rows' sums, computed by another thread)
-            const bool t32 = RBH == 2 && M - mb * MC2E <= 256;
-            const int mtr = t32 ? 32 : MT, nrbmax = mtr / 8;
+            // and <= 128 rows (a 1-2K chunk's experts; INK_NVES_T16, default on): 16 rows a thread (two 8-row blocks)
+            const int trows = M - mb * MC2E;
+            const bool t16 = RBH == 2 && ILV != 0 && a.t16 && trows <= 128;
+            const bool t32 = RBH == 2 && trows <= 256;
+            const int mtr = t16 ? 16 : (t32 ? 32 : MT), nrbmax = mtr / 8;
             const int m0 = mb * MC2E + ti * mtr;
             const bool active = m0 < M;
             const int nrb0 = (M - m0 + 7) / 8, nrb = nrb0 < nrbmax ? nrb0 : nrbmax;
@@ -1200,14 +1204,15 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
                     es::simd<uint32_t, 512> vb;
                     vb.template select<256, 1>(0) = es::slm_block_load<uint32_t, 256>(base + unsigned((mx * CG + tj * 2) * 2) * 512u);
                     vb.template select<256, 1>(256) = es::slm_block_load<uint32_t, 256>(base + unsigned((mx * CG + tj * 2 + 1) * 2) * 512u);
-                    auto half = [&](int hb, es::simd<bfx, 1024>& av) SYCL_ESIMD_FUNCTION {
+                    auto half = [&](int hb, es::simd<bfx, 1024>& av, auto NRc) SYCL_ESIMD_FUNCTION {
+                        constexpr int NR = decltype(NRc)::value;   // 8-row blocks: 4 (32-row half) or 2 (16-row thread)
 #pragma unroll
                         for (int kh = 0; kh < 2; ++kh)
 #pragma unroll
                             for (int hh = 0; hh < 2; ++hh) {
                                 const es::simd<bfx, 256> bk = vb.template select<128, 1>(256 * hh + 128 * kh).template bit_cast_view<bfx>().read();
 #pragma unroll
-                                for (int rb = 0; rb < 4; ++rb) {
+                                for (int rb = 0; rb < NR; ++rb) {
                                     const int ab = ((4 * hb + rb) * 2 + hh) * 128;
                                     const es::simd<bfx, 128> ak = av.template select<128, 1>(512 * kh + rb * 128);
                                     acc.template select<128, 1>(ab) = xmx::dpas<8, 8, float, float, bfx, bfx>(
@@ -1215,17 +1220,23 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
                                 }
                             }
                     };
-                    {
+                    if (t16) {   // whole blocks per mode: the decode quarter shares a basic block with the DPAS
                         es::simd<bfx, 1024> av = es::load_2d<bfx, 16, 32, 2>(Ae, AW, AH, AW, kk, m0);
                         if constexpr (DEC) decode_part(s + 1, MXc);
-                        half(0, av);
-                    }
-#pragma unroll
-                    for (int hb = 1; hb < RBH; ++hb)
-                        if (nrb > 4 * hb) {
-                            es::simd<bfx, 1024> av = es::load_2d<bfx, 16, 32, 2>(Ae, AW, AH, AW, kk, m0 + 32 * hb);
-                            half(hb, av);
+                        half(0, av, std::integral_constant<int, 2>{});
+                    } else {
+                        {
+                            es::simd<bfx, 1024> av = es::load_2d<bfx, 16, 32, 2>(Ae, AW, AH, AW, kk, m0);
+                            if constexpr (DEC) decode_part(s + 1, MXc);
+                            half(0, av, std::integral_constant<int, 4>{});
                         }
+#pragma unroll
+                        for (int hb = 1; hb < RBH; ++hb)
+                            if (nrb > 4 * hb) {
+                                es::simd<bfx, 1024> av = es::load_2d<bfx, 16, 32, 2>(Ae, AW, AH, AW, kk, m0 + 32 * hb);
+                                half(hb, av, std::integral_constant<int, 4>{});
+                            }
+                    }
                 };
                 mxb(std::integral_constant<int, 0>{});
                 mxb(std::integral_constant<int, 1>{});
@@ -1346,6 +1357,8 @@ sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g0) {
     InkNvEsArgs g = g0;
     g.pfa = pfa_env == 1;
     static const int dm_env = std::getenv("INK_NVES_DMODE") ? std::atoi(std::getenv("INK_NVES_DMODE")) : 0;
+    static const bool t16_env = !(std::getenv("INK_NVES_T16") && std::atoi(std::getenv("INK_NVES_T16")) == 0);
+    g.t16 = t16_env;
     if (dm_env) g.dmode = dm_env;   // study only: 1 urakozz's rounding, 3 bit formula, 2 / 4 / 5 timing (wrong output)
     // INK_NVES_TN = n-threads a work-group, 2 (64 columns) or 4 (128 columns); Ne must split into 32 x TN columns
     static const int tn_env = std::getenv("INK_NVES_TN") ? std::atoi(std::getenv("INK_NVES_TN")) : 2;

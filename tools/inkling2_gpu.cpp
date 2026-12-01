@@ -54,7 +54,7 @@ using bf16x = sycl::ext::oneapi::bfloat16;
 template <int M> class InkGemv;
 class InkMix; class InkRms; class InkGateCat; class InkGateBlend; class InkEmbed; class InkPost; class InkAtt1; class InkAtt2;
 class InkAttB; class InkAtt3; class InkResid; class InkTopk; class InkMlpConv; class InkArg1; class InkArg2; class InkPos; class InkGu; class InkDown;
-class InkQuantT; template <int> class InkGemvT8; class InkMail; class InkRMN; class InkPosP; class InkPPPack; class InkPPUnpack; class InkGateLow; class InkRouteTopk; class InkAddRoundH; class InkMixS; class InkBias; class InkBiasT; class InkPostR; class InkCombineV; class InkHist; class InkGather; class InkCombine; class InkDqNv; class InkDqMx; class InkActP; class InkOutB; class InkLowB; class InkGateBlendM; class InkMixNormP; class InkGateBlendN; class InkPPUnpack2; class InkAttT; class InkAddRound; class InkPartial;
+class InkQuantT; template <int> class InkGemvT8; class InkMail; class InkRMN; class InkPosP; class InkPPPack; class InkPPUnpack; class InkGateLow; class InkRouteTopk; class InkAddRoundH; class InkMixS; class InkBias; class InkBiasT; class InkPostR; class InkPostS; class InkCombineV; class InkHist; class InkGather; class InkCombine; class InkDqNv; class InkDqMx; class InkActP; class InkOutB; class InkLowB; class InkGateBlendM; class InkMixNormP; class InkGateBlendN; class InkPPUnpack2; class InkAttT; class InkAddRound; class InkPartial;
 template <int M> class InkGemvM;
 template <int M> class InkGemvT;
 template <int M> class InkGemvTM;
@@ -128,6 +128,7 @@ struct InkNvEsArgs {
     uint16_t* outb = nullptr;
     int rows_tile = 256;
     bool pfa = false;
+    bool t16 = false;   // set in ink_moe_nv_esimd (INK_NVES_T16)
 };
 sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g);
 struct InkSmArgs {
@@ -336,7 +337,8 @@ public:
         for (size_t k = 0; k < rows.size(); ++k) {
             float* dst = row(rows[k]);
             const uint16_t* sv = st + k * size_t(M) * h;
-            q_.parallel_for<InkPPUnpack>(sycl::range<1>(size_t(M) * h), [=](sycl::id<1> i) { dst[i[0]] = bfw(sv[i[0]]); });
+            uint16_t* bdst = bankb_ && rows[k] >= BANK0 && rows[k] < BANK0 + kMaxBankRows ? bankb_ + size_t(rows[k] - BANK0) * rs_ : nullptr;
+            q_.parallel_for<InkPPUnpack>(sycl::range<1>(size_t(M) * h), [=](sycl::id<1> i) { dst[i[0]] = bfw(sv[i[0]]); if (bdst) bdst[i[0]] = sv[i[0]]; });
         }
     }
     // one chunk / one token through this engine's visits; the last stage returns the next token, the others -1
@@ -385,9 +387,10 @@ public:
         for (size_t k = 0; k < rows.size(); ++k) {
             float* dst = row(rows[k]);
             const uint16_t* sv = st + k * size_t(M) * h;
+            uint16_t* bdst = bankb_ && rows[k] >= BANK0 && rows[k] < BANK0 + kMaxBankRows ? bankb_ + size_t(rows[k] - BANK0) * rs_ : nullptr;
             e = q_.submit([&](sycl::handler& cgh) {
                 if (k == 0) cgh.depends_on(fetched);
-                cgh.parallel_for<InkPPUnpack2>(sycl::range<1>(size_t(M) * h), [=](sycl::id<1> i) { dst[i[0]] = bfw(sv[i[0]]); });
+                cgh.parallel_for<InkPPUnpack2>(sycl::range<1>(size_t(M) * h), [=](sycl::id<1> i) { dst[i[0]] = bfw(sv[i[0]]); if (bdst) bdst[i[0]] = sv[i[0]]; });
             });
         }
         unpack_ev_[buf] = e;
@@ -522,6 +525,9 @@ private:
     std::vector<Slot> S_;
     uint16_t *embed_ = nullptr, *embed_norm_ = nullptr, *unembed_ = nullptr, *fnorm_ = nullptr;
     float *oquery_ = nullptr, *xq_ = nullptr, *xkv_ = nullptr;
+    // bf16 copies of the bank rows (every bank row is a copy of a bf16-rounded hidden state): the prompt-row mixes
+    // read these (half the bytes, the same values); INK_BANKB=0 = fp32 reads
+    uint16_t* bankb_ = nullptr;   // INK_BANKB=1 (off: no gain measured)
     float *pool_ = nullptr, *projA_ = nullptr, *projB_ = nullptr, *projC_ = nullptr, *scores_ = nullptr, *aout_ = nullptr;
     float *att_stat_ = nullptr, *att_part_ = nullptr;
     float *xcat_ = nullptr, *low_ = nullptr, *rlog_ = nullptr, *wts_ = nullptr, *act_ = nullptr, *dbuf_ = nullptr, *logits_ = nullptr, *amx_v_ = nullptr;
@@ -1201,6 +1207,9 @@ void Engine::load_rest() {
     const int Q = c_.local.heads * c_.local.head_dim, K = c_.local.kv_heads * c_.local.head_dim;
     const size_t mm = size_t(mmax_), TK = size_t(c_.top_k);
     pool_ = dev_.zeros<float>(size_t(NROWS) * rs_);
+    // MEASURED 12-01 one B70 4K: InkMix 82.8 -> 83.3, InkMixNormP 49.6 -> 50.0 ms (no gain: those kernels are latency
+    // bound) for 302 MB of device memory: opt-in INK_BANKB=1
+    if (std::getenv("INK_BANKB") && std::atoi(std::getenv("INK_BANKB")) == 1) bankb_ = dev_.zeros<uint16_t>(size_t(kMaxBankRows) * rs_);
     {   // two cards: room for one card's projection rows too (the pipeline prompt pass, ppm)
         const size_t na = std::max(maxNA_, world_ > 1 ? maxNAF_ : 0), nb = std::max(maxNB_, world_ > 1 ? maxNBF_ : 0);
         projA_ = dev_.zeros<float>(mm * na); projB_ = dev_.zeros<float>(mm * nb); projC_ = dev_.zeros<float>(mm * nb);
@@ -1815,6 +1824,9 @@ void Engine::mix(const MixBatch& b, int M, int m0) {
     const int h = h_;
     const size_t RS = rs_;
     const float f = 1.f / std::sqrt(float(h)), eps = c_.eps;
+    const uint16_t* bb = bankb_;
+    bool useb = bb != nullptr;   // every job's rows but the last are bank rows: read their bf16 copies
+    for (int jx = 0; jx < b.count; ++jx) for (int r = 0; r + 1 < b.j[jx].n; ++r) if (b.j[jx].rows[r] < BANK0) useb = false;
     constexpr int WG = 256, PT = 9;
     if (h > WG * PT) throw std::runtime_error("mix: hidden > 2304");
     q_.submit([&](sycl::handler& cgh) {
@@ -1840,7 +1852,7 @@ void Engine::mix(const MixBatch& b, int M, int m0) {
 #pragma unroll
                 for (int t = 0; t < PT; ++t) {
                     const int i = lid + t * WG;
-                    v[r][t] = (r < n && i < h) ? pool[size_t(J.rows[r]) * RS + mo + i] : 0.f;
+                    v[r][t] = (r < n && i < h) ? (useb && r + 1 < n ? bfw(bb[size_t(J.rows[r] - BANK0) * RS + mo + i]) : pool[size_t(J.rows[r]) * RS + mo + i]) : 0.f;
                     ss[r] = sycl::fma(v[r][t], v[r][t], ss[r]);
                     qd[r] = sycl::fma(qv[t], v[r][t], qd[r]);
                 }
@@ -1907,6 +1919,10 @@ void Engine::mix_norm_p(const MNArgs& A, int M) {
     const size_t RS = rs_;
     const float f = 1.f / std::sqrt(float(h)), eps = c_.eps;
     const int* posd = pos_d_;
+    uint16_t* bb = bankb_;
+    // the mixed rows but the last (the partial: HID / RES / PREV) are bank rows: their bf16 copies
+    bool useb = bb != nullptr;
+    for (int r = 0; r + 1 < A.n; ++r) if (A.rows[r] < BANK0) useb = false;
     constexpr int WG = 256, PT = 9;
     if (h > WG * PT) throw std::runtime_error("mix_norm_p: hidden > 2304");
     q_.submit([&](sycl::handler& cgh) {
@@ -1939,7 +1955,7 @@ void Engine::mix_norm_p(const MNArgs& A, int M) {
                     const float out = bfr((x + sum) * A.cs);
                     const size_t o = mo + ch;
                     const float hid = pool[size_t(HID) * RS + o];
-                    if (A.br >= 0) { pool[size_t(A.br) * RS + o] = hid; pool[size_t(RES) * RS + o] = out; }
+                    if (A.br >= 0) { pool[size_t(A.br) * RS + o] = hid; pool[size_t(RES) * RS + o] = out; if (bb) bb[size_t(A.br - BANK0) * RS + o] = tobf(hid); }
                     else pool[size_t(RES) * RS + o] = out + hid;
                 }
             }
@@ -1952,7 +1968,7 @@ void Engine::mix_norm_p(const MNArgs& A, int M) {
 #pragma unroll
                 for (int t = 0; t < PT; ++t) {
                     const int i = lid + t * WG;
-                    v[r][t] = (r < n && i < h) ? pool[size_t(A.rows[r]) * RS + mo + i] : 0.f;
+                    v[r][t] = (r < n && i < h) ? (useb && r + 1 < n ? bfw(bb[size_t(A.rows[r] - BANK0) * RS + mo + i]) : pool[size_t(A.rows[r]) * RS + mo + i]) : 0.f;
                     ss[r] = sycl::fma(v[r][t], v[r][t], ss[r]);
                 }
             }
@@ -3358,7 +3374,115 @@ void Engine::run(int M) {
             // rows come from registers.  MEASURED 12-01: InkPost 58 ms a 4K pass as one row a work-group (latency).
             static const bool post_r = !(std::getenv("INK_POST_R") && std::atoi(std::getenv("INK_POST_R")) == 0);
             constexpr int RP = 8;
-            if (post_r && M >= 32 && !bsp && !vbK) q_.submit([&](sycl::handler& cgh) {
+            // INK_POST_S (default 1): one sub-group a (row, head), 8 values a lane, sub-group reductions (no work-group
+            // barrier); the same arithmetic per value, the sums of squares / extrema reduced in another order
+            static const bool post_s = !(std::getenv("INK_POST_S") && std::atoi(std::getenv("INK_POST_S")) == 0);
+            if (post_s && post_r && M >= 32 && !bsp && !vbK && D == 128 && R == 16) q_.submit([&](sycl::handler& cgh) {
+            cgh.parallel_for<InkPostS>(sycl::nd_range<1>(size_t((M + 7) / 8) * G * 128, 128), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                auto sg = it.get_sub_group();
+                const int ga = int(it.get_group(0)), grp = ga % G, m = (ga / G) * 8 + int(sg.get_group_linear_id());
+                const int lane = int(sg.get_local_linear_id());
+                if (m >= M) return;   // whole sub-group; no work-group barrier below
+                const int pos = *posd + m;
+                const float tau = sliding ? 1.f : 1.f + alpha * sycl::log(sycl::fmax(1.f, float(pos + 1) / lfloor));
+                float* A = pA + size_t(m) * NA;
+                if (grp < H) {
+                    const int j = grp;
+                    float p[8];
+                    float ss = 0.f;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        const int d = lane + 16 * k;
+                        p[k] = bfr(A[oq + j * D + d]) * bfw(qs[j * D + d]);
+                        ss += p[k] * p[k];
+                    }
+                    const float s = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+                    const float f = sycl::fmin(1.f, qk_clip / (sycl::sqrt(s) + 1e-6f));
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) A[oq + j * D + lane + 16 * k] = bfr(bfr(p[k] * f) * tau);
+                    const float r = bfr(A[orel + j * R + lane]) * bfw(rsc[j * R + lane]);
+                    const float s2 = sycl::reduce_over_group(sg, r * r, sycl::plus<float>());
+                    const float f2 = sycl::fmin(1.f, rel_clip / (sycl::sqrt(s2) + 1e-6f));
+                    A[orel + j * R + lane] = bfr(bfr(r * f2) * tau);
+                    return;
+                }
+                const bool isk = grp < H + KVH;
+                const int kh_i = isk ? grp - H : grp - H - KVH;
+                const float* hist = isk ? kh : vh;
+                const uint16_t* w = isk ? kw : vw;
+                const float* P = isk ? pB : pC;
+                const int ld = isk ? NB : NC;
+                const float* dyn = P + size_t(m) * ld + K;
+                float z[8];
+                float ss = 0.f;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const int ch = kh_i * D + lane + 16 * k;
+                    const float x = bfr(P[size_t(m) * ld + ch]);
+                    float sum = 0.f;
+#pragma unroll
+                    for (int lag = 0; lag < 4; ++lag) {
+                        const bool on = lag <= pos;
+                        const float xl = lag == 0 ? x : (m - lag >= 0 ? bfr(P[size_t(m - lag) * ld + ch]) : hist[size_t(((pos - lag) % 3 + 3) % 3) * K + ch]);
+                        const float wt = sliding ? bfw(w[ch * 4 + 3 - lag]) : bfw(w[lag * kfull + koff + ch]) + bfr(dyn[kh_i * 4 + lag]);
+                        if (on) sum += xl * wt;
+                    }
+                    z[k] = bfr((x + sum) * cscale);
+                    ss += z[k] * z[k];
+                }
+                ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+                if (isk) {
+                    const float f = sycl::fmin(1.f, qk_clip / (sycl::sqrt(ss) + 1e-6f));
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) z[k] = bfr(bfr(z[k] * f) * 1.f);
+                } else {
+                    const float f = 1.f / sycl::sqrt(ss / float(D) + eps);
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) z[k] = bfr(z[k] * f);
+                }
+                if (q8 && v4 && !isk) {
+                    float lo = z[0], hi = z[0];
+#pragma unroll
+                    for (int k = 1; k < 8; ++k) { lo = sycl::fmin(lo, z[k]); hi = sycl::fmax(hi, z[k]); }
+                    lo = sycl::reduce_over_group(sg, lo, sycl::minimum<float>());
+                    hi = sycl::reduce_over_group(sg, hi, sycl::maximum<float>());
+                    const float sc = sycl::fmax((hi - lo) / 15.f, 1.0e-8f);
+                    const float zp = sycl::fmax(0.f, sycl::fmin(15.f, sycl::floor(-lo / sc + 0.5f)));
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        const int ch = kh_i * D + lane + 16 * k;
+                        const uint32_t qi = uint32_t(sycl::fmax(0.f, sycl::fmin(15.f, sycl::floor(z[k] / sc + zp + 0.5f))));
+                        const uint32_t qn = sycl::select_from_group(sg, qi, uint32_t(lane) ^ 1u);
+                        if ((lane & 1) == 0) reinterpret_cast<uint8_t*>(vc)[size_t(pos % cap) * (K / 2) + ch / 2] = uint8_t(qi | (qn << 4));
+                    }
+                    if (lane == 0) { vsc[size_t(kh_i) * capS + pos % cap] = sc; vzc[size_t(kh_i) * capS + pos % cap] = zp; }
+                } else if (q8) {
+                    float am = 0.f;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) am = sycl::fmax(am, sycl::fabs(z[k]));
+                    am = sycl::reduce_over_group(sg, am, sycl::maximum<float>());
+                    const float sc = am / 127.f;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        const int ch = kh_i * D + lane + 16 * k;
+                        const float qv = am > 0.f ? sycl::rint(z[k] * (127.f / am)) : 0.f;
+                        reinterpret_cast<int8_t*>(isk ? kc : vc)[size_t(pos % cap) * K + ch] = int8_t(sycl::clamp(qv, -127.f, 127.f));
+                    }
+                    if (lane == 0) (isk ? ksc : vsc)[size_t(kh_i) * capS + pos % cap] = sc;
+                } else if (pw) {
+                    const bool mine = kh_i >= kvo && kh_i < kvo + kvh2;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        const int c2 = (mine ? kh_i - kvo : (kh_i < kvo ? kh_i : kh_i - kvh2)) * D + lane + 16 * k;
+                        (mine ? (isk ? kc : vc) : (isk ? kc2 : vc2))[size_t(pos % cap) * Kh + c2] = tobf(z[k]);
+                    }
+                } else {
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) (isk ? kc : vc)[size_t(pos % cap) * K + kh_i * D + lane + 16 * k] = tobf(z[k]);
+                }
+            });
+            });
+            else if (post_r && M >= 32 && !bsp && !vbK) q_.submit([&](sycl::handler& cgh) {
             cgh.parallel_for<InkPostR>(sycl::nd_range<1>(size_t((M + RP - 1) / RP) * G * 128, 128), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
                 const int ga = int(it.get_group(0)), mb = ga / G, grp = ga % G, d = int(it.get_local_id(0));
                 auto g = it.get_group();
@@ -4068,6 +4192,7 @@ void Engine::run(int M) {
             const int taps = c_.conv;
             const float cs = conv_static;
             const int br = bank_row;
+            uint16_t* bbr = bankb_;
             static const bool fold_hv2 = !std::getenv("INK_SEP_HISTV");
             float* vbZ = fold_hv2 && M > 1 && verify_ && !std::getenv("INK_HV_NOZ") ? vbuf_ + (size_t(v.cache_slot) * 4 + 2) * 8 * size_t(h) : nullptr;
             const float* pz = peer_in_;   // two cards: the peer's partial of row(Z), added here (exchange add folded)
@@ -4119,7 +4244,7 @@ void Engine::run(int M) {
                 if (M == 1) hist[size_t(pos % (taps - 1)) * h + ch] = x;
                 const size_t o = size_t(m) * h + ch;
                 const float hid = pool[size_t(HID) * RS + o];
-                if (br >= 0) { pool[size_t(br) * RS + o] = hid; pool[size_t(RES) * RS + o] = out; }
+                if (br >= 0) { pool[size_t(br) * RS + o] = hid; pool[size_t(RES) * RS + o] = out; if (bbr) bbr[size_t(br - BANK0) * RS + o] = tobf(hid); }
                 else pool[size_t(RES) * RS + o] = out + hid;
             });
             if (M > 1 && verify_) { if (!vbZ) hist_update_v(v.cache_slot, 2, row(Z), h, h, M); }
@@ -4809,11 +4934,12 @@ int serve_main(int argc, char** argv) {
         const int reach = P - 2048;
         // INK_PPM_TIME=1: per card, host wall ms of compute (chunk + its sync), hand-over and waiting
         static const bool tm = std::getenv("INK_PPM_TIME") != nullptr;
-        double t_run = 0, t_x = 0, t_wait = 0, t_fin = 0;
+        double t_run = 0, t_x = 0, t_wait = 0, t_fin = 0, t_ready0 = -1, t_got0 = -1;
         std::vector<double> t_ch;   // per chunk compute ms (INK_PPM_TIME)
         auto tic = [] { return std::chrono::steady_clock::now(); };
         auto ms = [](std::chrono::steady_clock::time_point a) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count(); };
         const auto t00 = tic();
+        const long long t00ms = std::chrono::duration_cast<std::chrono::milliseconds>(t00.time_since_epoch()).count() % 100000;
         E.ppm_stage(true);
         if (r == 0) {
             for (size_t k = 0; k < ch.size(); ++k) {
@@ -4851,7 +4977,9 @@ int serve_main(int argc, char** argv) {
                 const int sidx = int(k % 2);
                 auto a = tic();
                 if (fetched < int(k)) try_fetch(k, true);
+                if (k == 0 && tm) t_ready0 = ms(t00);
                 fev[sidx].wait();
+                if (k == 0 && tm) t_got0 = ms(t00);
                 t_wait += ms(a);
                 { std::lock_guard<std::mutex> l(ppc.mu); ppc.ready[sidx] = -1; ppc.busy[sidx] = false; }
                 ppc.cv.notify_all();
@@ -4893,8 +5021,8 @@ int serve_main(int argc, char** argv) {
         if (tm) {
             std::string cs;
             for (size_t k = 0; k < t_ch.size(); ++k) cs += (k ? " " : "") + std::to_string(ch[k].second) + ":" + std::to_string(int(t_ch[k]));
-            std::printf("ppm card %d: %d ids, %zu chunks, loop %.0f ms (compute %.0f, hand-over %.0f, wait %.0f), kv hand-over %.0f ms; rows:ms %s\n",
-                        r, P, ch.size(), t_loop, t_run, t_x, t_wait, t_fin, cs.c_str());
+            std::printf("ppm card %d: %d ids, %zu chunks, start %lld, loop %.0f ms (compute %.0f, hand-over %.0f, wait %.0f; chunk 0 ready %.0f, fetched %.0f), kv hand-over %.0f ms; rows:ms %s\n",
+                        r, P, ch.size(), t00ms, t_loop, t_run, t_x, t_wait, t_ready0, t_got0, t_fin, cs.c_str());
         }
         g_tp_progress = now_ms();
     };
