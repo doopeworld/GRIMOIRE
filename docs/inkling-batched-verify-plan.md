@@ -38,3 +38,19 @@ take the rows of every user at once.
 5. **Batched drafter.** 8 rows per user in one drafter pass, each user's context ring.
 6. **Two cards.** R-row exchanges (bytes grow with R: on the Tower's Gen4 x4 link the exchange cost grows).
 7. Release: measure 1 / 2 / 4 / 8 users vs serial and replica; answers checked per user against single-user runs.
+
+## Design decisions (12-01)
+
+- **Graphs bake host values**, so a verify kernel cannot be pointed at another user by the host: every per-user
+  value is read on the device.  Static: `seqtab_` = device table `SeqSlot[kMaxSeq][cache slots]` (each user's K/V
+  cache, int8 scales, conv rings), built once after `alloc_context`.  Per step: `blk_` = device ints, `[0]` = block
+  count, then 4 ints a block `{user, first row, rows, first position}` (a block = one user's verify rows, <= 8,
+  consecutive positions), `[64 + r]` = block of row r.  Written by a `memcpy` before `run_seg` (in-order queue).
+- **Kernels keep their single-user inner logic on one block**: `InkPost` (one row a work-group: row -> block -> user,
+  position, row-in-block for the conv lags), the split attention (a thread = one 8-row block of one user: offset the
+  row surfaces by the block's first row, that user's caches, its own partials region), its merge, `InkResidV` /
+  `InkMlpConvV` (a work-item per (channel, block) walks the block's rows), `commit_verify` (per block: that user's
+  rings, its accepted count).  Launch grids sized for the step's row count (the graph key); unused blocks exit.
+- **Single user = one block `{0, 0, M, pos}`**: byte-identical answers to today is the first checkpoint.
+- Prompts stay one user at a time on the host's `S_` (the active user's slots; not graph-captured).
+- `vbuf_` rows: stride `kMaxRows` (was 8), indexed by the global row.
