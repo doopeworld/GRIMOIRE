@@ -54,3 +54,21 @@ take the rows of every user at once.
 - **Single user = one block `{0, 0, M, pos}`**: byte-identical answers to today is the first checkpoint.
 - Prompts stay one user at a time on the host's `S_` (the active user's slots; not graph-captured).
 - `vbuf_` rows: stride `kMaxRows` (was 8), indexed by the global row.
+
+## Progress
+
+- 12-01 step 1a (48d0138): verify kernels read the user tables; one user byte-identical (golden + long prompts).
+- 12-01 step 1b (24e18f2): `add_users` / `use_user` / `commit_user` / `mtp_step_multi`, test mode `umulti`.  One B70,
+  2 users, <= 4 rows each: 128 / 128 tokens identical alone and together; 96.4 -> 122.3 tok/s in all.
+
+## Next: past 8 verify rows (the 8-row limits on the verify path)
+
+- INT8 GEMV for 9..64 rows in one weight pass (`fp8_smallm_impl` with RBN row blocks templated, doubleGRF library):
+  the three projection segments, o_proj, the unembed (vocabulary half); per row the same sums.  bf16 too (gate
+  low rows, router).
+- Experts (`experts_small`, kernel <= 8 rows an expert, g_info 128 pairs): the grouping splits an expert with more
+  than 8 rows into 8-row entries (same weights re-read for those only); g_info layout for 512 pairs.
+- Head: `logitsR_` / `amxm_*` / `final_tokens` (v[8]) for 64 rows; gate blend kernels (M 2..8) and the gate jobs
+  kernel (RBN 1) for more rows; `vcatf`-free mixes (mix_small per (job,row) work-group: any M) are fine.
+- Relax the per-user kernels' `M <= 8` to `M <= kMaxRows` (InkPost verify, attention split `att_split && M <= 8`,
+  InkResidV / InkMlpConvV, fold_add_), `set_blocks` / `mtp_step_multi` 8-row cap, two-card segments `M > 8`.
