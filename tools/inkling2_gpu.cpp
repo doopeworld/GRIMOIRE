@@ -5082,8 +5082,21 @@ int serve_main(int argc, char** argv) {
             // growth of 4,096-row ones; a remainder path somewhere)
             const int n = std::max({1, (P + chunk - 1) / chunk, int(std::lround(std::sqrt(double(P) / 1070.0)))});
             const int c = std::min(chunk, (P / n + 255) / 256 * 256);
-            for (; at < P; at += c) ch.push_back({at, std::min(c, P - at)});
-            if (ch.size() > 1 && ch.back().second <= 8) { ch[ch.size() - 2].second += ch.back().second; ch.pop_back(); }
+            // INK_PPM_ODDFIRST (default 1): the odd-sized chunk FIRST.  The time ends with "all of card 0's chunks +
+            // card 1's last one": a full last chunk runs the oneDNN GEMMs (an odd one is ~25% slower a row) and the
+            // smaller first chunk shortens card 1's wait (MEASURED 12-01 16K: [4096 x 3, 3617] -> [3617, 4096 x 3])
+            static const bool odd_first = !(std::getenv("INK_PPM_ODDFIRST") && std::atoi(std::getenv("INK_PPM_ODDFIRST")) == 0);
+            const int rest = P % c;
+            if (odd_first && rest && P > c) {
+                int first = rest, k0 = 0;
+                if (rest < 1024) { first = (rest + c) / 2; k0 = 1; }   // a tiny remainder: two smaller first chunks
+                ch.push_back({0, first}); at = first;
+                if (k0) { ch.push_back({at, rest + c - first}); at += rest + c - first; }
+                for (; at < P; at += c) ch.push_back({at, std::min(c, P - at)});
+            } else {
+                for (; at < P; at += c) ch.push_back({at, std::min(c, P - at)});
+                if (ch.size() > 1 && ch.back().second <= 8) { ch[ch.size() - 2].second += ch.back().second; ch.pop_back(); }
+            }
         } else {
             if (first > 8 && first < chunk && P > chunk) { ch.push_back({0, first}); at = first; }
             for (; at < P; at += chunk) ch.push_back({at, std::min(chunk, P - at)});
