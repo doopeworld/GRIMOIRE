@@ -285,6 +285,13 @@ void Engine::f2_embed(int tok, float* dst, int rows) {
 // (dq_[i] = their q when dsp_ samples).
 void Engine::f2_block(int t, int p) {
     F2& F = f2_;
+    // INK_F2_TIME=1: the drafter's wall time a step (queue drained first; up to the scores' copy back), every 200 steps
+    static const bool f2t = std::getenv("INK_F2_TIME") != nullptr;
+    static double f2t_sum = 0.0, f2t_pre = 0.0;
+    static long f2t_n = 0;
+    std::chrono::steady_clock::time_point f2t0;
+    if (f2t) { const auto a0 = std::chrono::steady_clock::now(); q_.wait(); f2t0 = std::chrono::steady_clock::now();
+               f2t_pre += std::chrono::duration<double, std::milli>(f2t0 - a0).count(); }
     const int h = h_, QD = F.heads * 128, KD = F.kvh * 128, QKV = QD + 2 * KD, I = F.inter, NG = h / 16, NP = 4 * NG;
     const float eps = F.eps, theta = F.theta;
     float* r = F.r;
@@ -500,6 +507,10 @@ void Engine::f2_block(int t, int p) {
         });
     }
     q_.memcpy(f2h_sc_, F.sc, sizeof(f2h_sc_)).wait();
+    if (f2t) {
+        f2t_sum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - f2t0).count();
+        if (++f2t_n % 200 == 0) std::printf("f2 time (card %d): drafter %.3f ms a step (queue drain before it %.3f ms), %ld steps\n", rank_, f2t_sum / f2t_n, f2t_pre / f2t_n, f2t_n);
+    }
     // the walk (host): greedy = argmax chain; sampling = a draw from softmax(score / T) per step (q of the verify)
     const int nd = std::min(dmax_, 7);
     dtok_h_[0] = t;

@@ -1909,7 +1909,9 @@ void Engine::mix_small(const MixBatch& b, int M, int m0) {
 void Engine::mix(const MixBatch& b, int M, int m0) {
     // decode / verify rows: the 1024-thread kernel (more work-groups' worth of threads for few rows)
     static const bool verify_reg_mix = std::getenv("INK_MIX_REGV") != nullptr;   // 2..8 rows on the register (one-pass) kernel
-    if (M * b.count < 64 && !(verify_reg_mix && M >= 2)) { mix_small(b, M, m0); return; }
+    bool has_cat = false;   // the gate inputs (J.cat) are written by mix_t only
+    for (int jx = 0; jx < b.count; ++jx) if (b.j[jx].cat[0]) has_cat = true;
+    if (M * b.count < 64 && !(verify_reg_mix && M >= 2) && !has_cat) { mix_small(b, M, m0); return; }
     static const bool r5 = !(std::getenv("INK_MIX5") && std::atoi(std::getenv("INK_MIX5")) == 0);
     int nmax = 0;
     for (int jx = 0; jx < b.count; ++jx) nmax = std::max(nmax, b.j[jx].n);
@@ -3501,7 +3503,9 @@ void Engine::run(int M) {
         // prompt rows of a message visit: the mixes also write the attention gates' normalized bf16 inputs (GateCat's
         // work; same arithmetic and reductions); INK_NO_CATF=1 = GateCat (MEASURED 12-01: GateCat 25 ms a 4K pass)
         static const bool catf_on = !std::getenv("INK_NO_CATF") && !std::getenv("INK_NO_FUSE_GLUE");
-        const bool catf = catf_on && M >= 64 && v.has_message;
+        // INK_VCATF=1 (test): verify rows too -- their mixes then run on mix_t (the kernel that writes the gate inputs)
+        static const bool vcatf_on = std::getenv("INK_VCATF") && std::atoi(std::getenv("INK_VCATF")) == 1;
+        const bool catf = catf_on && v.has_message && (M >= 64 || (vcatf_on && verify_ && gsmv_ && M >= 2 && M <= 8));
         if (v.has_message) {
             const size_t off = size_t(i - c_.loop_start) * 2 * h;
             MixBatch mb{};
