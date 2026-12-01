@@ -134,6 +134,7 @@ struct InkNvEsArgs {
     int rows_tile = 256;
     bool pfa = false;
     bool t16 = false;   // set in ink_moe_nv_esimd (INK_NVES_T16)
+    bool nobar = false;   // set in ink_moe_nv_esimd (TIMING ONLY)
 };
 sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g);
 struct InkSmArgs {
@@ -2745,6 +2746,9 @@ void Engine::experts_prompt(const Layer& Ly, int M) {
             int* Td = troute_;
             const float *gua = Ly.gua, *gud = Ly.gud, *dna = Ly.dna, *dnd = Ly.dnd;
             const bool gnv = fg == 0, dnv = fd == 0;
+            // 512-row tiles (the ESIMD kernels' fast path, as the host plan's TH; INK_TILE_ROWS=256: 256)
+            static const int tile_env_d = std::getenv("INK_TILE_ROWS") ? std::atoi(std::getenv("INK_TILE_ROWS")) : 512;
+            const int TH = tile_env_d == 512 ? 512 : 256;
             q_.submit([&](sycl::handler& cgh) {
                 sycl::local_accessor<int, 1> cnt(sycl::range<1>(128), cgh), fill(sycl::range<1>(128), cgh);
                 cgh.parallel_for<InkRoutePlan>(sycl::nd_range<1>(1024, 1024), [=](sycl::nd_item<1> it) {
@@ -2767,7 +2771,7 @@ void Engine::experts_prompt(const Layer& Ly, int M) {
                                 tbl[128 + u] = gnv ? gua[e] / gud[0] : 1.f;
                                 tbl[256 + u] = dnv ? dna[e] / dnd[0] : 1.f;
                                 ui[3 * u] = e - we0; ui[3 * u + 1] = o; ui[3 * u + 2] = c;
-                                for (int mb = 0; mb * 256 < c; ++mb) { tl[2 * T] = u; tl[2 * T + 1] = mb; ++T; }
+                                for (int mb = 0; mb * TH < c; ++mb) { tl[2 * T] = u; tl[2 * T + 1] = mb; ++T; }
                                 ++u;
                             }
                             o += c;
@@ -2793,7 +2797,7 @@ void Engine::experts_prompt(const Layer& Ly, int M) {
                     *reinterpret_cast<sycl::vec<uint16_t, 8>*>(inb + t) = *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(nmb + size_t(g[p]) * h + ch);
                 });
             }
-            const int Tmax = std::min<int>(int(kTbl - 768) / 2, NP / 256 + (ue1 - ue0));   // sum over experts of ceil(count / 256)
+            const int Tmax = std::min<int>(int(kTbl - 768) / 2, NP / TH + (ue1 - ue0));   // sum over experts of ceil(count / TH)
             float* proj = xs_.projection;
             uint16_t* act = reinterpret_cast<uint16_t*>(xs_.activation);
             const int* tiles_d = reinterpret_cast<const int*>(tbl_d_) + 768;
@@ -2802,7 +2806,7 @@ void Engine::experts_prompt(const Layer& Ly, int M) {
             InkNvEsArgs ga{Ly.gu, Ly.gus, 2 * I, h, wen_ * 2 * I, inb_, proj, tiles_d, Tmax, ui_d, tbl_d_ + 128, nvlut_,
                            fuse_act_d ? act : nullptr, fuse_act_d ? gcap : 0.f, fuse_act_d ? ucap : 0.f, fg, Ly.tiled_experts};
             static const int dmode = std::getenv("INK_NVES_DMODE") ? std::atoi(std::getenv("INK_NVES_DMODE")) : 0;
-            ga.Tdev = troute_; ga.dmode = dmode;
+            ga.Tdev = troute_; ga.dmode = dmode; ga.rows_tile = TH;
             ink_moe_nv_esimd(q_, ga);
             if (!fuse_act_d) q_.parallel_for<InkActPD>(sycl::range<1>(size_t(NP) * I), [=](sycl::id<1> id) {
                 const size_t i = id[0];
@@ -2812,7 +2816,7 @@ void Engine::experts_prompt(const Layer& Ly, int M) {
                 act[i] = tobf((gcap * sycl::tanh(g / gcap)) * sig * (ucap * sycl::tanh(u / ucap)));
             });
             InkNvEsArgs da{Ly.dn, Ly.dns, h, I, wen_ * h, act, proj, tiles_d, Tmax, ui_d, tbl_d_ + 256, nvlut_, nullptr, 0.f, 0.f, fd, Ly.tiled_experts};
-            da.Tdev = troute_; da.dmode = dmode;
+            da.Tdev = troute_; da.dmode = dmode; da.rows_tile = TH;
             static const bool projb_on = !std::getenv("INK_PROJ_F32");
             da.outb = projb_on ? reinterpret_cast<uint16_t*>(proj) : nullptr; projb_ = projb_on;
             ink_moe_nv_esimd(q_, da);

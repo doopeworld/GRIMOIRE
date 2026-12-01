@@ -899,6 +899,7 @@ struct InkNvEsArgs {
                                  // 32-row halves share one decoded weight tile: half the decode work a row, same sums)
     bool pfa = false;            // prefetch the next 128-K step's A rows into L1 (INK_NVES_PFA, set in ink_moe_nv_esimd)
     bool t16 = false;            // ILV kernels: tiles of <= 128 rows run 16 rows a thread (INK_NVES_T16, set in ink_moe_nv_esimd)
+    bool nobar = false;          // TIMING ONLY (INK_NVES_NOBAR): no barrier between the ILV steps (wrong output)
 };
 // TN = n-threads a work-group (each 32 columns): a tile's A rows are read from L2 once per work-group, so a wider
 // work-group (TN 4: 128 columns, 32 threads) halves the A traffic of TN 2 (64 columns, 16 threads).
@@ -923,7 +924,9 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
             namespace xmx = sycl::ext::intel::esimd::xmx;
             using bfx = sycl::ext::oneapi::bfloat16;
             constexpr auto PFH = sycl::ext::oneapi::experimental::properties{es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>};
-            es::slm_init<1024 + (SPB ? 3 : 2) * STEP>();
+            // ILV bit 4: three decoded buffers and a split barrier (signal after the next step's last decode quarter)
+            constexpr bool SPL = (ILV & 16) != 0;
+            es::slm_init<1024 + ((SPB || SPL) ? 3 : 2) * STEP>();
             const int lid = int(it.get_local_id(0));
             const int grp = int(it.get_group(0));
             const int t = grp / nG, ng = grp % nG;
@@ -1124,7 +1127,7 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
             // q >> 1, code pairs (q & 1) 4 .. + 3; F 1 = dwords 2q, 2q + 1.  Words 64 q .. 64 q + 63 of the pair's image.
             auto decode_part = [&](int st, auto Qc) SYCL_ESIMD_FUNCTION {
                 constexpr int qp = decltype(Qc)::value;
-                const unsigned base = 1024u + unsigned(st & 1) * STEP;
+                const unsigned base = 1024u + unsigned(SPL ? st % 3 : st & 1) * STEP;
 #pragma unroll
                 for (int i = 0; i < NC; ++i) {
                     const int cidx = lid + i * TPW, mxc = cidx / CG, cg = cidx % CG;
@@ -1221,14 +1224,24 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
                                 }
                             }
                     };
+                    // SPL: after the step's last decode quarter (mx 3) the thread's writes are fenced and it signals
+                    auto sig = [&]() SYCL_ESIMD_FUNCTION {
+                        if constexpr (SPL && DEC && mx == 3) {
+                            namespace esx = sycl::ext::intel::experimental::esimd;
+                            es::fence<es::memory_kind::local>();
+                            esx::split_barrier<esx::split_barrier_action::signal>();
+                        }
+                    };
                     if (t16) {   // whole blocks per mode: the decode quarter shares a basic block with the DPAS
                         es::simd<bfx, 1024> av = es::load_2d<bfx, 16, 32, 2>(Ae, AW, AH, AW, kk, m0);
                         if constexpr (DEC) decode_part(s + 1, MXc);
+                        sig();
                         half(0, av, std::integral_constant<int, 2>{});
                     } else {
                         {
                             es::simd<bfx, 1024> av = es::load_2d<bfx, 16, 32, 2>(Ae, AW, AH, AW, kk, m0);
                             if constexpr (DEC) decode_part(s + 1, MXc);
+                            sig();
                             half(0, av, std::integral_constant<int, 4>{});
                         }
 #pragma unroll
@@ -1273,13 +1286,32 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
                     esx::split_barrier<esx::split_barrier_action::wait>();
                 }
             } else if constexpr ((ILV & 1) != 0) {   // the dispatcher picks it for the exact decode (DM 0) only
+                if constexpr (SPL) {
+                    // buffer (s + 1) % 3 is written in step s after every thread signalled step s - 1 (which followed its
+                    // DPAS of step s - 1, the buffer's last reader: (s + 1) % 3 == (s - 2) % 3); step s + 1's DPAS reads it
+                    // after the wait of step s (every thread signalled after its last write)
+                    namespace esx = sycl::ext::intel::experimental::esimd;
+                    for (int s = 0; s < nsteps; ++s) {
+                        const bool more = s + 1 < nsteps;
+                        if (active) {
+                            if (more) dpas_il(s, s % 3, std::true_type{});
+                            else dpas_il(s, s % 3, std::false_type{});
+                        } else if (more) {
+                            decode_all(s + 1);
+                            es::fence<es::memory_kind::local>();
+                            esx::split_barrier<esx::split_barrier_action::signal>();
+                        }
+                        if (s + 2 < nsteps) fetch(s + 2);
+                        if (more) esx::split_barrier<esx::split_barrier_action::wait>();
+                    }
+                } else
                 for (int s = 0; s < nsteps; ++s) {
                     if (active) {
                         if (s + 1 < nsteps) dpas_il(s, s & 1, std::true_type{});
                         else dpas_il(s, s & 1, std::false_type{});
                     } else if (s + 1 < nsteps) decode_all(s + 1);
                     if (s + 2 < nsteps) fetch(s + 2);
-                    es::barrier();
+                    if (!a.nobar) es::barrier();   // TIMING ONLY a.nobar (INK_NVES_NOBAR): wrong output
                 }
             } else {
                 for (int s = 0; s < nsteps; ++s) {
@@ -1360,6 +1392,8 @@ sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g0) {
     static const int dm_env = std::getenv("INK_NVES_DMODE") ? std::atoi(std::getenv("INK_NVES_DMODE")) : 0;
     static const bool t16_env = !(std::getenv("INK_NVES_T16") && std::atoi(std::getenv("INK_NVES_T16")) == 0);
     g.t16 = t16_env;
+    static const bool nobar_env = std::getenv("INK_NVES_NOBAR") != nullptr;
+    g.nobar = nobar_env;
     if (dm_env) g.dmode = dm_env;   // study only: 1 urakozz's rounding, 3 bit formula, 2 / 4 / 5 timing (wrong output)
     // INK_NVES_TN = n-threads a work-group, 2 (64 columns) or 4 (128 columns); Ne must split into 32 x TN columns
     static const int tn_env = std::getenv("INK_NVES_TN") ? std::atoi(std::getenv("INK_NVES_TN")) : 2;
@@ -1388,15 +1422,17 @@ sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g0) {
     // INK_NVES_IL: 1 decode interleaved into the DPAS blocks, 2 A prefetch a 32-K block ahead, 3 both (exact decode only)
     // MEASURED 12-01 one B70 4K: IL 1 905 -> 882 ms a pass; 2 and 3 slower (the A prefetch costs); 5 = 1 + the table-free
     // NVFP4 decode: 864 -> 847 (default)
-    static const int il_env = std::getenv("INK_NVES_IL") ? std::atoi(std::getenv("INK_NVES_IL")) : 5;
-    if (g.rows_tile == 512 && g.dmode == 0 && ((il_env >= 1 && il_env <= 3) || il_env == 5)) {
+    // 21 = 5 + three decoded buffers and a split barrier (signal after the next step's last decode quarter): MEASURED
+    // 12-01 one B70 4K 744.9 -> 735.3 ms (default); without any barrier (timing only, INK_NVES_NOBAR) 729
+    static const int il_env = std::getenv("INK_NVES_IL") ? std::atoi(std::getenv("INK_NVES_IL")) : 21;
+    if (g.rows_tile == 512 && g.dmode == 0 && ((il_env >= 1 && il_env <= 3) || il_env == 5 || il_env == 21)) {
 #define INK_IL_CASE(V)                                                                                                      \
         if (il_env == V) {                                                                                                  \
             if (g.tiled) return g.act ? ink_moe_nv_es_impl<0, 1, true, 2, 2, false, V>(q, g) : ink_moe_nv_es_impl<0, 0, true, 2, 2, false, V>(q, g); \
             if (g.fmt == 1) return g.act ? ink_moe_nv_es_impl<1, 1, false, 2, 2, false, V>(q, g) : ink_moe_nv_es_impl<1, 0, false, 2, 2, false, V>(q, g); \
             return g.act ? ink_moe_nv_es_impl<0, 1, false, 2, 2, false, V>(q, g) : ink_moe_nv_es_impl<0, 0, false, 2, 2, false, V>(q, g); \
         }
-        INK_IL_CASE(1) INK_IL_CASE(2) INK_IL_CASE(3) INK_IL_CASE(5)
+        INK_IL_CASE(1) INK_IL_CASE(2) INK_IL_CASE(3) INK_IL_CASE(5) INK_IL_CASE(21)
 #undef INK_IL_CASE
     }
     if (g.rows_tile == 512) {   // 512-row tiles: each thread 64 rows (two 32-row halves on one decoded weight tile)
