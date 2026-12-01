@@ -3563,7 +3563,9 @@ void Engine::run(int M) {
             // table columns read once for 16 rows); 0 = inside InkPost, one row a work-group (MEASURED 12-01: InkPost
             // 91 ms a 4K pass, ~1.9 ms a visit for ~0.4 ms of work)
             static const bool bias_t = !(std::getenv("INK_BIAS_T") && std::atoi(std::getenv("INK_BIAS_T")) == 0);
-            uint16_t* bsp = pb && !bias_t ? bias_ : nullptr;
+            // verify rows (2..31): the table inside InkPost (one launch fewer a visit; the same sums)
+            const bool use_bt = bias_t && M >= 32;
+            uint16_t* bsp = pb && !use_bt ? bias_ : nullptr;
             post_bias_done_ = pb;
             const uint16_t* tbl = Ly.table;
             const int Eb = Ly.E;
@@ -3887,7 +3889,7 @@ void Engine::run(int M) {
                     (isk ? kc : vc)[size_t(pos % cap) * K + ch] = tobf(z);
             });
             });
-            if (pb && bias_t) {
+            if (pb && use_bt) {
                 // bias[m][j][e] = bf(sum_r rel[m][j][r] * table[r][e]), r = 0..15 (InkPost's order and arithmetic)
                 const float* pAc = pA;
                 uint16_t* bo = bias_;
