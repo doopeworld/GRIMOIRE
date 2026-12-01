@@ -3898,30 +3898,31 @@ void Engine::run(int M) {
                             rl[t] = mm < M ? pAc[size_t(mm) * NAq + orq + j * 16 + t % 16] : 0.f;
                         }
                         sycl::group_barrier(it.get_group());
-                        for (int eb = d * 8; eb < Eb; eb += 128 * 8) {
-                            float tv[16][8];
+                        // 4 columns a thread a pass (16 x 4 table values in registers; 8 spilled ~19 registers)
+                        for (int eb = d * 4; eb < Eb; eb += 128 * 4) {
+                            float tv[16][4];
 #pragma unroll
                             for (int r = 0; r < 16; ++r) {
-                                const sycl::vec<uint16_t, 8> t8 = *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(tbl + size_t(r) * Eb + eb);
+                                const sycl::vec<uint16_t, 4> t4 = *reinterpret_cast<const sycl::vec<uint16_t, 4>*>(tbl + size_t(r) * Eb + eb);
 #pragma unroll
-                                for (int e = 0; e < 8; ++e) tv[r][e] = bfw(t8[e]);
+                                for (int e = 0; e < 4; ++e) tv[r][e] = bfw(t4[e]);
                             }
                             for (int mi = 0; mi < RBT; ++mi) {
                                 const int m = m0 + mi;
                                 if (m >= M) break;
-                                float b[8];
+                                float b[4];
 #pragma unroll
-                                for (int e = 0; e < 8; ++e) b[e] = 0.f;
+                                for (int e = 0; e < 4; ++e) b[e] = 0.f;
 #pragma unroll
                                 for (int r = 0; r < 16; ++r) {
                                     const float rv = rl[mi * 16 + r];
 #pragma unroll
-                                    for (int e = 0; e < 8; ++e) b[e] += rv * tv[r][e];
+                                    for (int e = 0; e < 4; ++e) b[e] += rv * tv[r][e];
                                 }
-                                sycl::vec<uint16_t, 8> o;   // distance-reversed (see InkAttnArgs::bias)
+                                sycl::vec<uint16_t, 4> o;   // distance-reversed (see InkAttnArgs::bias)
 #pragma unroll
-                                for (int e = 0; e < 8; ++e) o[7 - e] = tobf(b[e]);
-                                *reinterpret_cast<sycl::vec<uint16_t, 8>*>(bo + (size_t(m) * Hq + j) * Eb + (Eb - 8 - eb)) = o;
+                                for (int e = 0; e < 4; ++e) o[3 - e] = tobf(b[e]);
+                                *reinterpret_cast<sycl::vec<uint16_t, 4>*>(bo + (size_t(m) * Hq + j) * Eb + (Eb - 4 - eb)) = o;
                             }
                         }
                     });
