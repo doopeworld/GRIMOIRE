@@ -238,10 +238,12 @@ sycl::event ink_xexp(sycl::queue& q, const InkXArgs& g) {
 // Verify experts (M <= 8 rows a step) = GRIMOIRE's moe_mxfp4_esimd_small (src/gemm_fast.cpp) ported to NVFP4 / MXFP8:
 // a thread owns 32 weight rows (two 16-row halves) of one used expert and streams them once, decoding each 32-K block
 // into DPAS B tiles in registers (no SLM sharing, no barrier); the expert's rows of A (bf16, slot order, <= 8) come
-// from L1 with one 2-D load per 32 K.  Groups from InkGroup: gi[0] = used experts, gi[1 + u] = expert id,
-// gi[129 + u] .. gi[130 + u] = its slots.  EPI 1: softcapped SwiGLU -> bf16 act [slot][Ne/2]; EPI 2: bf(out) as fp32.
+// from L1 with one 2-D load per 32 K.  Groups from InkGroup: gi[0] = entries, gi[kGiE + u] = expert id,
+// gi[kGiS + u] .. gi[kGiS + u + 1] = its slots (<= 8; an expert with more spans several entries).  EPI 1: softcapped SwiGLU -> bf16 act [slot][Ne/2]; EPI 2: bf(out) as fp32.
 // ---------------------------------------------------------------------------------------------------------------
 namespace { template <int F, int EPI, int KS, int TNT, bool Tiled> class InkMoeSmE; }
+// expert table offsets: tools/inkling2_gpu.cpp (kGiE ...), keep equal
+constexpr int kGiE = 1, kGiS = 257, kGiR = 514, kGiP = 1026, kGiU = 1538;
 struct InkSmArgs {
     const uint8_t* pay; const uint8_t* scl; int Ne, K, rows_total;
     const uint16_t* A; int slots;
@@ -281,9 +283,9 @@ static sycl::event ink_moe_small_impl(sycl::queue& q, const InkSmArgs& g) {
             if (lut_needed && lid0 < 8) es::slm_block_store<uint32_t, 32>(lid0 * 128, es::block_load<uint32_t, 32>(a.lut + lid0 * 32));
             if (lut_needed) es::barrier();
             if (u >= a.gi[0]) return;
-            const int e = a.gi[1 + u];
+            const int e = a.gi[kGiE + u];
             if (a.own < 0 && (e < a.e0 || e >= a.e0 + a.en)) return;
-            const int el = a.own >= 0 ? e : e - a.e0, p0 = a.gi[129 + u], np = a.gi[130 + u] - p0;
+            const int el = a.own >= 0 ? e : e - a.e0, p0 = a.gi[kGiS + u], np = a.gi[kGiS + u + 1] - p0;
             const float o = F == 0 ? a.amax[e] / a.den[0] : 1.f;
             const int nb = ng * TNT + lid;
             const int rh0 = el * a.Ne + nb * 32, rh1 = rh0 + 16;
@@ -595,9 +597,6 @@ sycl::event ink_gate_blend_esimd(sycl::queue& q, const InkGBArgs& g) {
             // A: 8 rows x 64 (rows >= M read as 0 by the 2-D load), BF16-rounded
             const float* lw = a.low + size_t(jb) * a.ldlow;
             const unsigned LW = 64u * 4 - 1, LH = unsigned(a.M) - 1;
-            es::simd<bfx, 128> av[4];
-#pragma unroll
-            for (int kc = 0; kc < 4; ++kc) av[kc] = es::simd<bfx, 128>(es::load_2d<float, 16, 8>(lw, LW, LH, LW, kc * 16, 0));
             // B: weight rows n0 .. n0 + 31, K = 64: transposed u32 tiles [8 K-pairs][16 rows] per 16 K
             const uint32_t* g32 = reinterpret_cast<const uint32_t*>(gw);
             const uint32_t* f32 = reinterpret_cast<const uint32_t*>(fw);
@@ -611,6 +610,11 @@ sycl::event ink_gate_blend_esimd(sycl::queue& q, const InkGBArgs& g) {
                     bf[hh][kc] = es::load_2d<uint32_t, 8, 16, 1, true, false>(f32, BW, BH, BW, kc * 8, n0 + 16 * hh);
                 }
             const unsigned PWd = unsigned(a.h) * 4 - 1, PHd = unsigned(a.M) - 1;
+            // rows in blocks of 8 (verify rows of several users: up to 64); the weight tiles above serve every block
+            for (int rb = 0; rb * 8 < a.M; ++rb) {
+            es::simd<bfx, 128> av[4];
+#pragma unroll
+            for (int kc = 0; kc < 4; ++kc) av[kc] = es::simd<bfx, 128>(es::load_2d<float, 16, 8>(lw, LW, LH, LW, kc * 16, rb * 8));
 #pragma unroll
             for (int hh = 0; hh < 2; ++hh) {
                 es::simd<float, 128> G = 0.0f, F = 0.0f;
@@ -622,8 +626,8 @@ sycl::event ink_gate_blend_esimd(sycl::queue& q, const InkGBArgs& g) {
                 const float* cp = a.pool + size_t(cur) * a.RS;
                 const float* mp = a.pool + size_t(msg) * a.RS;
                 float* op = a.pool + size_t(out) * a.RS;
-                es::simd<float, 128> cv = es::load_2d<float, 16, 8>(cp, PWd, PHd, PWd, n0 + 16 * hh, 0);
-                es::simd<float, 128> mv = es::load_2d<float, 16, 8>(mp, PWd, PHd, PWd, n0 + 16 * hh, 0);
+                es::simd<float, 128> cv = es::load_2d<float, 16, 8>(cp, PWd, PHd, PWd, n0 + 16 * hh, rb * 8);
+                es::simd<float, 128> mv = es::load_2d<float, 16, 8>(mp, PWd, PHd, PWd, n0 + 16 * hh, rb * 8);
                 auto th = [](es::simd<float, 128> x) SYCL_ESIMD_FUNCTION {
                     const es::simd<float, 128> t = es::exp2(es::abs(x) * (-2.0f * 1.4426950408889634f));
                     es::simd<float, 128> r = (1.0f - t) / (1.0f + t);
@@ -631,7 +635,8 @@ sycl::event ink_gate_blend_esimd(sycl::queue& q, const InkGBArgs& g) {
                     return r;
                 };
                 const es::simd<float, 128> o = (1.0f - th(F)) * cv + th(G) * mv;
-                es::store_2d<float, 16, 8>(op, PWd, PHd, PWd, n0 + 16 * hh, 0, o);
+                es::store_2d<float, 16, 8>(op, PWd, PHd, PWd, n0 + 16 * hh, rb * 8, o);
+            }
             }
         });
     });

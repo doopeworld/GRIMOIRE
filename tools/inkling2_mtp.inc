@@ -125,80 +125,39 @@ void Engine::experts_small(const Layer& Ly, int M) {
                 const int st = sycl::exclusive_scan_over_group(g, c, sycl::plus<int>());
                 const int nd = sycl::reduce_over_group(g, used, sycl::plus<int>());
                 start[e] = st; ord[e] = u;
-                if (used) { gi[1 + u] = e; gi[129 + u] = st; }
-                if (e == 0) { gi[0] = nd; gi[129 + nd] = NT; }
+                if (used) { gi[kGiE + u] = e; gi[kGiS + u] = st; }   // <= 8 rows: one entry an expert
+                if (e == 0) { gi[0] = nd; gi[kGiS + nd] = NT; }
                 sycl::group_barrier(g);
                 if (e < NT) {
                     const int ex = sl[e];
                     int before = 0;
                     for (int t = 0; t < e; ++t) before += sl[t] == ex;
                     const int qq = start[ex] + before;
-                    gi[258 + qq] = e / TK;
-                    gi[386 + e] = qq;
-                    gi[514 + qq] = ord[ex];
+                    gi[kGiR + qq] = e / TK;
+                    gi[kGiP + e] = qq;
+                    gi[kGiU + qq] = ord[ex];
                 }
             });
         });
     } else
     if (topk_grouped_) {
         topk_grouped_ = false;   // InkTopk built the tables (its last row's work-group)
-    } else if (old_group || E > 128 || M * TK > 128) {
-    q_.single_task<InkGroup>([=]() {
-        int cnt[128], slot[128], cur[128];
-        for (int e = 0; e < E; ++e) cnt[e] = 0;
-        for (int t = 0; t < M * TK; ++t) cnt[sel[t]]++;
-        int nd = 0, acc = 0;
-        for (int e = 0; e < E; ++e)
-            if (cnt[e]) { gi[1 + nd] = e; gi[129 + nd] = acc; cur[nd] = acc; slot[e] = nd; acc += cnt[e]; ++nd; }
-        gi[129 + nd] = acc;
-        gi[0] = nd;
-        for (int m = 0; m < M; ++m)
-            for (int s = 0; s < TK; ++s) {
-                const int u = slot[sel[m * TK + s]];
-                const int q = cur[u]++;
-                gi[258 + q] = m;
-                gi[386 + m * TK + s] = q;
-                gi[514 + q] = u;
-            }
-    });
     } else {
-    // the same tables from one 128-thread work-group: counts, used-expert list and slot starts by group scans, each
-    // (row, choice) its slot = start + earlier (row, choice) pairs on the same expert (the single_task's order)
+    if (old_group || E > 128 || M * TK > 512) throw std::runtime_error("experts_small: <= 128 experts and <= 512 (row, choice) pairs");
+    // the tables from one 128-thread work-group (ink_group_tables: slots by expert, 8-slot entries)
     const int NT = M * TK;
     q_.submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<int, 1> cnt(sycl::range<1>(128), cgh), start(sycl::range<1>(128), cgh), ord(sycl::range<1>(128), cgh), sl(sycl::range<1>(128), cgh);
+        sycl::local_accessor<int, 1> start(sycl::range<1>(128), cgh), ord(sycl::range<1>(128), cgh), sl(sycl::range<1>(512), cgh);
         cgh.parallel_for<InkGroupP>(sycl::nd_range<1>(128, 128), [=](sycl::nd_item<1> it) {
-            auto g = it.get_group();
-            const int e = int(it.get_local_id(0));
-            cnt[e] = 0;
-            if (e < NT) sl[e] = sel[e];
-            sycl::group_barrier(g);
-            int c = 0;
-            if (e < E) for (int t = 0; t < NT; ++t) c += sl[t] == e;
-            const int used = c > 0 ? 1 : 0;
-            const int u = sycl::exclusive_scan_over_group(g, used, sycl::plus<int>());
-            const int st = sycl::exclusive_scan_over_group(g, c, sycl::plus<int>());
-            const int nd = sycl::reduce_over_group(g, used, sycl::plus<int>());
-            cnt[e] = c; start[e] = st; ord[e] = u;
-            if (used) { gi[1 + u] = e; gi[129 + u] = st; }
-            if (e == 0) { gi[0] = nd; gi[129 + nd] = NT; }
-            sycl::group_barrier(g);
-            if (e < NT) {
-                const int ex = sl[e];
-                int before = 0;
-                for (int t = 0; t < e; ++t) before += sl[t] == ex;
-                const int q = start[ex] + before;
-                gi[258 + q] = e / TK;
-                gi[386 + e] = q;
-                gi[514 + q] = ord[ex];
-            }
+            ink_group_tables(it, sel, gi, NT, TK, E, sl.get_multi_ptr<sycl::access::decorated::no>().get(),
+                             start.get_multi_ptr<sycl::access::decorated::no>().get(), ord.get_multi_ptr<sycl::access::decorated::no>().get());
         });
     });
     }
     float* act = actS_;
     float* dbuf = dbufS_;
     const float* xbase = row(NM);
-    const int U = std::min(E, M * TK);
+    const int U = std::min(256, M * TK);   // entries (an expert with more than 8 slots spans several)
     constexpr int R = 2, SGS = 8;
     static const bool smes = !std::getenv("INK_NO_SMES");   // GRIMOIRE moe_mxfp4_esimd_small design, NVFP4 / MXFP8 port
     const bool es_ok = smes && h % 128 == 0 && I % 128 == 0 && (2 * I) % 256 == 0 && h % 256 == 0;
@@ -209,7 +168,7 @@ void Engine::experts_small(const Layer& Ly, int M) {
         const bool xperm = sm_perm && Ly.fgu == PackedFormat::NVFP4;
         q_.parallel_for<InkGatherS>(sycl::range<1>(size_t(slots) * (h / 8)), [=](sycl::id<1> id) {
             const size_t t = id[0], qd = t / (h / 8), c = (t % (h / 8)) * 8;
-            const float* src = xbase + size_t(gi[258 + qd]) * h + c;
+            const float* src = xbase + size_t(gi[kGiR + qd]) * h + c;
             sycl::vec<sycl::half, 8> o;   // bf16 values, exact in fp16; NVFP4 layers: K order 0 4 1 5 2 6 3 7 in each 8
 #pragma unroll
             for (int e = 0; e < 8; ++e) o[e] = sycl::half(src[xperm ? ((e & 1) ? 4 + (e >> 1) : (e >> 1)) : e]);
@@ -259,7 +218,7 @@ void Engine::experts_small(const Layer& Ly, int M) {
                 auto sg = it.get_sub_group();
                 const int lane = int(sg.get_local_linear_id());
                 const int i0 = (int(it.get_group(0)) % wpb) * R * SGS + int(sg.get_group_linear_id()) * R;
-                const int e = gi[1 + u], p0 = gi[129 + u], np = gi[130 + u] - p0;
+                const int e = gi[kGiE + u], p0 = gi[kGiS + u], np = gi[kGiS + u + 1] - p0;
                 if (e < e0 || e >= e0 + en) return;
                 const int el = e - e0;
                 const float outer = NV ? amax[e] / den[0] : 1.f;
@@ -293,7 +252,7 @@ void Engine::experts_small(const Layer& Ly, int M) {
                     for (int q = 0; q < 8; ++q) {
                         if (q >= np) break;
                         float xr[16];
-                        load_x(xbase + size_t(gi[258 + p0 + q]) * h + size_t(blk) * 16, xr, 16);
+                        load_x(xbase + size_t(gi[kGiR + p0 + q]) * h + size_t(blk) * 16, xr, 16);
 #pragma unroll
                         for (int r = 0; r < R; ++r) {
                             if (NV) {
@@ -345,7 +304,7 @@ void Engine::experts_small(const Layer& Ly, int M) {
                 auto sg = it.get_sub_group();
                 const int lane = int(sg.get_local_linear_id());
                 const int j0 = (int(it.get_group(0)) % wpb) * R * SGS + int(sg.get_group_linear_id()) * R;
-                const int e = gi[1 + u], p0 = gi[129 + u], np = gi[130 + u] - p0;
+                const int e = gi[kGiE + u], p0 = gi[kGiS + u], np = gi[kGiS + u + 1] - p0;
                 if (e < e0 || e >= e0 + en) return;
                 const int el = e - e0;
                 const float outer = NV ? amax[e] / den[0] : 1.f;
@@ -404,8 +363,8 @@ void Engine::experts_small(const Layer& Ly, int M) {
             float acc = 0.f;
             for (int s = 0; s < TK; ++s) {
                 const int e = sel[m * TK + s];
-                const int q = gi[386 + m * TK + s];
-                if (own >= 0 ? (gi[514 + q] & 1) == own : (e >= e0 && e < e0 + en)) acc += w[m * TK + s] * dbuf[size_t(q) * h + ch];
+                const int q = gi[kGiP + m * TK + s];
+                if (own >= 0 ? (gi[kGiU + q] & 1) == own : (e >= e0 && e < e0 + en)) acc += w[m * TK + s] * dbuf[size_t(q) * h + ch];
             }
             yb[t] = tp ? acc : bfr(acc);
         });

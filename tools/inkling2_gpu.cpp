@@ -150,6 +150,40 @@ struct InkNvEsArgs {
     bool nobar = false;   // set in ink_moe_nv_esimd (TIMING ONLY)
 };
 sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g);
+// Expert tables (g_info_, several users: up to 512 (row, choice) pairs): [0] entries, [kGiE + u] expert of entry u,
+// [kGiS + u] its first slot (kGiS + entries = all slots), [kGiR + q] row of slot q, [kGiP + pair] slot of a (row, choice)
+// pair, [kGiU + q] entry of slot q.  Slots by expert in ascending order; an expert with more than 8 slots spans
+// consecutive 8-slot entries (the small expert kernel takes <= 8 rows an entry).  Keep tools/inkling2_xexp.cpp equal.
+constexpr int kGiE = 1, kGiS = 257, kGiR = 514, kGiP = 1026, kGiU = 1538, kGiN = 2050;
+// the tables from one 128-work-item group (work-item = expert, E <= 128), NT <= 512 pairs; sl / start / ord: local
+// memory of 512 / 128 / 128 ints.  At most 8 pairs an expert (<= 8 rows) gives the previous one-entry-an-expert tables.
+static inline void ink_group_tables(const sycl::nd_item<1>& it, const int* selg, int* gi, int NT, int TK, int E,
+                                    int* sl, int* start, int* ord) {
+    auto g = it.get_group();
+    const int e = int(it.get_local_id(0));
+    for (int t = e; t < NT; t += 128) sl[t] = selg[t];
+    sycl::group_barrier(g);
+    int c = 0;
+    if (e < E) for (int t = 0; t < NT; ++t) c += sl[t] == e;
+    const int ne = (c + 7) / 8;
+    const int u = sycl::exclusive_scan_over_group(g, ne, sycl::plus<int>());
+    const int st = sycl::exclusive_scan_over_group(g, c, sycl::plus<int>());
+    const int nd = sycl::reduce_over_group(g, ne, sycl::plus<int>());
+    start[e] = st; ord[e] = u;
+    for (int k = 0; k < ne; ++k) { gi[kGiE + u + k] = e; gi[kGiS + u + k] = st + 8 * k; }
+    if (e == 0) { gi[0] = nd; gi[kGiS + nd] = NT; }
+    sycl::group_barrier(g);
+    for (int t = e; t < NT; t += 128) {
+        const int ex = sl[t];
+        int before = 0;
+        for (int t2 = 0; t2 < t; ++t2) before += sl[t2] == ex;
+        const int qq = start[ex] + before;
+        gi[kGiR + qq] = t / TK;
+        gi[kGiP + t] = qq;
+        gi[kGiU + qq] = ord[ex] + before / 8;
+    }
+}
+
 struct InkSmArgs {
     const uint8_t* pay; const uint8_t* scl; int Ne, K, rows_total;
     const uint16_t* A; int slots;
@@ -1459,14 +1493,14 @@ void Engine::load_rest() {
     tok_ = dev_.zeros<int>(std::max<size_t>(mm, 8)); next_ = dev_.zeros<int>(kMaxRows); pos_d_ = dev_.zeros<int>(1);
     vbuf_ = dev_.zeros<float>(S_.size() * 4 * size_t(kMaxRows) * size_t(h_));
     blk_ = dev_.zeros<int>(128);
-    actS_ = dev_.zeros<float>(128 * size_t(c_.inter)); dbufS_ = dev_.zeros<float>(128 * size_t(h_));
-    xgS_ = dev_.zeros<uint16_t>(128 * size_t(h_)); actSb_ = dev_.zeros<uint16_t>(128 * size_t(c_.inter));
+    actS_ = dev_.zeros<float>(512 * size_t(c_.inter)); dbufS_ = dev_.zeros<float>(512 * size_t(h_));   // 64 rows x top-8 slots
+    xgS_ = dev_.zeros<uint16_t>(512 * size_t(h_)); actSb_ = dev_.zeros<uint16_t>(512 * size_t(c_.inter));
     logitsM_ = dev_.zeros<float>(8 * size_t(c_.output_vocab));
     if (i8v_) logitsR_ = dev_.zeros<float>(size_t(kMaxRows) * vrows_);
     if (i8v_) { int mx = 0; for (const auto& Ly : L_) mx = std::max(mx, Ly.NA + Ly.NB + Ly.NC); projAll_ = dev_.zeros<float>(size_t(kMaxRows) * mx); }
     amxm_v_ = dev_.zeros<float>(size_t(kMaxRows) * 64); amxm_i_ = dev_.zeros<int>(size_t(kMaxRows) * 64);
     tkv_ = dev_.zeros<float>(8 * KC); tki_ = dev_.zeros<int>(8 * KC); tkpv_ = dev_.zeros<float>(size_t(8) * 64 * KC); tkpi_ = dev_.zeros<int>(size_t(8) * 64 * KC);
-    g_info_ = dev_.zeros<int>(1024);
+    g_info_ = dev_.zeros<int>(4096);
     grpcnt_ = dev_.zeros<int>(16);
     {
         std::vector<SlotPtrs> sp(S_.size());
@@ -2046,7 +2080,8 @@ void Engine::mix(const MixBatch& b, int M, int m0) {
     static const bool verify_reg_mix = std::getenv("INK_MIX_REGV") != nullptr;   // 2..8 rows on the register (one-pass) kernel
     bool has_cat = false;   // the gate inputs (J.cat) are written by mix_t only
     for (int jx = 0; jx < b.count; ++jx) if (b.j[jx].cat[0]) has_cat = true;
-    if (M * b.count < 64 && !(verify_reg_mix && M >= 2) && !has_cat) { mix_small(b, M, m0); return; }
+    // verify rows of several users (up to 64): the 1024-thread kernel too (a work-group a (job, row): the same sums)
+    if ((M * b.count < 64 || (verify_ && M <= kMaxRows)) && !(verify_reg_mix && M >= 2) && !has_cat) { mix_small(b, M, m0); return; }
     static const bool r5 = !(std::getenv("INK_MIX5") && std::atoi(std::getenv("INK_MIX5")) == 0);
     int nmax = 0;
     for (int jx = 0; jx < b.count; ++jx) nmax = std::max(nmax, b.j[jx].n);
@@ -2479,7 +2514,7 @@ void Engine::gates(const GateBatch& b, const Layer& Ly, const int* ctrl, int M, 
     // verify rows, two or three jobs: their GEMVs in one launch (each job the single launch's plan): INK_GATEJ=0 off
     static const bool gatej = !(std::getenv("INK_GATEJ") && std::atoi(std::getenv("INK_GATEJ")) == 0);
     bool jobs_done = false;
-    if (gatej && gsmv_ && M >= 2 && M <= 8 && b.count >= 2 && b.count <= 3) {
+    if (gatej && gsmv_ && M >= 2 && ((M <= 8 && b.count >= 2) || (verify_ && M > 8 && M <= kMaxRows)) && b.count <= 3) {
         InkBJobs ja{};
         bool ok = true;
         for (int j = 0; j < b.count && ok; ++j) {
@@ -2487,7 +2522,7 @@ void Engine::gates(const GateBatch& b, const Layer& Ly, const int* ctrl, int M, 
             w.fmt = b70::Fmt::BF16; w.N = rank; w.K = 2 * h; w.payload = reinterpret_cast<const uint8_t*>(Ly.cdown[ctrl[j]]);
             w.row_bytes = int64_t(2 * h) * 2;
             ja.W[j] = Ly.cdown[ctrl[j]]; ja.X[j] = xcatb + size_t(j) * MM * 2 * h; ja.Y[j] = low + size_t(j) * MM * rank;
-            ok = b70::bf16_smallm_ok(w, M, ja.X[j], ja.Y[j]);
+            ok = b70::bf16_smallm_ok(w, 1, ja.X[j], ja.Y[j]);   // format / alignment (its row limit is 16; the jobs kernel takes 64)
         }
         if (ok) {
             ja.njobs = b.count; ja.N = rank; ja.K = 2 * h; ja.M = M; ja.row_bytes = int64_t(2 * h) * 2;
@@ -2504,7 +2539,7 @@ void Engine::gates(const GateBatch& b, const Layer& Ly, const int* ctrl, int M, 
         }
         else dense(Ly.cdown[ctrl[j]], rank, 2 * h, xcat + size_t(j) * MM * 2 * h, 2 * h, xcatb + size_t(j) * MM * 2 * h, low + size_t(j) * MM * rank, rank, M, true);
     }
-    if (M >= 32) {
+    if (M >= 32 && !verify_) {   // prompt rows (verify rows of several users keep the small-row kernels)
         // prompt rows: gain / forget as two GEMMs over the BF16-rounded low rows (K = rank), then an elementwise blend
         if (!gate_g_) { gate_g_ = dev_.alloc<float>(size_t(MM) * h); gate_f_ = dev_.alloc<float>(size_t(MM) * h); lowb_ = dev_.alloc<uint16_t>(size_t(MM) * rank); }
         float *G = gate_g_, *F = gate_f_;
@@ -2575,7 +2610,7 @@ void Engine::gates(const GateBatch& b, const Layer& Ly, const int* ctrl, int M, 
     }
     static const bool blend2 = !std::getenv("INK_OLD_BLEND");
     static const bool blende = !std::getenv("INK_NO_BLENDE");   // ESIMD DPAS gate blend (GRIMOIRE small-M pattern)
-    if (blend2 && blende && rank == 64 && M >= 2 && M <= 8 && h % 32 == 0 && (RS * 4) % 64 == 0) {
+    if (blend2 && blende && rank == 64 && M >= 2 && (M <= 8 || (verify_ && M <= kMaxRows)) && h % 32 == 0 && (RS * 4) % 64 == 0) {
         InkGBArgs ga{};
         ga.low = low; ga.ldlow = int(size_t(MM) * rank);
         for (int j = 0; j < b.count; ++j) { ga.gain[j] = b.j[j].gain; ga.forget[j] = b.j[j].forget; ga.cur[j] = b.j[j].cur; ga.msg[j] = b.j[j].msg; ga.out[j] = b.j[j].out; }
@@ -3642,7 +3677,7 @@ void Engine::run(int M) {
         static const bool catf_on = !std::getenv("INK_NO_CATF") && !std::getenv("INK_NO_FUSE_GLUE");
         // INK_VCATF=1 (test): verify rows too -- their mixes then run on mix_t (the kernel that writes the gate inputs)
         static const bool vcatf_on = std::getenv("INK_VCATF") && std::atoi(std::getenv("INK_VCATF")) == 1;
-        const bool catf = catf_on && v.has_message && (M >= 64 || (vcatf_on && verify_ && gsmv_ && M >= 2 && M <= 8));
+        const bool catf = catf_on && v.has_message && ((M >= 64 && !verify_) || (vcatf_on && verify_ && gsmv_ && M >= 2 && M <= 8));
         if (v.has_message) {
             const size_t off = size_t(i - c_.loop_start) * 2 * h;
             MixBatch mb{};
@@ -3657,7 +3692,7 @@ void Engine::run(int M) {
         int in[3] = {HID, HID, HID};
         static const bool fuse_glue = !std::getenv("INK_NO_FUSE_GLUE");   // prompt rows: glue chains in one kernel each
         static const int tapmode_a = std::getenv("INK_TAPMODE") ? std::atoi(std::getenv("INK_TAPMODE")) : 0;
-        const bool fuse_a = fuse_glue && M >= 32 && i && !v.has_message && !(taps_on && tapmode_a == 2);
+        const bool fuse_a = fuse_glue && M >= 32 && !verify_ && i && !v.has_message && !(taps_on && tapmode_a == 2);
         bool normed = false;
         if (fuse_a) {
             const int nin = v.sliding ? 1 : 3;
@@ -3692,7 +3727,7 @@ void Engine::run(int M) {
             int ctrl[3] = {0, 1, 2};
             for (int j = 0; j < 3; ++j) gb.j[j] = GateJob{in[j], M0 + j, G0 + j, Ly.cgain[j], Ly.cforget[j]};
             gb.count = 3;
-            const bool fuse_g = fuse_glue && M >= 32;
+            const bool fuse_g = fuse_glue && M >= 32 && !verify_;
             const uint16_t* gw[3] = {Ly.nq, Ly.nk, Ly.nv};
             uint16_t* go[3] = {nb_, nb_ + size_t(MM) * h, nb_ + 2 * size_t(MM) * h};
             gates(gb, Ly, ctrl, M, fuse_g ? gw : nullptr, fuse_g ? go : nullptr, catf);
@@ -3816,7 +3851,7 @@ void Engine::run(int M) {
             // 91 ms a 4K pass, ~1.9 ms a visit for ~0.4 ms of work)
             static const bool bias_t = !(std::getenv("INK_BIAS_T") && std::atoi(std::getenv("INK_BIAS_T")) == 0);
             // verify rows (2..31): the table inside InkPost (one launch fewer a visit; the same sums)
-            const bool use_bt = bias_t && M >= 32;
+            const bool use_bt = bias_t && M >= 32 && !verify_;
             uint16_t* bsp = pb && !use_bt ? bias_ : nullptr;
             post_bias_done_ = pb;
             const uint16_t* tbl = Ly.table;
@@ -4751,7 +4786,7 @@ void Engine::run(int M) {
             int ctrl[1] = {3};
             gb.j[0] = GateJob{XM, M3, GM, Ly.cgain[3], Ly.cforget[3]};
             gb.count = 1;
-            const bool fuse_g = fuse_glue && M >= 32;
+            const bool fuse_g = fuse_glue && M >= 32 && !verify_;
             const uint16_t* gw[1] = {Ly.nm};
             uint16_t* go[1] = {nmb_};
             gates(gb, Ly, ctrl, M, fuse_g ? gw : nullptr, fuse_g ? go : nullptr);
@@ -4896,6 +4931,16 @@ void Engine::run(int M) {
             });
         } else if (M == 1) gemvt<1>(Ly.WrT, c_.experts, h, 32, row(NM), rlog_, c_.experts, nullptr, nullptr, c_.experts, nullptr, nullptr);
         else if (M <= 8 && gsmv_ && gsm_dense(Ly.Wr, c_.experts, h, nmb_, rlog_, M)) {}
+        else if (verify_ && M <= kMaxRows && gsmv_ && [&] {
+                InkBJobs ja{};
+                ja.W[0] = ja.W[1] = ja.W[2] = Ly.Wr; ja.X[0] = ja.X[1] = ja.X[2] = nmb_; ja.Y[0] = ja.Y[1] = ja.Y[2] = rlog_;
+                ja.njobs = 1; ja.N = c_.experts; ja.K = h; ja.M = M; ja.row_bytes = int64_t(h) * 2;
+                b70::QuantWeight w;
+                w.fmt = b70::Fmt::BF16; w.N = c_.experts; w.K = h; w.payload = reinterpret_cast<const uint8_t*>(Ly.Wr); w.row_bytes = int64_t(h) * 2;
+                if (!b70::bf16_smallm_ok(w, 1, nmb_, rlog_)) return false;
+                ink_bf16_smallm_jobs(q_, ja);
+                return true;
+            }()) {}
         else if (M <= 8) gemvtm<1>(Ly.WrT, c_.experts, h, 32, M, row(NM), row(NM), row(NM), h, rlog_, c_.experts, c_.experts, nullptr, 0, c_.experts, nullptr, 0, c_.experts);
         else dense(Ly.Wr, c_.experts, h, row(NM), h, nmb_, rlog_, c_.experts, M, false);
         {
@@ -4916,11 +4961,11 @@ void Engine::run(int M) {
                 // the rows' selections, after a device-scope counter): one launch fewer.  INK_TOPK_GRP=0 = InkGroupP
                 static const bool tgrp_on = !(std::getenv("INK_TOPK_GRP") && std::atoi(std::getenv("INK_TOPK_GRP")) == 0);
                 static const bool old_group0 = std::getenv("INK_OLD_GROUP") != nullptr;
-                const bool tgrp = tgrp_on && !old_group0 && M >= 2 && M <= 8 && En == 128 && M * TK <= 128 && grpcnt_;
+                const bool tgrp = tgrp_on && !old_group0 && M >= 2 && M <= vmax && En == 128 && M * TK <= 512 && grpcnt_;
                 topk_grouped_ = tgrp;
                 int* gi = g_info_;
                 int* gcnt = grpcnt_;
-                sycl::local_accessor<int, 1> gstart(sycl::range<1>(128), cgh), gord(sycl::range<1>(128), cgh), gsl(sycl::range<1>(128), cgh), glast(sycl::range<1>(1), cgh);
+                sycl::local_accessor<int, 1> gstart(sycl::range<1>(128), cgh), gord(sycl::range<1>(128), cgh), gsl(sycl::range<1>(512), cgh), glast(sycl::range<1>(1), cgh);
                 cgh.parallel_for<InkTopk>(sycl::nd_range<1>(size_t(M) * 128, 128), [=](sycl::nd_item<1> it) {
                     const int m = int(it.get_group(0)), e = int(it.get_local_id(0));
                     auto g = it.get_group();
@@ -4953,30 +4998,11 @@ void Engine::run(int M) {
                     sycl::group_barrier(g);
                     if (!glast[0]) return;
                     sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
-                    // InkGroupP (tools/inkling2_mtp.inc), the same code: counts, used-expert list and slot starts by group
-                    // scans, each (row, choice) its slot = start + earlier pairs on the same expert
-                    const int NT = M * TK;
-                    if (e < NT) gsl[e] = sel[e];
-                    sycl::group_barrier(g);
-                    int c = 0;
-                    for (int t = 0; t < NT; ++t) c += gsl[t] == e;
-                    const int used = c > 0 ? 1 : 0;
-                    const int u = sycl::exclusive_scan_over_group(g, used, sycl::plus<int>());
-                    const int st = sycl::exclusive_scan_over_group(g, c, sycl::plus<int>());
-                    const int nd = sycl::reduce_over_group(g, used, sycl::plus<int>());
-                    gstart[e] = st; gord[e] = u;
-                    if (used) { gi[1 + u] = e; gi[129 + u] = st; }
-                    if (e == 0) { gi[0] = nd; gi[129 + nd] = NT; }
-                    sycl::group_barrier(g);
-                    if (e < NT) {
-                        const int ex = gsl[e];
-                        int before = 0;
-                        for (int t = 0; t < e; ++t) before += gsl[t] == ex;
-                        const int qq = gstart[ex] + before;
-                        gi[258 + qq] = e / TK;
-                        gi[386 + e] = qq;
-                        gi[514 + qq] = gord[ex];
-                    }
+                    // the expert tables (ink_group_tables: InkGroupP's code, up to 512 pairs)
+                    ink_group_tables(it, sel, gi, M * TK, TK, En,
+                                     gsl.get_multi_ptr<sycl::access::decorated::no>().get(),
+                                     gstart.get_multi_ptr<sycl::access::decorated::no>().get(),
+                                     gord.get_multi_ptr<sycl::access::decorated::no>().get());
                 });
             });
         }
@@ -4986,7 +5012,7 @@ void Engine::run(int M) {
         static const int ag_moe_min = std::getenv("INK_AG_MOE_MIN") ? std::atoi(std::getenv("INK_AG_MOE_MIN")) : 384;
         const bool ag_moe = W > 1 && M > 8 && M >= ag_moe_min && tp_ag_ && rep_;
         if (M == 1) experts_decode(Ly);
-        else if (M <= 8) experts_small(Ly, M);
+        else if (M <= vmax) experts_small(Ly, M);   // verify rows of several users: up to 64
         else {
             if (ag_moe) { xrow_ = true; xr0_ = rank_ == 0 ? 0 : M / 2; xr1_ = rank_ == 0 ? M / 2 : M; }
             experts_prompt(Ly, M);

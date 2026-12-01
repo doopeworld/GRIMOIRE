@@ -1499,30 +1499,25 @@ sycl::event ink_seg_wait(sycl::queue& q, const uint32_t* flag, const uint32_t* e
 // its own input and output -- a 16-row tile never crosses a segment, and the caller checks the single launches' plan
 // (< 1024 tiles, K < 12288) so KS / kc are theirs.
 // ---------------------------------------------------------------------------------------------------------------
-namespace { class InkBf16Jobs; template <int RBN> class InkI8SegK; }
-sycl::event ink_bf16_smallm_jobs(sycl::queue& q, const InkBJobs& a) {
+namespace { template <int RBN> class InkBf16Jobs; template <int RBN> class InkI8SegK; }
+template <int RBN>
+static sycl::event ink_bf16_jobs_impl(sycl::queue& q, const InkBJobs& a, int KS, int kc, int TPT) {
     constexpr int CT = 16;
+    constexpr int TMAX = RBN <= 2 ? 32 : 16;   // threads a work-group the reduction's local memory holds
     const int N = a.N, K = a.K, M = a.M;
     const int tiles = N / CT;
-    int KS = 1;
-    while (KS < 16 && tiles * KS < 4096 && K / (KS * 2) >= 64) KS *= 2;
-    int kc = (K + KS - 1) / KS;
-    kc = (kc + 31) / 32 * 32;
-    KS = (K + kc - 1) / kc;
-    int TPT = 1;
-    while (TPT * KS < 8 && TPT * 2 * KS <= 32) TPT *= 2;
     const int groups = (tiles + TPT - 1) / TPT;
     const unsigned PW = unsigned(K) * 2 - 1, PH = unsigned(N) - 1, PP = unsigned(a.row_bytes) - 1;
     const unsigned XW = unsigned(K) * 2 - 1, XH = unsigned(M) - 1;
     const unsigned YW = unsigned(N) * 4 - 1;
     const InkBJobs A = a;
     return q.submit([&](sycl::handler& h) {
-        h.parallel_for<InkBf16Jobs>(sycl::nd_range<1>(size_t(groups) * A.njobs * TPT * KS, size_t(TPT) * KS),
-                                    [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        h.parallel_for<InkBf16Jobs<RBN>>(sycl::nd_range<1>(size_t(groups) * A.njobs * TPT * KS, size_t(TPT) * KS),
+                                         [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
             namespace es = sycl::ext::intel::esimd;
             namespace xmx = sycl::ext::intel::esimd::xmx;
             using bf = sycl::ext::oneapi::bfloat16;
-            es::slm_init<32 * 128 * 4>();
+            es::slm_init<TMAX * RBN * 128 * 4>();
             const int g = int(it.get_group(0)), job = g / groups, gl = g % groups;
             const uint32_t* payw = reinterpret_cast<const uint32_t*>(job == 0 ? A.W[0] : (job == 1 ? A.W[1] : A.W[2]));
             const bf* X = reinterpret_cast<const bf*>(job == 0 ? A.X[0] : (job == 1 ? A.X[1] : A.X[2]));
@@ -1536,32 +1531,63 @@ sycl::event ink_bf16_smallm_jobs(sycl::queue& q, const InkBJobs& a) {
             const int ke = kb + kc < K ? kb + kc : K;
             constexpr auto PFH = sycl::ext::oneapi::experimental::properties{
                 es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>};
-            es::simd<float, 128> acc = 0.0f;
+            es::simd<float, RBN * 128> acc = 0.0f;
             if (live) {
                 for (int k = kb; k < ke; k += 32) {
                     if (k + 64 < ke)
                         es::prefetch_2d<uint32_t, 16, CT>(payw, PW, PH, PP, (k + 64) / 2, n0, PFH);
                     es::simd<uint32_t, 128> b0 = es::load_2d<uint32_t, 8, CT, 1, true, false>(payw, PW, PH, PP, k / 2, n0);
                     es::simd<uint32_t, 128> b1 = es::load_2d<uint32_t, 8, CT, 1, true, false>(payw, PW, PH, PP, k / 2 + 8, n0);
-                    es::simd<bf, 128> a0 = es::load_2d<bf, 16, 8>(X, XW, XH, XW, k, 0);
-                    es::simd<bf, 128> a1 = es::load_2d<bf, 16, 8>(X, XW, XH, XW, k + 16, 0);
-                    es::simd<float, 128> c = acc;
-                    c = xmx::dpas<8, 8, float, float, bf, bf>(c, b0.template bit_cast_view<bf>().read(), a0);
-                    c = xmx::dpas<8, 8, float, float, bf, bf>(c, b1.template bit_cast_view<bf>().read(), a1);
-                    acc = c;
+#pragma unroll
+                    for (int rb = 0; rb < RBN; ++rb) {
+                        es::simd<bf, 128> a0 = es::load_2d<bf, 16, 8>(X, XW, XH, XW, k, rb * 8);
+                        es::simd<bf, 128> a1 = es::load_2d<bf, 16, 8>(X, XW, XH, XW, k + 16, rb * 8);
+                        es::simd<float, 128> c = acc.template select<128, 1>(rb * 128);
+                        c = xmx::dpas<8, 8, float, float, bf, bf>(c, b0.template bit_cast_view<bf>().read(), a0);
+                        c = xmx::dpas<8, 8, float, float, bf, bf>(c, b1.template bit_cast_view<bf>().read(), a1);
+                        acc.template select<128, 1>(rb * 128) = c;
+                    }
                 }
             }
-            if (KS > 1) {
-                es::slm_block_store<float, 128>(lid * 128 * 4, acc);
+            if (KS > 1) {   // the split-K partials through local memory, 128 floats a block op
+#pragma unroll
+                for (int rb = 0; rb < RBN; ++rb)
+                    es::slm_block_store<float, 128>((lid * RBN + rb) * 128 * 4, es::simd<float, 128>(acc.template select<128, 1>(rb * 128)));
                 es::barrier();
                 if (ks != 0 || !live) return;
-                for (int i = 1; i < KS; ++i) acc += es::slm_block_load<float, 128>((tw * KS + i) * 128 * 4);
+                for (int i = 1; i < KS; ++i)
+#pragma unroll
+                    for (int rb = 0; rb < RBN; ++rb)
+                        acc.template select<128, 1>(rb * 128) += es::slm_block_load<float, 128>(((tw * KS + i) * RBN + rb) * 128 * 4);
             } else if (!live) {
                 return;
             }
-            es::store_2d<float, 16, 8>(Y, YW, XH, YW, n0, 0, acc);
+#pragma unroll
+            for (int rb = 0; rb < RBN; ++rb)
+                es::store_2d<float, 16, 8>(Y, YW, XH, YW, n0, rb * 8, es::simd<float, 128>(acc.template select<128, 1>(rb * 128)));
         });
     });
+}
+
+sycl::event ink_bf16_smallm_jobs(sycl::queue& q, const InkBJobs& a) {
+    const int N = a.N, K = a.K;
+    const int tiles = N / 16;
+    int KS = 1;   // bf16_smallm_impl's plan (src/gemm_fast.cpp): the same sums a row for any row count
+    while (KS < 16 && tiles * KS < 4096 && K / (KS * 2) >= 64) KS *= 2;
+    int kc = (K + KS - 1) / KS;
+    kc = (kc + 31) / 32 * 32;
+    KS = (K + kc - 1) / kc;
+    int TPT = 1;
+    while (TPT * KS < 8 && TPT * 2 * KS <= 32) TPT *= 2;
+    const int RBN = (a.M + 7) / 8;
+    if (RBN > 2 && TPT * KS > 16) throw std::runtime_error("ink_bf16_smallm_jobs: reduction too wide for the rows");
+    switch (RBN) {
+        case 1: return ink_bf16_jobs_impl<1>(q, a, KS, kc, TPT);
+        case 2: return ink_bf16_jobs_impl<2>(q, a, KS, kc, TPT);
+        case 3: case 4: return ink_bf16_jobs_impl<4>(q, a, KS, kc, TPT);
+        case 5: case 6: case 7: case 8: return ink_bf16_jobs_impl<8>(q, a, KS, kc, TPT);
+        default: throw std::runtime_error("ink_bf16_smallm_jobs: 1..64 rows");
+    }
 }
 
 // RBN row blocks of 8 (rows M <= 8 RBN): every weight tile decoded once for all rows; each row block runs the
@@ -1634,11 +1660,16 @@ static sycl::event ink_i8_rows_impl(sycl::queue& q, const InkI8Seg& a, int KS, i
                     }
                 }
             }
-            if (KS > 1) {
-                es::slm_block_store<float, RBN * 128>(lid * RBN * 128 * 4, acc);
+            if (KS > 1) {   // the split-K partials through local memory, 128 floats a block op
+#pragma unroll
+                for (int rb = 0; rb < RBN; ++rb)
+                    es::slm_block_store<float, 128>((lid * RBN + rb) * 128 * 4, es::simd<float, 128>(acc.template select<128, 1>(rb * 128)));
                 es::barrier();
                 if (ks != 0 || !live) return;
-                for (int i = 1; i < KS; ++i) acc += es::slm_block_load<float, RBN * 128>((tw * KS + i) * RBN * 128 * 4);
+                for (int i = 1; i < KS; ++i)
+#pragma unroll
+                    for (int rb = 0; rb < RBN; ++rb)
+                        acc.template select<128, 1>(rb * 128) += es::slm_block_load<float, 128>(((tw * KS + i) * RBN + rb) * 128 * 4);
             } else if (!live) {
                 return;
             }
