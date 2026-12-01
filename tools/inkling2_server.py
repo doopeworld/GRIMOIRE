@@ -11,6 +11,7 @@
   top-p sampled on the engine (exact speculative sampling on the MTP verify rows; top-k above 32 or off -> 32).
 """
 import argparse
+import queue
 import codecs
 import json
 import os
@@ -29,6 +30,8 @@ ap.add_argument("--model-dir", required=True)
 ap.add_argument("--sock", required=True, help="the engine socket; several, comma-separated (INK_REPLICA: one engine a card) -- "
                 "each request takes the first free engine")
 ap.add_argument("--ctx", type=int, required=True)
+ap.add_argument("--mux", action="store_true", help="the engine serves several users at once (INK_USERS): every request goes "
+                "out on one connection as it comes, the replies are routed by request id")
 ap.add_argument("--port", type=int, default=6911)
 ap.add_argument("--host", default="127.0.0.1")
 ap.add_argument("--name", default="inkling-2-mini")
@@ -194,15 +197,75 @@ class Engine:
                 return
 
 
+class MuxEngine:
+    """One engine connection for several users at once (INK_USERS > 1): requests go out as they come; a reader thread
+    hands each request its TOK / END / ERR lines by id."""
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.q = {}
+        self.s = None
+
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(self.path)
+        self.s = s
+        threading.Thread(target=self._reader, args=(s.makefile("rb"),), daemon=True).start()
+
+    def _reader(self, f):
+        for raw in f:
+            line = raw.decode()
+            p = line.split()
+            if len(p) < 2:
+                continue
+            q = self.q.get(p[1])
+            if q is not None:
+                q.put(line)
+        self.s = None
+        for q in list(self.q.values()):
+            q.put(None)
+
+    def run(self, rid, ids, max_new, temp, top_p, top_k, seed):
+        if self.s is None:
+            yield ("err", "engine closed the connection")
+            return
+        q = queue.Queue()
+        self.q[rid] = q
+        line = "GEN %s %d %.6g %.6g %d %d %d %s\n" % (rid, max_new, temp, top_p, top_k, seed, len(ids), " ".join(map(str, ids)))
+        try:
+            with self.lock:
+                self.s.sendall(line.encode())
+            while True:
+                raw = q.get()
+                if raw is None:
+                    yield ("err", "engine closed the connection")
+                    return
+                p = raw.split()
+                if p[0] == "TOK":
+                    yield ("tok", [int(x) for x in p[3:3 + int(p[2])]])
+                elif p[0] == "END":
+                    yield ("end", {"reason": p[2], "prompt": int(p[3]), "gen": int(p[4]), "prefill_ms": float(p[5]),
+                                   "decode_ms": float(p[6]), "steps": int(p[7])})
+                    return
+                elif p[0] == "ERR":
+                    yield ("err", raw.split(" ", 2)[2].strip() if len(p) > 2 else "engine error")
+                    return
+        finally:
+            self.q.pop(rid, None)
+
+
 class Pool:
     """The engines (one, or one a card in replica mode); a request waits for the first free one, in arrival order."""
-    def __init__(self, paths):
-        self.engines = [Engine(p) for p in paths]
+    def __init__(self, paths, mux=False):
+        self.mux = mux   # one engine that serves every request at once: no waiting here
+        self.engines = [MuxEngine(paths[0])] if mux else [Engine(p) for p in paths]
         self.cv = threading.Condition()
         self.free = list(self.engines)
         self.waiting = []   # tickets in arrival order
 
     def acquire(self):
+        if self.mux:
+            return self.engines[0]
         with self.cv:
             ticket = object()
             self.waiting.append(ticket)
@@ -214,12 +277,14 @@ class Pool:
             return e
 
     def release(self, e):
+        if self.mux:
+            return
         with self.cv:
             self.free.insert(0, e) if e is self.engines[0] else self.free.append(e)
             self.cv.notify_all()
 
 
-POOL = Pool([p for p in A.sock.split(",") if p])
+POOL = Pool([p for p in A.sock.split(",") if p], A.mux)
 LOGF = open(A.log, "a") if A.log else None
 WARNED = set()
 

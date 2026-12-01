@@ -563,13 +563,14 @@ void Engine::f2_block(int t, int p) {
             Dist& d = dq_[e];
             d.n = 1; d.id[0] = f2h_id_[e * 16 + best]; d.p[0] = 1.0;
         }
-        if (!samp && gtau > 0.0) {   // greedy: verify up to the first draft the selector (T = 1) finds unlikely
+        const double gt = full_drafts_ ? 0.0 : gtau;   // several users in one pass: every user's full 8 rows
+        if (!samp && gt > 0.0) {   // greedy: verify up to the first draft the selector (T = 1) finds unlikely
             for (int c = 0; c < 16; ++c) { pr[c] = std::exp(double(row[c]) - mx); s += pr[c]; }
             conf *= pr[pick] / s;
         }
         dtok_h_[1 + e] = f2h_id_[e * 16 + pick];
         prev = pick;
-        if ((samp && dtau_ > 0.0 && dcum < dtau_) || (!samp && gtau > 0.0 && conf < gtau)) { dn_ = e + 1; break; }
+        if ((samp && dtau_ > 0.0 && dcum < dtau_) || (!samp && gt > 0.0 && conf < gt)) { dn_ = e + 1; break; }
     }
     for (int e = dn_; e < 7; ++e) dtok_h_[1 + e] = dtok_h_[dn_];   // unused rows: any valid id
     q_.memcpy(d_.dtok, dtok_h_, 8 * sizeof(int)).wait();

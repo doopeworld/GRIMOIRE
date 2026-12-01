@@ -18,6 +18,8 @@
 #               <model>/dflash2; INK_DFLASH2=<dir> names it, INK_DFLASH2=0 keeps DSpark
 #   INK_*       engine switches (see the engine source), e.g. INK_DRAFT_TAU (0.25), INK_NO_EPREP=1 (two cards with
 #               half the experts each; the memory plan picks it by itself when every expert on both does not fit)
+#   INK_USERS   N (2..8): up to N requests decode at the same time in one engine (the greedy ones in one verify pass a
+#               step, each user's own caches); INK_CTX is then EACH user's context.  Default 1 (one request at a time)
 #   INK_REPLICA 1 with two cards: one single-card engine on each card instead of one two-card engine; each request
 #               takes the first free engine, so two users run at the same time (one user: one-card speed; context:
 #               what one card holds).  Default 0
@@ -99,7 +101,9 @@ for S in ${SOCKS//,/ }; do
   [ -s "$S.ctx" ] && c=$(cat "$S.ctx")
   if [ -z "$CTX" ] || [ "$c" -lt "$CTX" ]; then CTX=$c; fi
 done
-python3 -u "$D/inkling2_server.py" --model-dir "$MODEL" --sock "$SOCKS" --ctx "$CTX" --port "$PORT" --host "$HOST" --name "$NAME" &
+MUX=""   # INK_USERS > 1: one engine serves up to that many requests at once (the front end sends them all on one connection)
+if [ "${INK_USERS:-1}" -gt 1 ] && [ "${INK_REPLICA:-0}" != 1 ]; then MUX=--mux; fi
+python3 -u "$D/inkling2_server.py" --model-dir "$MODEL" --sock "$SOCKS" --ctx "$CTX" --port "$PORT" --host "$HOST" --name "$NAME" $MUX &
 FPID=$!
 wait -n $EPIDS "$FPID"
 st=$?

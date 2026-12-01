@@ -177,8 +177,11 @@ void Engine::experts_small(const Layer& Ly, int M) {
         const int fg = Ly.fgu == PackedFormat::NVFP4 ? 0 : 1, fd = Ly.fdn == PackedFormat::NVFP4 ? 0 : 1;
         static const int sm_alu0 = (std::getenv("INK_SM_LUT") ? 0 : 1) | (std::getenv("INK_SM_WHOLE") ? 2 : 0) | (std::getenv("INK_SM_NODBUF") ? 0 : 18) |
                                    (std::getenv("INK_SM_ILV") ? 32 : 0) | (std::getenv("INK_SM_PF2") ? 64 : 0);
-        const int sm_alu = sm_alu0 | (xperm ? 4 : 0) | (sm_perm && Ly.fdn == PackedFormat::NVFP4 ? 8 : 0);
-        const int sm_alu_dn = sm_alu0 | (sm_perm && Ly.fdn == PackedFormat::NVFP4 ? 4 : 0);
+        // INK_EXP_PARITY=1 (test): two cards split the experts by expert id (a row's expert sums then do not depend on
+        // the other rows in the pass); default: alternate entries of the step's used-expert list (balanced)
+        static const int epar = std::getenv("INK_EXP_PARITY") && std::atoi(std::getenv("INK_EXP_PARITY")) == 1 ? 128 : 0;
+        const int sm_alu = sm_alu0 | (xperm ? 4 : 0) | (sm_perm && Ly.fdn == PackedFormat::NVFP4 ? 8 : 0) | epar;
+        const int sm_alu_dn = sm_alu0 | (sm_perm && Ly.fdn == PackedFormat::NVFP4 ? 4 : 0) | epar;
         static const bool sm_stat = std::getenv("INK_SM_STAT") != nullptr;   // debug: distinct experts per verify visit
         if (sm_stat) {
             static long calls = 0, sum = 0, rows = 0;
@@ -355,6 +358,8 @@ void Engine::experts_small(const Layer& Ly, int M) {
     }
     }
     {   // YB[m] = bf(sum_s w_s d_s) in slot (= ascending expert) order
+        static const bool epc_env = std::getenv("INK_EXP_PARITY") && std::atoi(std::getenv("INK_EXP_PARITY")) == 1;
+        const bool epc = epc_env;
         const float* w = wts_;
         float* yb = row(YB);
         const int own = own_;
@@ -364,7 +369,7 @@ void Engine::experts_small(const Layer& Ly, int M) {
             for (int s = 0; s < TK; ++s) {
                 const int e = sel[m * TK + s];
                 const int q = gi[kGiP + m * TK + s];
-                if (own >= 0 ? (gi[kGiU + q] & 1) == own : (e >= e0 && e < e0 + en)) acc += w[m * TK + s] * dbuf[size_t(q) * h + ch];
+                if (own >= 0 ? ((epc ? e : gi[kGiU + q]) & 1) == own : (e >= e0 && e < e0 + en)) acc += w[m * TK + s] * dbuf[size_t(q) * h + ch];
             }
             yb[t] = tp ? acc : bfr(acc);
         });
@@ -1239,7 +1244,11 @@ std::vector<std::vector<int>> Engine::mtp_step_multi(const std::vector<int>& us,
         const int p = pos_;
         if (p + 8 > limit_) throw std::runtime_error("context full");
         dmax_ = rows_each - 1;
+        // two or more users: full blocks (no confidence cut), so a pass has 8 x users rows -- one recorded graph set a
+        // user count instead of one a row total
+        full_drafts_ = nu > 1;
         draft_block(ts[i], p);
+        full_drafts_ = false;
         dmax_ = 7;
         const int M = std::min(dn_, rows_each - 1) + 1;
         if (row + M > kMaxRows) throw std::runtime_error("mtp_step_multi: more than 64 verify rows");
