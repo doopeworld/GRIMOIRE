@@ -5380,7 +5380,9 @@ int serve_main(int argc, char** argv) {
         // COPY DRAFTS (2026-11-25): when the conversation's last INK_COPY_MIN tokens (opt-in, e.g. 8; default 0 = off) appeared before,
         // the up to 7 tokens that followed them are verified instead of the drafter's guesses, and the drafter is skipped
         // (edits and quotes repeat their context).  Both ranks hold the same history, so they pick the same drafts.
-        static const int copy_min = std::getenv("INK_COPY_MIN") ? std::atoi(std::getenv("INK_COPY_MIN")) : 0;
+        // default 32 (MEASURED 12-01 two B70, urakozz's golden prompts continued: prose 322 -> 353 tok/s, code 234 -> 235;
+        // at 4 / 8 / 16 code lost 3-6%: short matches displace better drafter guesses); 0 = off
+        static const int copy_min = std::getenv("INK_COPY_MIN") ? std::atoi(std::getenv("INK_COPY_MIN")) : 32;
         std::vector<int> hv(R.ids.begin(), R.ids.end());
         hv.push_back(t);
         long copy_steps = 0, copy_kept = 0;
