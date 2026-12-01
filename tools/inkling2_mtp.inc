@@ -1236,10 +1236,45 @@ std::vector<std::vector<int>> Engine::mtp_step_multi(const std::vector<int>& us,
     const int nu = int(us.size());
     if (nu < 1 || nu > kMaxSeq || ts.size() != us.size()) throw std::invalid_argument("mtp_step_multi: users");
     rows_each = std::max(2, std::min(8, rows_each));
+    // INK_MS_TIME=1: drafting / verify / commit wall ms of the several-user steps (queue drained at each mark)
+    static const bool mst = std::getenv("INK_MS_TIME") != nullptr;
+    static double ms_acc[3] = {0, 0, 0};
+    static long ms_n = 0;
+    auto mark_t = std::chrono::steady_clock::now();
+    auto mark = [&](int k) {
+        if (!mst || nu < 2) return;
+        q_.wait();
+        const auto now = std::chrono::steady_clock::now();
+        ms_acc[k] += std::chrono::duration<double, std::milli>(now - mark_t).count();
+        mark_t = now;
+    };
+    if (mst && nu >= 2) q_.wait(), mark_t = std::chrono::steady_clock::now();
     std::vector<UBlock> bl;
     int row = 0;
     int dr[kMaxRows];
-    for (int i = 0; i < nu; ++i) {
+    static const bool f2multi = !(std::getenv("INK_F2_MULTI") && std::atoi(std::getenv("INK_F2_MULTI")) == 0);
+    const bool one_pass = nu >= 2 && f2multi;
+    if (one_pass) {   // every user's block in one drafter pass (full blocks: rows = 8 x users)
+        int ps[kMaxSeq], tsa[kMaxSeq], usa[kMaxSeq], out[8 * kMaxSeq], dn[kMaxSeq];
+        for (int i = 0; i < nu; ++i) {
+            usa[i] = us[i]; tsa[i] = ts[i]; ps[i] = user_pos(us[i]);
+            if (ps[i] + 8 > limit_) throw std::runtime_error("context full");
+        }
+        dmax_ = rows_each - 1;
+        full_drafts_ = true;
+        f2_block_multi(nu, tsa, ps, usa, out, dn);
+        full_drafts_ = false;
+        dmax_ = 7;
+        for (int i = 0; i < nu; ++i) {
+            const int M = std::min(dn[i], rows_each - 1) + 1;
+            q_.memcpy(tok_ + row, out + 8 * i, size_t(M) * sizeof(int));
+            std::memcpy(dr + row, out + 8 * i, size_t(M) * sizeof(int));
+            bl.push_back(UBlock{us[i], row, M, ps[i]});
+            row += M;
+        }
+        q_.wait();   // the token copies read out[] (this stack frame) before it ends
+    }
+    for (int i = 0; i < nu && !one_pass; ++i) {
         use_user(us[i]);
         const int p = pos_;
         if (p + 8 > limit_) throw std::runtime_error("context full");
@@ -1258,6 +1293,7 @@ std::vector<std::vector<int>> Engine::mtp_step_multi(const std::vector<int>& us,
         row += M;
     }
     const int R = row;
+    mark(0);
     set_blocks(bl);
     last_rows_ = R;
     verify_ = all_logits_ = true;
@@ -1265,6 +1301,7 @@ std::vector<std::vector<int>> Engine::mtp_step_multi(const std::vector<int>& us,
     verify_ = all_logits_ = false;
     int nx[kMaxRows];
     final_tokens(R, nx);
+    mark(1);
     std::vector<std::vector<int>> out;
     out.resize(size_t(nu));
     for (int i = 0; i < nu; ++i) {
@@ -1280,6 +1317,10 @@ std::vector<std::vector<int>> Engine::mtp_step_multi(const std::vector<int>& us,
         out[size_t(i)].assign(dr + B.r0 + 1, dr + B.r0 + 1 + a);
         out[size_t(i)].push_back(nx[B.r0 + a]);
     }
+    mark(2);
+    if (mst && nu >= 2 && ++ms_n % 20 == 0)
+        std::printf("multi step (card %d, %d users, %d rows): draft %.2f verify %.2f commit %.2f ms (%ld steps)\n", rank_, nu, R,
+                    ms_acc[0] / ms_n, ms_acc[1] / ms_n, ms_acc[2] / ms_n, ms_n);
     return out;
 }
 

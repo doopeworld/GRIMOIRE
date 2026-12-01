@@ -1499,7 +1499,7 @@ sycl::event ink_seg_wait(sycl::queue& q, const uint32_t* flag, const uint32_t* e
 // its own input and output -- a 16-row tile never crosses a segment, and the caller checks the single launches' plan
 // (< 1024 tiles, K < 12288) so KS / kc are theirs.
 // ---------------------------------------------------------------------------------------------------------------
-namespace { template <int RBN> class InkBf16Jobs; template <int RBN> class InkI8SegK; }
+namespace { template <int RBN> class InkBf16Jobs; template <int RBN, int TMAX> class InkI8SegK; }
 template <int RBN>
 static sycl::event ink_bf16_jobs_impl(sycl::queue& q, const InkBJobs& a, int KS, int kc, int TPT) {
     constexpr int CT = 16;
@@ -1580,7 +1580,16 @@ sycl::event ink_bf16_smallm_jobs(sycl::queue& q, const InkBJobs& a) {
     int TPT = 1;
     while (TPT * KS < 8 && TPT * 2 * KS <= 32) TPT *= 2;
     const int RBN = (a.M + 7) / 8;
-    if (RBN > 2 && TPT * KS > 16) throw std::runtime_error("ink_bf16_smallm_jobs: reduction too wide for the rows");
+    if (RBN > 2 && TPT * KS > 16) {   // a wide reduction: 16-row launches (each the same plan)
+        sycl::event ev;
+        for (int r0 = 0; r0 < a.M; r0 += 16) {
+            InkBJobs b = a;
+            b.M = std::min(16, a.M - r0);
+            for (int j = 0; j < 3; ++j) { b.X[j] = a.X[j] + size_t(r0) * K; b.Y[j] = a.Y[j] + size_t(r0) * N; }
+            ev = b.M > 8 ? ink_bf16_jobs_impl<2>(q, b, KS, kc, TPT) : ink_bf16_jobs_impl<1>(q, b, KS, kc, TPT);
+        }
+        return ev;
+    }
     switch (RBN) {
         case 1: return ink_bf16_jobs_impl<1>(q, a, KS, kc, TPT);
         case 2: return ink_bf16_jobs_impl<2>(q, a, KS, kc, TPT);
@@ -1592,7 +1601,7 @@ sycl::event ink_bf16_smallm_jobs(sycl::queue& q, const InkBJobs& a) {
 
 // RBN row blocks of 8 (rows M <= 8 RBN): every weight tile decoded once for all rows; each row block runs the
 // single-block plan (KS, kc, TPT from N and K only), so a row's sums do not depend on RBN or on the other rows
-template <int RBN>
+template <int RBN, int TMAX = 12>   // TMAX: threads a work-group whose split-K partials local memory holds
 static sycl::event ink_i8_rows_impl(sycl::queue& q, const InkI8Seg& a, int KS, int kc, int TPT) {
     constexpr int CT = 16;
     const int N = a.N, K = a.Kp, tiles = N / CT;
@@ -1601,12 +1610,12 @@ static sycl::event ink_i8_rows_impl(sycl::queue& q, const InkI8Seg& a, int KS, i
     const unsigned XW = unsigned(K) * 2 - 1, XH = unsigned(a.M) - 1;
     const InkI8Seg A = a;
     return q.submit([&](sycl::handler& h) {
-        h.parallel_for<InkI8SegK<RBN>>(sycl::nd_range<1>(size_t(groups) * TPT * KS, size_t(TPT) * KS),
+        h.parallel_for<InkI8SegK<RBN, TMAX>>(sycl::nd_range<1>(size_t(groups) * TPT * KS, size_t(TPT) * KS),
                                        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
             namespace es = sycl::ext::intel::esimd;
             namespace xmx = sycl::ext::intel::esimd::xmx;
             using bf = sycl::ext::oneapi::bfloat16;
-            es::slm_init<12 * RBN * 128 * 4>();
+            es::slm_init<TMAX * RBN * 128 * 4>();   // the split-K partials: threads x RBN blocks
             const uint32_t* payw = reinterpret_cast<const uint32_t*>(A.W);
             const int lid = int(it.get_local_id(0));
             const int tw = lid / KS, ks = lid % KS;
@@ -1696,8 +1705,18 @@ sycl::event ink_i8_smallm_seg(sycl::queue& q, const InkI8Seg& a) {
     KS = (K + kc - 1) / kc;
     int TPT = 1;
     while (TPT * KS < 8 && TPT * 2 * KS <= 32) TPT *= 2;
-    if (TPT * KS > 12) throw std::runtime_error("ink_i8_smallm_seg: K too long for the multi-row reduction");
     const int RBN = (a.M + 7) / 8;
+    if (TPT * KS > 12) {   // a long K: 16-row launches, 32 threads' local memory (each the same plan, the same sums a row)
+        sycl::event ev;
+        const int ns[3] = {a.e1, a.e2 - a.e1, a.N - a.e2};
+        for (int r0 = 0; r0 < a.M; r0 += 16) {
+            InkI8Seg b = a;
+            b.M = std::min(16, a.M - r0);
+            for (int sg = 0; sg < 3; ++sg) { b.X[sg] = a.X[sg] + size_t(r0) * K; b.Y[sg] = a.Y[sg] + size_t(r0) * ns[sg]; }
+            ev = b.M > 8 ? ink_i8_rows_impl<2, 32>(q, b, KS, kc, TPT) : ink_i8_rows_impl<1, 32>(q, b, KS, kc, TPT);
+        }
+        return ev;
+    }
     switch (RBN) {
         case 1: return ink_i8_rows_impl<1>(q, a, KS, kc, TPT);
         case 2: return ink_i8_rows_impl<2>(q, a, KS, kc, TPT);

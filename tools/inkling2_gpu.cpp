@@ -860,6 +860,10 @@ private:
     void f2_mm(const F2W& w, const float* x, int ldx, float* y, int M);
     void f2_embed(int tok, float* dst, int rows);
     void f2_block(int t, int p);
+    void f2_layers(int U, const int* ts, const int* ps, const int* us);
+    void f2_head(int U);
+    void f2_pick(int t, int i);
+    void f2_block_multi(int U, const int* ts, const int* ps, const int* us, int* out, int* dn);
     void f2_commit(int p0, int m0, int rows);
   public:
     void load_drafter(const std::string& model_dir);   // INK_DFLASH2=<dir>: DFlash2, else the release's DSpark (mtp.safetensors)
@@ -1267,6 +1271,18 @@ void Engine::add_users(int n) {
         uf2_.push_back(f);
     }
     q_.memcpy(seqtab_, t.data(), t.size() * sizeof(SeqSlot));
+    {   // the drafter's block rows for every user at once (f2_block_multi: 8 rows a user)
+        F2& F = f2_;
+        const size_t R8 = size_t(8) * n, H = size_t(h_);
+        const int QD = F.heads * 128, QKV = QD + 2 * int(KD), I = F.inter, NG = h_ / 16;
+        const int KPmax = std::max({(QD + 511) / 512 * 512, (I + 511) / 512 * 512, kp_});
+        F.r = dev_.zeros<float>(R8 * H); F.x = dev_.zeros<float>(R8 * H); F.xc = dev_.zeros<float>(R8 * H);
+        F.cp = dev_.zeros<float>(R8 * size_t(4 * NG)); F.qkv = dev_.zeros<float>(R8 * size_t(QKV)); F.att = dev_.zeros<float>(R8 * size_t(QD));
+        F.o = dev_.zeros<float>(R8 * H); F.gu = dev_.zeros<float>(R8 * size_t(2 * I)); F.act = dev_.zeros<float>(R8 * size_t(I));
+        F.fin = dev_.zeros<float>(R8 * H); F.base = dev_.zeros<float>(R8 * size_t(vrows_));
+        F.xb = dev_.zeros<uint16_t>(R8 * size_t(KPmax)); F.bk = dev_.zeros<uint16_t>(R8 * KD); F.bv = dev_.zeros<uint16_t>(R8 * KD);
+        F.finb = dev_.zeros<uint16_t>(R8 * size_t(kp_));
+    }
     // the key-split attention's partials: one region a block (a block = one user's rows)
     attpart_n_ *= size_t(n);
     attpart_ = dev_.alloc<float>(attpart_n_);

@@ -284,21 +284,49 @@ void Engine::f2_embed(int tok, float* dst, int rows) {
 // One DFlash2 block at positions p..p+7: d_.dtok = [t, drafts], dtok_h_ the same on the host, dn_ drafts proposed
 // (dq_[i] = their q when dsp_ samples).
 void Engine::f2_block(int t, int p) {
-    F2& F = f2_;
-    // INK_F2_TIME=1: the drafter's wall time a step (queue drained first; up to the scores' copy back), every 200 steps
+    // INK_F2_TIME=1: the drafter's wall time a step (queue drained first; through the walk), every 200 steps
     static const bool f2t = std::getenv("INK_F2_TIME") != nullptr;
     static double f2t_sum = 0.0, f2t_pre = 0.0;
     static long f2t_n = 0;
     std::chrono::steady_clock::time_point f2t0;
     if (f2t) { const auto a0 = std::chrono::steady_clock::now(); q_.wait(); f2t0 = std::chrono::steady_clock::now();
                f2t_pre += std::chrono::duration<double, std::milli>(f2t0 - a0).count(); }
+    const int u = user_;
+    f2_layers(1, &t, &p, &u);
+    f2_head(1);
+    f2_pick(t, 0);
+    if (f2t) {
+        f2t_sum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - f2t0).count();
+        if (++f2t_n % 200 == 0) std::printf("f2 time (card %d): drafter %.3f ms a step (queue drain before it %.3f ms), %ld steps\n", rank_, f2t_sum / f2t_n, f2t_pre / f2t_n, f2t_n);
+    }
+}
+
+// several users: every user's block in one pass (the drafter's weights read once for all), then each user's selector
+// and walk; out[8 i ..] = user i's [t, drafts], dn[i] its draft count.  Per row the arithmetic of the user alone.
+void Engine::f2_block_multi(int U, const int* ts, const int* ps, const int* us, int* out, int* dn) {
+    f2_layers(U, ts, ps, us);
+    f2_head(U);
+    for (int i = 0; i < U; ++i) {
+        f2_pick(ts[i], i);
+        std::memcpy(out + 8 * i, dtok_h_, 8 * sizeof(int));
+        dn[i] = dn_;
+    }
+}
+
+// The drafter's layers for U users' blocks (rows 8 i .. 8 i + 7 = user i: its anchor ts[i] + 7 mask rows at positions
+// ps[i]..): the linear layers over all 8 U rows, each user's attention on its own context ring
+void Engine::f2_layers(int U, const int* ts, const int* ps, const int* us) {
+    F2& F = f2_;
+    const int R8 = 8 * U;
     const int h = h_, QD = F.heads * 128, KD = F.kvh * 128, QKV = QD + 2 * KD, I = F.inter, NG = h / 16, NP = 4 * NG;
     const float eps = F.eps, theta = F.theta;
     float* r = F.r;
-    f2_embed(t, r, 8);
+    for (int i = 0; i < U; ++i) f2_embed(ts[i], r + size_t(8 * i) * h, 8);
+    struct UPos { int p[8]; } upos{};
+    for (int i = 0; i < U; ++i) upos.p[i] = ps[i];
     // r += add (bf16 add, when add) ; x = rms(r) * w
     auto addnorm = [&](const float* add, const uint16_t* w, float* x) {
-        q_.parallel_for<InkF2Norm>(sycl::nd_range<1>(8 * 256, 256), [=](sycl::nd_item<1> it) {
+        q_.parallel_for<InkF2Norm>(sycl::nd_range<1>(size_t(R8) * 256, 256), [=](sycl::nd_item<1> it) {
             const int m = int(it.get_group(0)), lid = int(it.get_local_id(0));
             float* rr = r + size_t(m) * h;
             float ss = 0.f;
@@ -315,38 +343,39 @@ void Engine::f2_block(int t, int p) {
     // out[j] = c0 * in[j] + c1 * in[j - 1] (j >= 1), c_tap = bf(base[side][tap][ch] + bf(cp[j][side][tap][ch / 16]))
     auto conv = [&](const float* in, int ldin, const uint16_t* base, int side, float* out) {
         const float* cp = F.cp;
-        q_.parallel_for<InkF2Conv>(sycl::range<1>(8 * size_t(h)), [=](sycl::id<1> id) {
-            const int j = int(id[0] / h), c = int(id[0] % h), g = c / 16;
+        q_.parallel_for<InkF2Conv>(sycl::range<1>(size_t(R8) * h), [=](sycl::id<1> id) {
+            const int j = int(id[0] / h), c = int(id[0] % h), g = c / 16;   // j: the row (its user's block row: j % 8)
             const float* cr = cp + size_t(j) * NP + side * 2 * NG;
             const float c0 = bfr(bfw(base[size_t(side * 2) * h + c]) + bfr(cr[g]));
             float v = bfr(c0 * bfr(in[size_t(j) * ldin + c]));
-            if (j >= 1) {
+            if (j % 8 >= 1) {
                 const float c1 = bfr(bfw(base[size_t(side * 2 + 1) * h + c]) + bfr(cr[NG + g]));
                 v = bfr(v + bfr(c1 * bfr(in[size_t(j - 1) * ldin + c])));
             }
             out[id[0]] = v;
         });
     };
-    const int lo = std::max(0, p - (F.win - 1)), nctx = p - lo, cap = F.cap, win = F.win;
+    const int cap = F.cap, win = F.win;
     const float scale = 1.f / std::sqrt(128.f);
     const int NH = F.heads, GQ = F.heads / F.kvh;
     for (int l = 0; l < F.L; ++l) {
         const F2Layer& L = F.Ly[l];
         addnorm(l ? F.o : nullptr, L.nin, F.x);   // F.o holds the previous layer's convolved MLP output
-        f2_mm(L.ca, F.x, h, F.cp, 8);
+        f2_mm(L.ca, F.x, h, F.cp, R8);
         conv(F.x, h, L.baseA, 0, F.xc);
-        f2_mm(L.qkv, F.xc, h, F.qkv, 8);
+        f2_mm(L.qkv, F.xc, h, F.qkv, R8);
         {
             float* qkv = F.qkv;
             uint16_t *bk = F.bk, *bv = F.bv;
             const uint16_t *qn = L.qn, *kn = L.kn;
             const int nh = NH, nkv = F.kvh;
-            q_.parallel_for<InkF2QK>(sycl::nd_range<1>(size_t(8) * (NH + 2 * F.kvh) * 16, (NH + 2 * F.kvh) * 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            q_.parallel_for<InkF2QK>(sycl::nd_range<1>(size_t(R8) * (NH + 2 * F.kvh) * 16, (NH + 2 * F.kvh) * 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
                 auto sg = it.get_sub_group();
                 const int m = int(it.get_group(0)), hd = int(sg.get_group_linear_id()), lane = int(sg.get_local_linear_id());
+                const int pm = upos.p[m / 8] + m % 8;   // the row's position (its user's block)
                 float* row = qkv + size_t(m) * QKV;
-                if (hd < nh) f2_head_norm_rope(sg, row + hd * 128, row + hd * 128, nullptr, qn, p + m, eps, theta);
-                else if (hd < nh + nkv) f2_head_norm_rope(sg, row + QD + (hd - nh) * 128, nullptr, bk + size_t(m) * KD + (hd - nh) * 128, kn, p + m, eps, theta);
+                if (hd < nh) f2_head_norm_rope(sg, row + hd * 128, row + hd * 128, nullptr, qn, pm, eps, theta);
+                else if (hd < nh + nkv) f2_head_norm_rope(sg, row + QD + (hd - nh) * 128, nullptr, bk + size_t(m) * KD + (hd - nh) * 128, kn, pm, eps, theta);
                 else {
                     const int vh = hd - nh - nkv;
 #pragma unroll
@@ -354,11 +383,16 @@ void Engine::f2_block(int t, int p) {
                 }
             });
         }
+        for (int ui = 0; ui < U; ++ui) {   // each user: its context ring, its positions, its 8 rows
+        const int p = ps[ui];
+        const int lo = std::max(0, p - (F.win - 1)), nctx = p - lo;
         {   // context keys [lo, p) in key slices (work-group = KV head x slice, its GQ x 8 queries share each K / V tile in
             // SLM), then a merge that adds the 8 block keys (non-causal).  Row m sees keys at >= p + m - (win - 1).
-            const float* qkv = F.qkv;
-            float *att = F.att, *part = F.part;
-            const uint16_t *kc = L.kc, *vc = L.vc, *bk = F.bk, *bv = F.bv;
+            const float* qkv = F.qkv + size_t(8 * ui) * QKV;
+            float *att = F.att + size_t(8 * ui) * QD, *part = F.part;
+            const bool act = uS_.empty() || us[ui] == user_;   // the active user's rings are the layer's
+            const uint16_t *kc = act ? L.kc : uf2_[size_t(us[ui])][2 * size_t(l)], *vc = act ? L.vc : uf2_[size_t(us[ui])][2 * size_t(l) + 1];
+            const uint16_t *bk = F.bk + size_t(8 * ui) * KD, *bv = F.bv + size_t(8 * ui) * KD;
             const int NS = kF2NS, sl = std::max(1, (nctx + NS - 1) / NS), NQ = 8 * GQ;
             q_.submit([&](sycl::handler& cgh) {
                 sycl::local_accessor<float, 1> qs(sycl::range<1>(size_t(NQ) * 128), cgh), ks(sycl::range<1>(16 * 132), cgh), vs(sycl::range<1>(16 * 128), cgh);
@@ -449,38 +483,52 @@ void Engine::f2_block(int t, int p) {
                 for (int e = 0; e < 8; ++e) att[size_t(m) * QD + j * 128 + lane * 8 + e] = bfr(acc[e] / sum);
             });
         }
-        f2_mm(L.o, F.att, QD, F.o, 8);
+        }
+        f2_mm(L.o, F.att, QD, F.o, R8);
         conv(F.o, h, L.baseA, 1, F.xc);   // attention output convolution (coefficients of this sublayer's input)
         addnorm(F.xc, L.npost, F.x);
-        f2_mm(L.cm, F.x, h, F.cp, 8);
+        f2_mm(L.cm, F.x, h, F.cp, R8);
         conv(F.x, h, L.baseM, 0, F.xc);
-        f2_mm(L.gu, F.xc, h, F.gu, 8);
+        f2_mm(L.gu, F.xc, h, F.gu, R8);
         {
             const float* gu = F.gu;
             float* act = F.act;
-            q_.parallel_for<InkF2Silu>(sycl::range<1>(8 * size_t(I)), [=](sycl::id<1> id) {
+            q_.parallel_for<InkF2Silu>(sycl::range<1>(size_t(R8) * I), [=](sycl::id<1> id) {
                 const size_t m = id[0] / I, i = id[0] % I;
                 const float g = bfr(gu[m * 2 * I + i]), u = bfr(gu[m * 2 * I + I + i]);
                 act[id[0]] = bfr((g / (1.f + sycl::exp(-g))) * u);
             });
         }
-        f2_mm(L.d, F.act, I, F.xc, 8);
+        f2_mm(L.d, F.act, I, F.xc, R8);
         conv(F.xc, h, L.baseM, 1, F.o);   // MLP output convolution -> added by the next norm
     }
     addnorm(F.o, F.norm, F.fin);
-    // candidates: top-16 of the target's INT8 head (raw logits; the selector softcaps after the correction) for rows 1..7
+}
+
+// the target's INT8 head over every drafted row (raw logits; the selector softcaps after the correction): one pass of
+// the vocabulary half for all users (row 8 i of each block, the anchor, too: the same per-row sums)
+void Engine::f2_head(int U) {
+    F2& F = f2_;
+    const int h = h_, R8 = 8 * U;
     {
         uint16_t* fb = F.finb;
         const float* fin = F.fin;
         const int kp = kp_;
-        q_.parallel_for<InkF2FinB>(sycl::range<1>(size_t(8) * kp), [=](sycl::id<1> id) {
+        q_.parallel_for<InkF2FinB>(sycl::range<1>(size_t(R8) * kp), [=](sycl::id<1> id) {
             const size_t m = id[0] / kp, i = id[0] % kp;
             fb[id[0]] = i < size_t(h) ? tobf(fin[m * h + i]) : uint16_t(0);
         });
     }
-    if (!i8_small(unR_, unembedS_, 0, vrows_, kp_, F.finb + kp_, F.base, 7)) throw std::runtime_error("dflash2: INT8 head refused");
-    gemvm<0>(F.hpW, F.rank, h, F.fin + h, h, F.hp, F.rank, 7);
-    topk_rows(F.base, vrows_, vvalid_, 7, v0_, 0.f, 16);
+    if (!i8_small(unR_, unembedS_, 0, vrows_, kp_, F.finb, F.base, R8)) throw std::runtime_error("dflash2: INT8 head refused");
+}
+
+// user i's selector (its block rows 1..7: top-16 candidates each, the predecessor / successor edges) and the walk:
+// dtok_h_ / d_.dtok = [t, drafts], dn_ drafts
+void Engine::f2_pick(int t, int i) {
+    F2& F = f2_;
+    const int h = h_;
+    gemvm<0>(F.hpW, F.rank, h, F.fin + size_t(8 * i + 1) * h, h, F.hp, F.rank, 7);
+    topk_rows(F.base + size_t(8 * i + 1) * vrows_, vrows_, vvalid_, 7, v0_, 0.f, 16);
     float cv[8 * KC]; int ci[8 * KC];
     cands(7, cv, ci);
     for (int e = 0; e < 7; ++e)
@@ -507,10 +555,6 @@ void Engine::f2_block(int t, int p) {
         });
     }
     q_.memcpy(f2h_sc_, F.sc, sizeof(f2h_sc_)).wait();
-    if (f2t) {
-        f2t_sum += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - f2t0).count();
-        if (++f2t_n % 200 == 0) std::printf("f2 time (card %d): drafter %.3f ms a step (queue drain before it %.3f ms), %ld steps\n", rank_, f2t_sum / f2t_n, f2t_pre / f2t_n, f2t_n);
-    }
     // the walk (host): greedy = argmax chain; sampling = a draw from softmax(score / T) per step (q of the verify)
     const int nd = std::min(dmax_, 7);
     dtok_h_[0] = t;
