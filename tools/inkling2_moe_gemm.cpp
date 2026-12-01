@@ -1508,7 +1508,9 @@ static sycl::event ink_attn_es_impl(sycl::queue& q, const InkAttnArgs& g) {
             const int rb = SPLIT ? 0 : nrb - 1 - gi / a.H, j = gi % a.H;   // heaviest row blocks first
             const int sp = SPLIT ? gi / a.H : 0;                        // key slice (split mode: one thread each)
             const int r0 = SPLIT ? 0 : (rb * TPW + lt) * RB;
-            if (r0 >= a.M) return;
+            // SHARE_KV: a thread past the rows stays for the work-group's loads and barriers (no compute, no store)
+            const bool live = r0 < a.M;
+            if (!SHARE_KV && !live) return;
             const int base = *a.posd;
             const int rl = imin_(a.M - 1, r0 + RB - 1);
             const int p0 = base + r0, pl = base + rl;
@@ -1542,34 +1544,41 @@ static sycl::event ink_attn_es_impl(sycl::queue& q, const InkAttnArgs& g) {
             es::simd<float, RB> mrow = NINF, lrow = 0.0f;
             const es::simd<int, 16> col(0, 1);
             constexpr unsigned shared_k_bytes = BK * D * sizeof(uint16_t);
-            const int group_end = SHARE_KV ? base + (rb + 1) * TPW * RB - 1 : kend;
+            // SHARE_KV: the work-group walks the union of its rows' key ranges (a window visit: from its first row's
+            // window start), staging each 64-key block's K / V once; a thread computes the blocks its rows reach
+            const int wg_last = imin_(a.M - 1, (rb + 1) * TPW * RB - 1);
+            const int group_end = SHARE_KV ? base + wg_last : kend;
+            const int wp0 = base + rb * TPW * RB;
+            const int wg_klo = (wp0 + 1 - imin_(wp0 + 1, a.win)) & ~15;
             if constexpr (SHARE_KV) es::slm_init<2 * shared_k_bytes>();
-            for (int s0 = klo; s0 <= group_end; s0 += BK) {
+            for (int s0 = SHARE_KV ? wg_klo : klo; s0 <= group_end; s0 += BK) {
                 if constexpr (SHARE_KV) {
                     // Each query tile in this full-attention group reads the
                     // same keys and values. Stage the DPAS-ready tiles once.
                     for (int tile = lt; tile < NB * DT; tile += TPW) {
                         const int kc0 = s0 + (tile / DT) * 16;
                         if (kc0 > group_end) continue;
-                        const unsigned hgt = unsigned(imin_(group_end + 1, kc0 + 16)) - 1;
+                        const int krow = kc0 % a.cap;   // window visits: a ring of cap rows (cap % 16 == 0: no tile wraps)
+                        const unsigned hgt = unsigned(kc0 + 15 <= group_end ? a.cap : krow + (group_end - kc0) + 1) - 1;
                         const int dt = tile % DT;
                         const auto key = es::load_2d<uint32_t, 8, 16, 1, true, false>(
-                            kw, KB, hgt, KB, (hd + dt * 16) / 2, kc0);
+                            kw, KB, hgt, KB, (hd + dt * 16) / 2, krow);
                         es::slm_block_store<uint32_t, 128>(unsigned(tile) * 512u, key);
                     }
                     for (int tile = lt; tile < NB * (DT / 2); tile += TPW) {
                         const int kc0 = s0 + (tile / (DT / 2)) * 16;
                         if (kc0 > group_end) continue;
-                        const unsigned hgt = unsigned(imin_(group_end + 1, kc0 + 16)) - 1;
+                        const int krow = kc0 % a.cap;
+                        const unsigned hgt = unsigned(kc0 + 15 <= group_end ? a.cap : krow + (group_end - kc0) + 1) - 1;
                         const int dt = (tile % (DT / 2)) * 2;
                         auto value = es::load_2d<uint16_t, 16, 16, 2, false, true>(
-                            vw, KB, hgt, KB, hd + dt * 16, kc0);
+                            vw, KB, hgt, KB, hd + dt * 16, krow);
                         es::slm_block_store<uint32_t, 256>(shared_k_bytes + unsigned(tile) * 1024u,
                             value.template bit_cast_view<uint32_t>().read());
                     }
                     es::barrier();
                 }
-                if (s0 <= kend) {
+                if (live && s0 <= kend && s0 + BK - 1 >= klo) {
                     es::simd<float, NB * RB * 16> sc = 0.0f;                 // [b][8][16]
 #pragma unroll
                     for (int b = 0; b < NB; ++b) {
@@ -1786,6 +1795,7 @@ static sycl::event ink_attn_es_impl(sycl::queue& q, const InkAttnArgs& g) {
                 es::block_store<float, 16>(pml, ml);
                 return;
             }
+            if (!live) return;   // SHARE_KV: past every barrier
             // sink (log2 units) joins the softmax; then the output gate
             const es::simd<int, RB> ri(0, 1);
             const es::simd<int, RB> mr = es::min(ri + r0, es::simd<int, RB>(a.M - 1));
@@ -1867,7 +1877,11 @@ sycl::event ink_attn_esimd(sycl::queue& q, const InkAttnArgs& g) {
     }();
     // Every work-item must stay in the same barrier loop. Full attention
     // starts at key zero and the row count must fill whole work-groups.
-    if (share_kv && bk == 64 && g.win == g.cap && g.M >= 128 && g.M % 128 == 0)
+    // INK_ATT_SHARE_SW=1: window visits too (their ring caches, cap % 16 == 0), and any row count (threads past the
+    // rows stay for the barriers).  MEASURED 12-01 one B70 4K: 60.8 + 19.0 -> 77.3 ms (attention is not load bound)
+    // and the window rows' 64-key blocks start elsewhere (other sums): opt-in
+    static const bool share_sw = std::getenv("INK_ATT_SHARE_SW") && std::atoi(std::getenv("INK_ATT_SHARE_SW")) == 1;
+    if (share_kv && bk == 64 && g.M >= 128 && (share_sw ? (g.win == g.cap || g.cap % 16 == 0) : (g.win == g.cap && g.M % 128 == 0)))
         return ink_attn_es_impl<64, 16, false, true>(q, g);
     if (bk == 32) return tpw == 16 ? ink_attn_es_impl<32, 16>(q, g) : ink_attn_es_impl<32, 8>(q, g);
     return tpw == 16 ? ink_attn_es_impl<64, 16>(q, g) : ink_attn_es_impl<64, 8>(q, g);
