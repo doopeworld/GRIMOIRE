@@ -1,0 +1,8 @@
+def mean(values):
+    if len(values) == 0:
+        return 0.0
+    total = 0.0
+    for v in values:
+        total += v
+    return total / len(values)
+

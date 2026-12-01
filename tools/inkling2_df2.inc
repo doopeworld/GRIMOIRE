@@ -505,7 +505,11 @@ void Engine::f2_block(int t, int p) {
     dtok_h_[0] = t;
     dn_ = nd;
     double dcum = 1.0, conf = 1.0;
-    static const double gtau = std::getenv("INK_F2_GTAU") ? std::atof(std::getenv("INK_F2_GTAU")) : 0.0;
+    // greedy: stop the draft at the first candidate whose running selector confidence (T = 1) falls below gtau -- fewer
+    // verify rows when the drafter is unsure.  MEASURED 12-01 two B70 (6 code / 2 prose raw prompts, 256 greedy):
+    // 0 / 0.15 / 0.2 / 0.25 / 0.3 -> code 259.1 / 265.9 / 255.2 / 258.3 / 264.4 tok/s (noise: near-ties move with the
+    // verify width), prose 160.8 / 177.9 / 178.9 / 187.9 / 189.6.  Default 0.3; INK_F2_GTAU=0 = draft every slot
+    static const double gtau = std::getenv("INK_F2_GTAU") ? std::atof(std::getenv("INK_F2_GTAU")) : 0.3;
     const bool samp = dsp_ && dsp_->temp > 0.f;
     std::uniform_real_distribution<double> U(0.0, 1.0);
     int prev = 0;
