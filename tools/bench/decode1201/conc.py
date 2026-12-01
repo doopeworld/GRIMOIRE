@@ -1,4 +1,5 @@
-import json, sys, time, threading, urllib.request
+import json, os, sys, time, threading, urllib.request
+TEMP = float(os.environ.get("CONC_TEMP", "0"))
 # conc.py PORT N...: N parallel chat requests (different prompts, 256 tokens, greedy), streamed; per request the time to
 # its first chunk and its end; total generated tokens / wall
 port = sys.argv[1]
@@ -15,10 +16,10 @@ prompts = [
 
 def one(i, out, t0):
     body = json.dumps({"model": "x", "messages": [{"role": "user", "content": prompts[i % len(prompts)]}],
-                       "max_tokens": 256, "temperature": 0, "stream": True,
+                       "max_tokens": 256, "temperature": TEMP, "top_p": 0.95 if TEMP > 0 else 1.0, "seed": i, "stream": True,
                        "stream_options": {"include_usage": True}}).encode()
     req = urllib.request.Request("http://127.0.0.1:%s/v1/chat/completions" % port, body, {"Content-Type": "application/json"})
-    first = None; ntok = 0; chunks = 0
+    first = None; ntok = 0; chunks = 0; text = []
     with urllib.request.urlopen(req, timeout=900) as r:
         for line in r:
             line = line.decode().strip()
@@ -30,8 +31,9 @@ def one(i, out, t0):
                 dl = ch[0]["delta"]
                 if dl.get("content") or dl.get("reasoning_content") or dl.get("reasoning"):
                     chunks += 1
+                    text.append(dl.get("content") or dl.get("reasoning_content") or dl.get("reasoning") or "")
                     if first is None: first = time.perf_counter() - t0
-    out[i] = (first, time.perf_counter() - t0, ntok or chunks)
+    out[i] = (first, time.perf_counter() - t0, ntok or chunks, "".join(text))
 
 for n in [int(x) for x in sys.argv[2:]]:
     out = {}
@@ -45,3 +47,5 @@ for n in [int(x) for x in sys.argv[2:]]:
     ends = sorted(v[1] for v in out.values())
     print("users %d: %d tokens in %.2f s -> total %.1f tok/s, per user %.1f tok/s; first chunk min / median / max %.2f / %.2f / %.2f s; done %.2f .. %.2f s"
           % (n, toks, wall, toks / wall, toks / wall / n, firsts[0], firsts[len(firsts) // 2], firsts[-1], ends[0], ends[-1]))
+    if os.environ.get("CONC_SHOW"):
+        print("   sample (user 0):", repr(out[0][3][:240]))

@@ -1231,7 +1231,8 @@ std::vector<int> Engine::mtp_step(int t, const int* forced) {
 // Several users in one verify pass (greedy): each user drafts on its own context (the drafter runs once a user), the
 // rows of all users go through the target together (blocks: one user's rows each), then each user keeps its accepted
 // rows -- its conv rings, its drafter context and its position.  Per row the same arithmetic as the user alone.
-std::vector<std::vector<int>> Engine::mtp_step_multi(const std::vector<int>& us, const std::vector<int>& ts, int rows_each) {
+std::vector<std::vector<int>> Engine::mtp_step_multi(const std::vector<int>& us, const std::vector<int>& ts, int rows_each,
+                                                     const std::vector<Samp>* sps, const std::vector<std::mt19937_64*>* rngs) {
     if (!f2_.ok) throw std::runtime_error("mtp_step_multi: the DFlash2 drafter");
     const int nu = int(us.size());
     if (nu < 1 || nu > kMaxSeq || ts.size() != us.size()) throw std::invalid_argument("mtp_step_multi: users");
@@ -1262,7 +1263,11 @@ std::vector<std::vector<int>> Engine::mtp_step_multi(const std::vector<int>& us,
         }
         dmax_ = rows_each - 1;
         full_drafts_ = true;
-        f2_block_multi(nu, tsa, ps, usa, out, dn);
+        const Samp* spa[kMaxSeq] = {};
+        std::mt19937_64* rga[kMaxSeq] = {};
+        for (int i = 0; i < nu; ++i)
+            if (sps && (*sps)[size_t(i)].temp > 0.f && sample_drafts) { spa[i] = &(*sps)[size_t(i)]; rga[i] = (*rngs)[size_t(i)]; }
+        f2_block_multi(nu, tsa, ps, usa, out, dn, spa, rga, udq_);
         full_drafts_ = false;
         dmax_ = 7;
         for (int i = 0; i < nu; ++i) {
@@ -1282,7 +1287,11 @@ std::vector<std::vector<int>> Engine::mtp_step_multi(const std::vector<int>& us,
         // two or more users: full blocks (no confidence cut), so a pass has 8 x users rows -- one recorded graph set a
         // user count instead of one a row total
         full_drafts_ = nu > 1;
+        const bool sq1 = sps && (*sps)[size_t(i)].temp > 0.f && sample_drafts;
+        if (sq1) { dsp_ = &(*sps)[size_t(i)]; drng_ = (*rngs)[size_t(i)]; }
         draft_block(ts[i], p);
+        if (sq1) for (int e = 0; e < 7; ++e) udq_[size_t(i) * 7 + size_t(e)] = dq_[e];
+        dsp_ = nullptr; drng_ = nullptr;
         full_drafts_ = false;
         dmax_ = 7;
         const int M = std::min(dn_, rows_each - 1) + 1;
@@ -1301,12 +1310,44 @@ std::vector<std::vector<int>> Engine::mtp_step_multi(const std::vector<int>& us,
     verify_ = all_logits_ = false;
     int nx[kMaxRows];
     final_tokens(R, nx);
+    bool any_s = false;
+    for (int i = 0; i < nu && sps; ++i) any_s = any_s || (*sps)[size_t(i)].temp > 0.f;
+    float* scv = scv_;
+    int* sci = sci_;
+    if (any_s) {   // every row's top-KC (both cards merged) once; each sampled user takes its rows
+        if (!vlog_) throw std::runtime_error("mtp_step_multi: verify logits unknown");
+        topk_rows(vlog_, vlog_ld_, vlog_n_, R, vlog_base_, vlog_cap_, KC);
+        cands(R, scv, sci);
+    }
     mark(1);
     std::vector<std::vector<int>> out;
     out.resize(size_t(nu));
     for (int i = 0; i < nu; ++i) {
         const UBlock& B = bl[size_t(i)];
         int a = 0;
+        if (sps && (*sps)[size_t(i)].temp > 0.f) {   // mtp_step_s's acceptance on this user's rows
+            const Samp& sp = (*sps)[size_t(i)];
+            std::mt19937_64& rng = *(*rngs)[size_t(i)];
+            const bool sq = sample_drafts;
+            std::uniform_real_distribution<double> U(0.0, 1.0);
+            int nxs = -1;
+            for (int k = 0; k < B.M; ++k) {
+                const Dist d = ink_dist(scv + (B.r0 + k) * KC, sci + (B.r0 + k) * KC, sp);
+                if (k == B.M - 1) { nxs = ink_draw(d, U(rng), -1); break; }
+                const int dt = dr[B.r0 + k + 1];
+                const double pd = ink_prob(d, dt);
+                if (sq) {
+                    const double qd = ink_prob(udq_[size_t(i) * 7 + size_t(k)], dt);
+                    if (qd > 0.0 && U(rng) < std::min(1.0, pd / qd)) { ++a; continue; }
+                    nxs = ink_draw_residual(d, udq_[size_t(i) * 7 + size_t(k)], U(rng));
+                    break;
+                }
+                if (U(rng) < pd) { ++a; continue; }
+                nxs = ink_draw(d, U(rng), dt);
+                break;
+            }
+            nx[B.r0 + a] = nxs;
+        } else
         while (a < B.M - 1 && nx[B.r0 + a] == dr[B.r0 + a + 1]) ++a;
         use_user(B.u);
         commit_user(B.u, B.p, a, B.r0);
@@ -1337,7 +1378,7 @@ void Engine::topk_rows(const float* lg, int ld, int V, int n, int base, float ca
     constexpr int K = KC;
     const int KR = std::max(1, std::min(K, kk));   // rounds
     const int per = 4096, G = (V + per - 1) / per;
-    if (G > 64 || n > 8 || n < 1) throw std::runtime_error("topk_rows: shape");
+    if (G > 64 || n > kMaxRows || n < 1) throw std::runtime_error("topk_rows: shape");
     float* pv = tkpv_;
     int* pi = tkpi_;
     q_.parallel_for<InkTopK1>(sycl::nd_range<1>(size_t(n) * G * 256, 256), [=](sycl::nd_item<1> it) {

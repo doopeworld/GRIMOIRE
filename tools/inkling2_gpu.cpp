@@ -360,8 +360,8 @@ struct TPX {
     } sbar;
     float bv[2][64] = {};   // final tokens: each card's best (value, index) per verify row (up to 64: several users)
     int bi[2][64] = {};
-    float cv[2][8 * 32] = {};   // sampling: each card's top-32 (value, global id) per verify row
-    int ci[2][8 * 32] = {};
+    float cv[2][64 * 32] = {};   // sampling: each card's top-32 (value, global id) per verify row (64: several users)
+    int ci[2][64 * 32] = {};
     int counter[2] = {0, 0};
 };
 
@@ -572,11 +572,13 @@ public:
     int user() const { return user_; }
     int users() const { return int(uS_.size()); }
     int user_pos(int u) const { return uS_.empty() || u == user_ ? pos_ : upos_[size_t(u)]; }
-    std::vector<std::vector<int>> mtp_step_multi(const std::vector<int>& us, const std::vector<int>& ts, int rows_each);
     // ---- sampling (OpenAI server): temperature / top-k / top-p, exact speculative sampling on the verify rows
     static constexpr int KC = 32;   // candidates kept per row (top_k above 32 or off is clamped to 32)
     struct Samp { float temp = 0.f, top_p = 1.f; int top_k = 0; };
     struct Dist { int n = 0; int id[KC]; double p[KC]; };   // processed distribution over the kept candidates
+    // several users: sps / rngs (optional, a user each) = its sampling (temperature 0 = greedy) and random stream
+    std::vector<std::vector<int>> mtp_step_multi(const std::vector<int>& us, const std::vector<int>& ts, int rows_each,
+                                                 const std::vector<Samp>* sps = nullptr, const std::vector<std::mt19937_64*>* rngs = nullptr);
     bool sample_drafts = !std::getenv("INK_GREEDY_DRAFTS");   // sampling requests: drafts drawn from the drafter's q (exact p/q test)
     std::vector<int> mtp_step_s(int t, const Samp& sp, std::mt19937_64& rng, const int* forced = nullptr, int nf = 0);
     int sample_last(const Samp& sp, std::mt19937_64& rng);   // after prefill: the next token drawn from the last row
@@ -780,6 +782,9 @@ private:
     const Samp* dsp_ = nullptr;         // set while mtp_step_s drafts: draft tokens sampled from q
     std::mt19937_64* drng_ = nullptr;
     Dist dq_[7];                        // q of each sampled draft
+    Dist udq_[kMaxSeq * 7];             // several users: each sampled user's q (7 drafts a user)
+    float scv_[kMaxRows * KC];          // several users: every verify row's top-KC (sampled users' acceptance)
+    int sci_[kMaxRows * KC];
     int dtok_h_[8] = {};
     int dmax_ = 7, dn_ = 7;             // drafts asked for / produced by the last draft_block
     int last_rows_ = 8;
@@ -863,7 +868,8 @@ private:
     void f2_layers(int U, const int* ts, const int* ps, const int* us);
     void f2_head(int U);
     void f2_pick(int t, int i);
-    void f2_block_multi(int U, const int* ts, const int* ps, const int* us, int* out, int* dn);
+    void f2_block_multi(int U, const int* ts, const int* ps, const int* us, int* out, int* dn,
+                        const Samp* const* sps = nullptr, std::mt19937_64* const* rngs = nullptr, Dist* dqs = nullptr);
     void f2_commit(int p0, int m0, int rows);
   public:
     void load_drafter(const std::string& model_dir);   // INK_DFLASH2=<dir>: DFlash2, else the release's DSpark (mtp.safetensors)
@@ -1518,7 +1524,8 @@ void Engine::load_rest() {
     if (i8v_) logitsR_ = dev_.zeros<float>(size_t(kMaxRows) * vrows_);
     if (i8v_) { int mx = 0; for (const auto& Ly : L_) mx = std::max(mx, Ly.NA + Ly.NB + Ly.NC); projAll_ = dev_.zeros<float>(size_t(kMaxRows) * mx); }
     amxm_v_ = dev_.zeros<float>(size_t(kMaxRows) * 64); amxm_i_ = dev_.zeros<int>(size_t(kMaxRows) * 64);
-    tkv_ = dev_.zeros<float>(8 * KC); tki_ = dev_.zeros<int>(8 * KC); tkpv_ = dev_.zeros<float>(size_t(8) * 64 * KC); tkpi_ = dev_.zeros<int>(size_t(8) * 64 * KC);
+    tkv_ = dev_.zeros<float>(size_t(kMaxRows) * KC); tki_ = dev_.zeros<int>(size_t(kMaxRows) * KC);
+    tkpv_ = dev_.zeros<float>(size_t(kMaxRows) * 64 * KC); tkpi_ = dev_.zeros<int>(size_t(kMaxRows) * 64 * KC);
     g_info_ = dev_.zeros<int>(4096);
     grpcnt_ = dev_.zeros<int>(16);
     {
@@ -5898,7 +5905,12 @@ int serve_main(int argc, char** argv) {
             U.ngen = 1;
             return {};
         }
-        if (plan.kind == 2) return E.mtp_step_multi(plan.us, plan.ts, 8);
+        if (plan.kind == 2) {
+            std::vector<Engine::Samp> sps;
+            std::vector<std::mt19937_64*> rgs;
+            for (int u : plan.us) { sps.push_back(mu[size_t(u)].sp); rgs.push_back(&mu[size_t(u)].rng); }
+            return E.mtp_step_multi(plan.us, plan.ts, 8, &sps, &rgs);
+        }
         if (plan.kind == 3) {
             MUser& U = mu[size_t(plan.u)];
             E.use_user(plan.u);
@@ -6094,20 +6106,14 @@ int serve_main(int argc, char** argv) {
                     MUser& U = mu0[size_t(u)];
                     if (!U.on) continue;
                     if (eng[0]->user_pos(u) + 8 > eng[0]->limit()) { finish(U, "length", fd); continue; }
-                    if (!U.sampled) { us.push_back(u); ts.push_back(U.t); }
+                    us.push_back(u); ts.push_back(U.t);   // greedy and sampled users in one step
                 }
                 if (!us.empty()) {
                     plan = MPlan{2, ServeReq{}, 0, us, ts};
                     const auto o = run_plan(fd);
                     for (size_t i = 0; i < us.size(); ++i) take(us[i], o[i], fd);
                 }
-                for (int u = 0; u < users; ++u) {   // sampled requests: their own steps (for now)
-                    MUser& U = mu0[size_t(u)];
-                    if (!U.on || !U.sampled) continue;
-                    plan = MPlan{3, ServeReq{}, u, {}, {U.t}};
-                    const auto o = run_plan(fd);
-                    take(u, o[0], fd);
-                }
+
             }
             ::shutdown(fd, SHUT_RDWR);
             rd.join();

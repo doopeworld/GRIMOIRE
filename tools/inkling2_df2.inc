@@ -303,11 +303,16 @@ void Engine::f2_block(int t, int p) {
 
 // several users: every user's block in one pass (the drafter's weights read once for all), then each user's selector
 // and walk; out[8 i ..] = user i's [t, drafts], dn[i] its draft count.  Per row the arithmetic of the user alone.
-void Engine::f2_block_multi(int U, const int* ts, const int* ps, const int* us, int* out, int* dn) {
+void Engine::f2_block_multi(int U, const int* ts, const int* ps, const int* us, int* out, int* dn,
+                            const Samp* const* sps, std::mt19937_64* const* rngs, Dist* dqs) {
     f2_layers(U, ts, ps, us);
     f2_head(U);
     for (int i = 0; i < U; ++i) {
+        const bool sq = sps && sps[i];   // a sampled user's drafts drawn from q (dqs[7 i ..] = its q)
+        if (sq) { dsp_ = sps[i]; drng_ = rngs[i]; }
         f2_pick(ts[i], i);
+        if (sq && dqs) for (int e = 0; e < 7; ++e) dqs[size_t(i) * 7 + size_t(e)] = dq_[e];
+        dsp_ = nullptr; drng_ = nullptr;
         std::memcpy(out + 8 * i, dtok_h_, 8 * sizeof(int));
         dn[i] = dn_;
     }
@@ -614,7 +619,7 @@ void Engine::f2_pick(int t, int i) {
         }
         dtok_h_[1 + e] = f2h_id_[e * 16 + pick];
         prev = pick;
-        if ((samp && dtau_ > 0.0 && dcum < dtau_) || (!samp && gt > 0.0 && conf < gt)) { dn_ = e + 1; break; }
+        if ((samp && dtau_ > 0.0 && dcum < dtau_ && !full_drafts_) || (!samp && gt > 0.0 && conf < gt)) { dn_ = e + 1; break; }
     }
     for (int e = dn_; e < 7; ++e) dtok_h_[1 + e] = dtok_h_[dn_];   // unused rows: any valid id
     q_.memcpy(d_.dtok, dtok_h_, 8 * sizeof(int)).wait();
