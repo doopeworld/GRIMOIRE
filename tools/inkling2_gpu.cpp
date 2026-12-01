@@ -83,6 +83,10 @@ sycl::event ink_dense_es(sycl::queue& q, const uint16_t* W, int N, int K, const 
 // INK_DENSE_ES: 0 = oneDNN for full chunks, the joint_matrix GEMM (InkMoeG<2>) otherwise (old); 1 = the ESIMD GEMM
 // for the rows oneDNN does not take (default); 2 = the ESIMD GEMM for every prompt GEMM
 static int dense_es_mode() { static const int m = std::getenv("INK_DENSE_ES") ? std::atoi(std::getenv("INK_DENSE_ES")) : 1; return m; }
+// INK_DENSE_PAD (rows, default 2432): a prompt GEMM of at least that many rows (but not a full chunk) runs oneDNN's
+// full-chunk primitive on the padded row count (the rows past M are scratch nobody reads): MEASURED 12-01 one B70
+// pass, oneDNN 4096 rows 93 ms against the ESIMD GEMM's ~0.0385 ms a row (break-even ~2,420 rows); 0 = off
+static int dense_pad_rows() { static const int m = std::getenv("INK_DENSE_PAD") ? std::atoi(std::getenv("INK_DENSE_PAD")) : 2432; return m; }
 struct InkXArgs {
     const uint8_t* codes; const uint8_t* scales;
     const float* amax; const float* den;
@@ -1677,6 +1681,12 @@ void Engine::dense(const uint16_t* W, int N, int K, const float* x, size_t ldx, 
     // full prompt chunks: oneDNN (faster; its per-M kernels are built once for M = chunk); any other row count:
     // the own BF16 GEMM, which needs no per-M setup (oneDNN cost ~450 ms on a new 512-row prompt)
     static const bool use_onednn = std::getenv("INK_DENSE_ONEDNN") != nullptr;
+    if (M >= 32 && xb && !use_onednn && dense_pad_rows() > 0 && M >= dense_pad_rows() && M < mmax_ && dense_es_mode() != 2 &&
+        ldy == size_t(N)) {
+        b70::QuantWeight w;
+        w.fmt = b70::Fmt::BF16; w.N = N; w.K = K; w.payload = reinterpret_cast<const uint8_t*>(W); w.row_bytes = int64_t(K) * 2;
+        if (b70::gemm_fast_supported(w, mmax_)) { b70::launch_gemm_fast(q_, w, reinterpret_cast<const bf16x*>(xb), y, mmax_); return; }
+    }
     if (M >= 32 && xb && !use_onednn && K % 32 == 0 && (M != mmax_ || dense_es_mode() == 2)) {
         if (ldy != size_t(N)) throw std::runtime_error("dense: output pitch must be N");
         if (dense_es_mode() >= 1) ink_dense_es(q_, W, N, K, xb, y, M);
@@ -2287,7 +2297,11 @@ void Engine::gates(const GateBatch& b, const Layer& Ly, const int* ctrl, int M, 
             wg.fmt = wf.fmt = b70::Fmt::BF16; wg.N = wf.N = h; wg.K = wf.K = rank; wg.row_bytes = wf.row_bytes = int64_t(rank) * 2;
             wg.payload = reinterpret_cast<const uint8_t*>(b.j[j].gain);
             wf.payload = reinterpret_cast<const uint8_t*>(b.j[j].forget);
-            if (rank % 32 == 0 && !std::getenv("INK_DENSE_ONEDNN") && (M != mmax_ || dense_es_mode() == 2)) {
+            const bool padg = dense_pad_rows() > 0 && M >= dense_pad_rows() && M < mmax_ && dense_es_mode() != 2;
+            if (padg) {   // the full-chunk primitive on the padded rows (see dense_pad_rows)
+                b70::launch_gemm_fast(q_, wg, reinterpret_cast<const bf16x*>(lb), G, mmax_);
+                b70::launch_gemm_fast(q_, wf, reinterpret_cast<const bf16x*>(lb), F, mmax_);
+            } else if (rank % 32 == 0 && !std::getenv("INK_DENSE_ONEDNN") && (M != mmax_ || dense_es_mode() == 2)) {
                 if (dense_es_mode() >= 1) {
                     ink_dense_es(q_, b.j[j].gain, h, rank, lb, G, M);
                     ink_dense_es(q_, b.j[j].forget, h, rank, lb, F, M);
