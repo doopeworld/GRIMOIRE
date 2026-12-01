@@ -54,7 +54,7 @@ using bf16x = sycl::ext::oneapi::bfloat16;
 template <int M> class InkGemv;
 class InkMix; class InkRms; class InkGateCat; class InkGateBlend; class InkEmbed; class InkPost; class InkAtt1; class InkAtt2;
 class InkAttB; class InkAtt3; class InkResid; class InkTopk; class InkMlpConv; class InkArg1; class InkArg2; class InkPos; class InkGu; class InkDown;
-class InkQuantT; template <int> class InkGemvT8; class InkMail; class InkRMN; class InkPosP; class InkPPPack; class InkPPUnpack; class InkGateLow; class InkRouteTopk; class InkAddRoundH; class InkMixS; class InkBias; class InkBiasT; class InkPostR; class InkHist; class InkGather; class InkCombine; class InkDqNv; class InkDqMx; class InkActP; class InkOutB; class InkLowB; class InkGateBlendM; class InkMixNormP; class InkGateBlendN; class InkPPUnpack2; class InkAttT; class InkAddRound; class InkPartial;
+class InkQuantT; template <int> class InkGemvT8; class InkMail; class InkRMN; class InkPosP; class InkPPPack; class InkPPUnpack; class InkGateLow; class InkRouteTopk; class InkAddRoundH; class InkMixS; class InkBias; class InkBiasT; class InkPostR; class InkCombineV; class InkHist; class InkGather; class InkCombine; class InkDqNv; class InkDqMx; class InkActP; class InkOutB; class InkLowB; class InkGateBlendM; class InkMixNormP; class InkGateBlendN; class InkPPUnpack2; class InkAttT; class InkAddRound; class InkPartial;
 template <int M> class InkGemvM;
 template <int M> class InkGemvT;
 template <int M> class InkGemvTM;
@@ -251,7 +251,9 @@ struct Slot {
     float* vz = nullptr;
 };
 
-struct MixJob { int rows[kMixRows]; int n; const float* query; int out; };
+// cat[k] != null (prompt rows, InkMix): also the row's RMS-normalized bf16 copy at cat[k] + m * 2 hidden (GateCat's
+// arithmetic and reduction order: the message gates' GEMM input written by the mix that makes the row)
+struct MixJob { int rows[kMixRows]; int n; const float* query; int out; uint16_t* cat[3] = {nullptr, nullptr, nullptr}; };
 struct MixBatch { MixJob j[4]; int count; };
 // prompt rows: [residual step] + depth mix of 1..3 queries over the same rows + each query's RMS norm, bf16 out
 struct MNArgs {
@@ -614,7 +616,8 @@ private:
     void mix_small(const MixBatch& b, int M, int m0);
     void resid_mix_norm(const uint16_t* aconv, float* ahist, int br, const MixJob& J, const uint16_t* nw, int nout);
     void rms(const NormBatch& b, int M, int m0 = 0);
-    void gates(const GateBatch& b, const Layer& Ly, const int* ctrl, int M, const uint16_t* const* nw = nullptr, uint16_t* const* nout = nullptr);
+    void gates(const GateBatch& b, const Layer& Ly, const int* ctrl, int M, const uint16_t* const* nw = nullptr, uint16_t* const* nout = nullptr,
+               bool cat_done = false);
     void experts_decode(const Layer& Ly);
     void experts_prompt(const Layer& Ly, int M);
     void experts_combine(int M, int mr0, int mr1);
@@ -1811,7 +1814,7 @@ void Engine::mix(const MixBatch& b, int M, int m0) {
     float* pool = pool_;
     const int h = h_;
     const size_t RS = rs_;
-    const float f = 1.f / std::sqrt(float(h));
+    const float f = 1.f / std::sqrt(float(h)), eps = c_.eps;
     constexpr int WG = 256, PT = 9;
     if (h > WG * PT) throw std::runtime_error("mix: hidden > 2304");
     q_.submit([&](sycl::handler& cgh) {
@@ -1862,15 +1865,34 @@ void Engine::mix(const MixBatch& b, int M, int m0) {
             for (int r = 0; r < kMixRows; ++r)
                 if (r < n) { sc[r] = sycl::exp(sc[r] - high); sum += sc[r]; }
             float* out = pool + size_t(J.out) * RS + mo;
+            float ov[PT];
 #pragma unroll
             for (int t = 0; t < PT; ++t) {
                 const int i = lid + t * WG;
+                ov[t] = 0.f;
                 if (i >= h) continue;
                 float o = 0.f;
 #pragma unroll
                 for (int r = 0; r < kMixRows; ++r)
                     if (r < n) o += (v[r][t] * inv[r]) * (sc[r] / sum);
                 out[i] = o;
+                ov[t] = o;
+            }
+            if (J.cat[0]) {   // uniform per work-group
+                float sq = 0.f;
+#pragma unroll
+                for (int t = 0; t < PT; ++t) if (lid + t * WG < h) sq += ov[t] * ov[t];
+                sq = sycl::reduce_over_group(it.get_group(), sq, sycl::plus<float>());
+                const float ir = 1.f / sycl::sqrt(sq / float(h) + eps);
+                const size_t co = size_t(m0 + gi / cnt) * 2 * h;
+#pragma unroll
+                for (int t = 0; t < PT; ++t) {
+                    const int i = lid + t * WG;
+                    if (i >= h) continue;
+                    const uint16_t bv = tobf(bfr(ov[t] * ir));
+#pragma unroll
+                    for (int k = 0; k < 3; ++k) if (J.cat[k]) J.cat[k][co + i] = bv;
+                }
             }
         });
     });
@@ -2020,7 +2042,7 @@ void Engine::rms(const NormBatch& b, int M, int m0) {
 }
 
 // gate(cur, msg): low = dense([norm(cur), norm(msg)], down, rank); out = (1 - tanh(forget.low)) cur + tanh(gain.low) msg
-void Engine::gates(const GateBatch& b, const Layer& Ly, const int* ctrl, int M, const uint16_t* const* nw, uint16_t* const* nout) {
+void Engine::gates(const GateBatch& b, const Layer& Ly, const int* ctrl, int M, const uint16_t* const* nw, uint16_t* const* nout, bool cat_done) {
     float* pool = pool_;
     float* xcat = xcat_;
     uint16_t* xcatb = xcatb_;
@@ -2054,7 +2076,7 @@ void Engine::gates(const GateBatch& b, const Layer& Ly, const int* ctrl, int M, 
         });
     } else {
     const bool f32cat = M < 32;
-    q_.parallel_for<InkGateCat>(sycl::nd_range<1>(size_t(b.count) * M * 256, 256), [=](sycl::nd_item<1> it) {
+    if (!cat_done) q_.parallel_for<InkGateCat>(sycl::nd_range<1>(size_t(b.count) * M * 256, 256), [=](sycl::nd_item<1> it) {
         const int gi = int(it.get_group(0)), jb = gi / M, m = gi % M;
         const GateJob& J = b.j[jb];
         const int lid = int(it.get_local_id(0));
@@ -2717,6 +2739,27 @@ void Engine::experts_combine(int M, int mr0, int mr1) {
             });
             return;
         }
+        // bf16 expert outputs (prompt rows): 8 channels a work-item, 16-byte loads; each channel's sum in the same order
+        if (outq && h % 8 == 0) {
+            q_.parallel_for<InkCombineV>(sycl::range<1>(total / 8), [=](sycl::id<1> id) {
+                const size_t t = id[0] * 8, m = t / h, ch = t % h;
+                float acc[8];
+#pragma unroll
+                for (int c = 0; c < 8; ++c) acc[c] = 0.f;
+                for (int s = 0; s < TK; ++s) {
+                    const int e = sl[m * TK + s];
+                    if (e >= e0 && e < e0 + en) {
+                        const float ws = w[m * TK + s];
+                        const sycl::vec<uint16_t, 8> v = *reinterpret_cast<const sycl::vec<uint16_t, 8>*>(outq + size_t(pp[m * TK + s]) * h + ch);
+#pragma unroll
+                        for (int c = 0; c < 8; ++c) acc[c] += ws * bfw(v[c]);
+                    }
+                }
+#pragma unroll
+                for (int c = 0; c < 8; ++c) yb[t + c] = tp ? acc[c] : bfr(acc[c]);
+            });
+            return;
+        }
         q_.parallel_for<InkCombine>(sycl::range<1>(total), [=](sycl::id<1> id) {
             const size_t t = id[0], m = t / h, ch = t % h;
             float acc = 0.f;
@@ -3148,6 +3191,10 @@ void Engine::run(int M) {
             copy(PRE, HID);
             bank = pre_bank;
         }
+        // prompt rows of a message visit: the mixes also write the attention gates' normalized bf16 inputs (GateCat's
+        // work; same arithmetic and reductions); INK_NO_CATF=1 = GateCat (MEASURED 12-01: GateCat 25 ms a 4K pass)
+        static const bool catf_on = !std::getenv("INK_NO_CATF") && !std::getenv("INK_NO_FUSE_GLUE");
+        const bool catf = catf_on && M >= 64 && v.has_message;
         if (v.has_message) {
             const size_t off = size_t(i - c_.loop_start) * 2 * h;
             MixBatch mb{};
@@ -3156,6 +3203,7 @@ void Engine::run(int M) {
             mb.j[2] = job(prev_bank, PREV, xkv_ + off + h, M2);
             mb.j[3] = job(prev_bank, PREV, xq_ + off + h, M3);
             mb.count = 4;
+            if (catf) for (int j = 0; j < 3; ++j) mb.j[j].cat[0] = xcatb_ + size_t(j) * MM * 2 * h + h;   // the gates' msg halves
             mix(mb, M);
         }
         int in[3] = {HID, HID, HID};
@@ -3179,6 +3227,10 @@ void Engine::run(int M) {
             MixBatch mb{};
             const int nin = v.sliding ? 1 : 3;
             for (int j = 0; j < nin; ++j) mb.j[j] = job(bank, HID, Ly.aq + (v.sliding ? 0 : size_t(j) * h), X0 + j);
+            if (catf) {   // the gates' cur halves (a window visit's one mix is all three gates' cur)
+                if (v.sliding) for (int k = 0; k < 3; ++k) mb.j[0].cat[k] = xcatb_ + size_t(k) * MM * 2 * h;
+                else for (int j = 0; j < 3; ++j) mb.j[j].cat[0] = xcatb_ + size_t(j) * MM * 2 * h;
+            }
             mb.count = nin;
             mix(mb, M);
             for (int j = 0; j < 3; ++j) in[j] = v.sliding ? X0 : X0 + j;
@@ -3195,7 +3247,7 @@ void Engine::run(int M) {
             const bool fuse_g = fuse_glue && M >= 32;
             const uint16_t* gw[3] = {Ly.nq, Ly.nk, Ly.nv};
             uint16_t* go[3] = {nb_, nb_ + size_t(MM) * h, nb_ + 2 * size_t(MM) * h};
-            gates(gb, Ly, ctrl, M, fuse_g ? gw : nullptr, fuse_g ? go : nullptr);
+            gates(gb, Ly, ctrl, M, fuse_g ? gw : nullptr, fuse_g ? go : nullptr, catf);
             for (int j = 0; j < 3; ++j) in[j] = G0 + j;
             normed = fuse_g;
         }
