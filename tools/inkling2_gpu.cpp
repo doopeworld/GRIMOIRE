@@ -83,6 +83,11 @@ sycl::event ink_dense_bf16(sycl::queue& q, const uint16_t* W, int N, int K, cons
 sycl::event ink_dense_es(sycl::queue& q, const uint16_t* W, int N, int K, const uint16_t* x, float* y, int M);
 sycl::event ink_seg_wait(sycl::queue& q, const uint32_t* flag, const uint32_t* epoch, uint32_t* err);
 sycl::event ink_seg_send(sycl::queue& q, const float* src, float* dst, int n, const uint32_t* epoch, uint32_t* flag);
+// mirrors of tools/inkling2_moe_gemm.cpp's argument structs (keep identical)
+struct InkBJobs { const uint16_t* W[3]; const uint16_t* X[3]; float* Y[3]; int njobs, N, K, M; int64_t row_bytes; };
+struct InkI8Seg { const int8_t* W; const float* S; int Kp; int64_t row_bytes; int M, N, e1, e2; const uint16_t* X[3]; float* Y[3]; };
+sycl::event ink_bf16_smallm_jobs(sycl::queue& q, const InkBJobs& a);
+sycl::event ink_i8_smallm_seg(sycl::queue& q, const InkI8Seg& a);
 // INK_SEG_DEV=1: two-card decode segments wait on the device for the peer's partial (flag after data), all segments of
 // a step submitted at once (no host meeting between them)
 static bool seg_dev_on() { static const bool m = std::getenv("INK_SEG_DEV") && std::atoi(std::getenv("INK_SEG_DEV")) == 1; return m; }
@@ -2334,7 +2339,26 @@ void Engine::gates(const GateBatch& b, const Layer& Ly, const int* ctrl, int M, 
             xcatb[o + i] = tobf(a); xcatb[o + h + i] = tobf(c);
         }
     });
-    for (int j = 0; j < b.count; ++j)
+    // verify rows, two or three jobs: their GEMVs in one launch (each job the single launch's plan): INK_GATEJ=0 off
+    static const bool gatej = !(std::getenv("INK_GATEJ") && std::atoi(std::getenv("INK_GATEJ")) == 0);
+    bool jobs_done = false;
+    if (gatej && gsmv_ && M >= 2 && M <= 8 && b.count >= 2 && b.count <= 3) {
+        InkBJobs ja{};
+        bool ok = true;
+        for (int j = 0; j < b.count && ok; ++j) {
+            b70::QuantWeight w;
+            w.fmt = b70::Fmt::BF16; w.N = rank; w.K = 2 * h; w.payload = reinterpret_cast<const uint8_t*>(Ly.cdown[ctrl[j]]);
+            w.row_bytes = int64_t(2 * h) * 2;
+            ja.W[j] = Ly.cdown[ctrl[j]]; ja.X[j] = xcatb + size_t(j) * MM * 2 * h; ja.Y[j] = low + size_t(j) * MM * rank;
+            ok = b70::bf16_smallm_ok(w, M, ja.X[j], ja.Y[j]);
+        }
+        if (ok) {
+            ja.njobs = b.count; ja.N = rank; ja.K = 2 * h; ja.M = M; ja.row_bytes = int64_t(2 * h) * 2;
+            ink_bf16_smallm_jobs(q_, ja);
+            jobs_done = true;
+        }
+    }
+    for (int j = 0; j < b.count && !jobs_done; ++j)
         if (M == 1) gemvt<0>(Ly.cdownT[ctrl[j]], rank, 2 * h, 32, xcat + size_t(j) * MM * 2 * h, low + size_t(j) * MM * rank, rank, nullptr, nullptr, rank, nullptr, nullptr);
         else if (M <= 8 && gsmv_ && gsm_dense(Ly.cdown[ctrl[j]], rank, 2 * h, xcatb + size_t(j) * MM * 2 * h, low + size_t(j) * MM * rank, M)) {
         } else if (M <= 8) {
@@ -3569,6 +3593,26 @@ void Engine::run(int M) {
             split_proj(NA, NB, NC, M);
         } else if (i8v_ && M >= 2 && M <= 8 && Ly.WpR && [&] {
                 const uint16_t* xs[3] = {xpad_, same ? xpad_ : xpad_ + size_t(8) * kp_, same ? xpad_ : xpad_ + 2 * size_t(8) * kp_};
+                // one launch for the three segments (each its own input / output, the single launches' plan): INK_PROJ1=0 off
+                static const bool proj1 = !(std::getenv("INK_PROJ1") && std::atoi(std::getenv("INK_PROJ1")) == 0);
+                if (proj1 && (NA + NB + NC) / 16 < 1024 && kp_ < 12288) {
+                    auto ok = [&](int r0, int n, const uint16_t* X, float* Y) {
+                        b70::QuantWeight w;
+                        w.fmt = b70::Fmt::INT8; w.N = n; w.K = kp_; w.row_bytes = kp_; w.row_scales = 1;
+                        w.payload = reinterpret_cast<const uint8_t*>(Ly.WpR) + size_t(r0) * kp_;
+                        w.scales = Ly.WpS + r0;
+                        return b70::fp8_smallm_ok(w, M, X, Y);
+                    };
+                    if (ok(0, NA, xs[0], projA_) && ok(NA, NB, xs[1], projB_) && ok(NA + NB, NC, xs[2], projC_)) {
+                        InkI8Seg sa{};
+                        sa.W = Ly.WpR; sa.S = Ly.WpS; sa.Kp = kp_; sa.row_bytes = kp_; sa.M = M;
+                        sa.N = NA + NB + NC; sa.e1 = NA; sa.e2 = NA + NB;
+                        sa.X[0] = xs[0]; sa.X[1] = xs[1]; sa.X[2] = xs[2];
+                        sa.Y[0] = projA_; sa.Y[1] = projB_; sa.Y[2] = projC_;
+                        ink_i8_smallm_seg(q_, sa);
+                        return true;
+                    }
+                }
                 return i8_small(Ly.WpR, Ly.WpS, 0, NA, kp_, xs[0], projA_, M) && i8_small(Ly.WpR, Ly.WpS, NA, NB, kp_, xs[1], projB_, M) &&
                        i8_small(Ly.WpR, Ly.WpS, NA + NB, NC, kp_, xs[2], projC_, M);
             }()) {

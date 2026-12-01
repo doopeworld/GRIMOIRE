@@ -1451,6 +1451,8 @@ sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g0) {
 // epoch into our flag, on its in-order queue (the flag lands after the data).  The flag is read past the caches (host
 // memory over PCIe).  A bounded spin: on a timeout the error word is set and the segment goes on (no hang).
 // ---------------------------------------------------------------------------------------------------------------
+struct InkBJobs { const uint16_t* W[3]; const uint16_t* X[3]; float* Y[3]; int njobs, N, K, M; int64_t row_bytes; };
+struct InkI8Seg { const int8_t* W; const float* S; int Kp; int64_t row_bytes; int M, N, e1, e2; const uint16_t* X[3]; float* Y[3]; };
 namespace { class InkSegWait; }
 sycl::event ink_seg_wait(sycl::queue& q, const uint32_t* flag, const uint32_t* epoch, uint32_t* err) {
     return q.submit([&](sycl::handler& h) {
@@ -1480,6 +1482,169 @@ sycl::event ink_seg_wait(sycl::queue& q, const uint32_t* flag, const uint32_t* e
             r[2] = want;
             r[3] = 0u;
             es::block_store<uint32_t, 4>(err, r);
+        });
+    });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Fewer decode launches, the same sums.  (1) ink_bf16_smallm_jobs: GRIMOIRE's bf16_smallm_impl<1> (src/gemm_fast.cpp)
+// over up to three jobs of one shape (the gates' low rows: one weight / input / output per job) in one launch -- each
+// job's tiles run exactly the single launch's plan (KS, kc, TPT from N and K).  (2) ink_i8_smallm_seg: fp8_smallm_impl
+// <1, true> (src/int4_smallm.hpp) over the three attention projection segments of one INT8 weight, each segment with
+// its own input and output -- a 16-row tile never crosses a segment, and the caller checks the single launches' plan
+// (< 1024 tiles, K < 12288) so KS / kc are theirs.
+// ---------------------------------------------------------------------------------------------------------------
+namespace { class InkBf16Jobs; class InkI8SegK; }
+sycl::event ink_bf16_smallm_jobs(sycl::queue& q, const InkBJobs& a) {
+    constexpr int CT = 16;
+    const int N = a.N, K = a.K, M = a.M;
+    const int tiles = N / CT;
+    int KS = 1;
+    while (KS < 16 && tiles * KS < 4096 && K / (KS * 2) >= 64) KS *= 2;
+    int kc = (K + KS - 1) / KS;
+    kc = (kc + 31) / 32 * 32;
+    KS = (K + kc - 1) / kc;
+    int TPT = 1;
+    while (TPT * KS < 8 && TPT * 2 * KS <= 32) TPT *= 2;
+    const int groups = (tiles + TPT - 1) / TPT;
+    const unsigned PW = unsigned(K) * 2 - 1, PH = unsigned(N) - 1, PP = unsigned(a.row_bytes) - 1;
+    const unsigned XW = unsigned(K) * 2 - 1, XH = unsigned(M) - 1;
+    const unsigned YW = unsigned(N) * 4 - 1;
+    const InkBJobs A = a;
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for<InkBf16Jobs>(sycl::nd_range<1>(size_t(groups) * A.njobs * TPT * KS, size_t(TPT) * KS),
+                                    [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            namespace es = sycl::ext::intel::esimd;
+            namespace xmx = sycl::ext::intel::esimd::xmx;
+            using bf = sycl::ext::oneapi::bfloat16;
+            es::slm_init<32 * 128 * 4>();
+            const int g = int(it.get_group(0)), job = g / groups, gl = g % groups;
+            const uint32_t* payw = reinterpret_cast<const uint32_t*>(job == 0 ? A.W[0] : (job == 1 ? A.W[1] : A.W[2]));
+            const bf* X = reinterpret_cast<const bf*>(job == 0 ? A.X[0] : (job == 1 ? A.X[1] : A.X[2]));
+            float* Y = job == 0 ? A.Y[0] : (job == 1 ? A.Y[1] : A.Y[2]);
+            const int lid = int(it.get_local_id(0));
+            const int tw = lid / KS, ks = lid % KS;
+            const int tile = gl * TPT + tw;
+            const bool live = tile < tiles;
+            const int n0 = (live ? tile : 0) * CT;
+            const int kb = ks * kc;
+            const int ke = kb + kc < K ? kb + kc : K;
+            constexpr auto PFH = sycl::ext::oneapi::experimental::properties{
+                es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>};
+            es::simd<float, 128> acc = 0.0f;
+            if (live) {
+                for (int k = kb; k < ke; k += 32) {
+                    if (k + 64 < ke)
+                        es::prefetch_2d<uint32_t, 16, CT>(payw, PW, PH, PP, (k + 64) / 2, n0, PFH);
+                    es::simd<uint32_t, 128> b0 = es::load_2d<uint32_t, 8, CT, 1, true, false>(payw, PW, PH, PP, k / 2, n0);
+                    es::simd<uint32_t, 128> b1 = es::load_2d<uint32_t, 8, CT, 1, true, false>(payw, PW, PH, PP, k / 2 + 8, n0);
+                    es::simd<bf, 128> a0 = es::load_2d<bf, 16, 8>(X, XW, XH, XW, k, 0);
+                    es::simd<bf, 128> a1 = es::load_2d<bf, 16, 8>(X, XW, XH, XW, k + 16, 0);
+                    es::simd<float, 128> c = acc;
+                    c = xmx::dpas<8, 8, float, float, bf, bf>(c, b0.template bit_cast_view<bf>().read(), a0);
+                    c = xmx::dpas<8, 8, float, float, bf, bf>(c, b1.template bit_cast_view<bf>().read(), a1);
+                    acc = c;
+                }
+            }
+            if (KS > 1) {
+                es::slm_block_store<float, 128>(lid * 128 * 4, acc);
+                es::barrier();
+                if (ks != 0 || !live) return;
+                for (int i = 1; i < KS; ++i) acc += es::slm_block_load<float, 128>((tw * KS + i) * 128 * 4);
+            } else if (!live) {
+                return;
+            }
+            es::store_2d<float, 16, 8>(Y, YW, XH, YW, n0, 0, acc);
+        });
+    });
+}
+
+sycl::event ink_i8_smallm_seg(sycl::queue& q, const InkI8Seg& a) {
+    constexpr int CT = 16;
+    const int N = a.N, K = a.Kp, tiles = N / CT;
+    int KS = std::min(32, std::max(1, K / 256));   // launch_fp8_smallm's plan below 1024 tiles and K 12288
+    int kc = (K + KS - 1) / KS;
+    kc = (kc + 127) / 128 * 128;
+    KS = (K + kc - 1) / kc;
+    int TPT = 1;
+    while (TPT * KS < 8 && TPT * 2 * KS <= 32) TPT *= 2;
+    const int groups = (tiles + TPT - 1) / TPT;
+    const unsigned PW = unsigned(K) - 1, PH = unsigned(N) - 1, PP = unsigned(a.row_bytes) - 1;
+    const unsigned XW = unsigned(K) * 2 - 1, XH = unsigned(a.M) - 1;
+    const InkI8Seg A = a;
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for<InkI8SegK>(sycl::nd_range<1>(size_t(groups) * TPT * KS, size_t(TPT) * KS),
+                                 [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            namespace es = sycl::ext::intel::esimd;
+            namespace xmx = sycl::ext::intel::esimd::xmx;
+            using bf = sycl::ext::oneapi::bfloat16;
+            es::slm_init<32 * 128 * 4>();
+            const uint32_t* payw = reinterpret_cast<const uint32_t*>(A.W);
+            const int lid = int(it.get_local_id(0));
+            const int tw = lid / KS, ks = lid % KS;
+            const int tile = int(it.get_group(0)) * TPT + tw;
+            const bool live = tile < tiles;
+            const int n0 = (live ? tile : 0) * CT;
+            const int sg = n0 < A.e1 ? 0 : (n0 < A.e2 ? 1 : 2);
+            const bf* X = reinterpret_cast<const bf*>(sg == 0 ? A.X[0] : (sg == 1 ? A.X[1] : A.X[2]));
+            const int kb = ks * kc;
+            const int ke = kb + kc < K ? kb + kc : K;
+            constexpr auto PFH = sycl::ext::oneapi::experimental::properties{
+                es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>};
+            es::simd<float, 128> acc = 0.0f;
+            if (live) {
+                for (int k = kb; k < ke; k += 128) {
+                    if (k + 128 < ke) {
+                        es::prefetch_2d<uint32_t, 16, CT>(payw, PW, PH, PP, (k + 128) / 4, n0, PFH);
+                        es::prefetch_2d<uint32_t, 16, CT>(payw, PW, PH, PP, (k + 128) / 4 + 16, n0, PFH);
+                    }
+                    es::simd<uint32_t, 8 * CT> tq[4];
+#pragma unroll
+                    for (int s4 = 0; s4 < 4; ++s4) tq[s4] = es::load_2d<uint32_t, 8, CT, 1, true, false>(payw, PW, PH, PP, k / 4 + 8 * s4, n0);
+#pragma unroll
+                    for (int s4 = 0; s4 < 4; ++s4) {
+                        const int kk = k + 32 * s4;
+                        const es::simd<bf, 128> a0 = es::load_2d<bf, 16, 8>(X, XW, XH, XW, kk, 0);
+                        const es::simd<bf, 128> a1 = es::load_2d<bf, 16, 8>(X, XW, XH, XW, kk + 16, 0);
+                        es::simd<uint32_t, 128> vb[2];
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const es::simd<uint32_t, 16> wv = tq[s4].template select<16, 1>(j * CT);
+#pragma unroll
+                            for (int qb = 0; qb < 2; ++qb) {
+                                es::simd<uint32_t, 16> u0 = wv << (24 - 16 * qb);
+                                es::simd<uint32_t, 16> u1 = wv << (16 - 16 * qb);
+                                es::simd<float, 16> f0 = es::simd<int32_t, 16>(u0.template bit_cast_view<int32_t>().read() >> 24);
+                                es::simd<float, 16> f1 = es::simd<int32_t, 16>(u1.template bit_cast_view<int32_t>().read() >> 24);
+                                const es::simd<uint32_t, 16> pk = (f0.template bit_cast_view<uint32_t>().read() >> 16) |
+                                                                  (f1.template bit_cast_view<uint32_t>().read() & 0xFFFF0000u);
+                                const int kp = 2 * j + qb;
+                                vb[kp >> 3].template select<16, 1>((kp & 7) * 16) = pk;
+                            }
+                        }
+                        es::simd<float, 128> c = acc;
+                        c = xmx::dpas<8, 8, float, float, bf, bf>(c, vb[0].template bit_cast_view<bf>().read(), a0);
+                        c = xmx::dpas<8, 8, float, float, bf, bf>(c, vb[1].template bit_cast_view<bf>().read(), a1);
+                        acc = c;
+                    }
+                }
+            }
+            if (KS > 1) {
+                es::slm_block_store<float, 128>(lid * 128 * 4, acc);
+                es::barrier();
+                if (ks != 0 || !live) return;
+                for (int i = 1; i < KS; ++i) acc += es::slm_block_load<float, 128>((tw * KS + i) * 128 * 4);
+            } else if (!live) {
+                return;
+            }
+            const int s0 = sg == 0 ? 0 : (sg == 1 ? A.e1 : A.e2);
+            const int ns = sg == 0 ? A.e1 : (sg == 1 ? A.e2 - A.e1 : A.N - A.e2);
+            float* Y = sg == 0 ? A.Y[0] : (sg == 1 ? A.Y[1] : A.Y[2]);
+            const unsigned YW = unsigned(ns) * 4 - 1;
+            const es::simd<float, 16> sc = es::block_load<float, 16>(A.S + n0);
+#pragma unroll
+            for (int r = 0; r < 8; ++r) acc.template select<16, 1>(16 * r) *= sc;
+            es::store_2d<float, 16, 8>(Y, YW, XH, YW, n0 - s0, 0, acc);
         });
     });
 }
