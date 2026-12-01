@@ -433,6 +433,10 @@ public:
         unpack_ev_[buf] = e;
     }
     void sync_all() { q_.wait(); }
+    int head_row();   // ppm's first token: the head of row(N0, 0), picked across cards
+    // one pool row to / from host memory (ppm's first token: the last row's normed hidden, card 1 -> card 0)
+    void copy_row_out(int r, int m, float* host) { q_.memcpy(host, row(r, m), size_t(h_) * sizeof(float)).wait(); }
+    void copy_row_in(const float* host, int r, int m) { q_.memcpy(row(r, m), host, size_t(h_) * sizeof(float)).wait(); }
     // defer: load only the dense part; the caller (serve) plans the memory, then calls load_experts + alloc_context.
     // limit 0 with defer = "as long as fits" (the plan sets it; until then the model's maximum).
     Engine(sycl::queue& q, const std::string& dir, int limit, int chunk, int rank = 0, int world = 1, TPX* tpx = nullptr, bool defer = false)
@@ -554,6 +558,7 @@ private:
     float* tbl_d_ = nullptr;
     void allreduce(float* buf, size_t n);  // buf = bf(buf + peer's buf), both cards same bits
     int final_token(int m = 0);
+    void argmax_logits(bool raw_logits);
     void final_tokens(int n, int* out);
     void argmax_rows_v(const float* lg, int ld, int V, int n, int* out, float* val, int base);
     size_t rs_ = 0;
@@ -4779,6 +4784,14 @@ void Engine::run(int M) {
     if (raw_logits) {
     } else if (unembedQ_) gemvt8<2>(unembedQ_, unembedS_, vrows_, h, 2, row(N0, M - 1), logits_, vrows_, nullptr, nullptr, vrows_, nullptr, nullptr, c_.logit_cap);
     else gemv<2>(unembed_, VL, h, row(N0, M - 1), logits_, VL, nullptr, nullptr, VL, nullptr, nullptr, c_.logit_cap);
+    argmax_logits(raw_logits);
+    int* pd = pos_d_;
+    q_.single_task<InkPos>([=]() { *pd += M; });
+}
+
+// the best (value, global index) of logits_ (this card's vocabulary rows) into bestv_ / next_[0]
+void Engine::argmax_logits(bool raw_logits) {
+    const int VL = vvalid_, vbase = v0_;
     {
         const float* lg = logits_;
         float* bv = amx_v_;
@@ -4823,8 +4836,17 @@ void Engine::run(int M) {
             });
         });
     }
-    int* pd = pos_d_;
-    q_.single_task<InkPos>([=]() { *pd += M; });
+}
+
+// ppm's first token: the vocabulary head of row(N0, 0) = the prompt's last row, output-mixed and normed (card 1's TAP3
+// row of its last chunk, handed to card 0): this card's vocabulary rows, the pick across cards in final_token
+int Engine::head_row() {
+    const int h = h_, VL = vvalid_;
+    last_raw_ = false;
+    if (unembedQ_) gemvt8<2>(unembedQ_, unembedS_, vrows_, h, 2, row(N0, 0), logits_, vrows_, nullptr, nullptr, vrows_, nullptr, nullptr, c_.logit_cap);
+    else gemv<2>(unembed_, VL, h, row(N0, 0), logits_, VL, nullptr, nullptr, VL, nullptr, nullptr, c_.logit_cap);
+    argmax_logits(false);
+    return final_token(0);
 }
 
 #include "inkling2_mtp.inc"
@@ -5079,7 +5101,50 @@ int serve_main(int argc, char** argv) {
     // the pipeline part of a prompt: ids [0, P) in chunks (the last one may be short), both cards' threads; the chunks
     // within the drafter's reach of the end (its 2,048-position context) carry the taps (card 1 commits the drafter);
     // then the kv halves and histories change cards and card 1's drafter context goes to card 0
-    auto ppm_prefill = [&](int r, const std::vector<int>& ids, int P) {
+    // ppm's first token (INK_PPM_HEAD, default 1, with the odd-chunk-first plan): every prompt id goes through the pipeline;
+    // card 1's last chunk already output-mixes and norms every row (TAP3, the drafter's tap), so the first token is the
+    // head of its last row: that row to card 0 (pinned host), both cards' vocabulary rows, the pick across cards.  The
+    // kv / drafter-context hand-over (ppm_finish) then runs after the first token is sent, before the first decode step.
+    int ppm_last_rows[2] = {0, 0};
+    float* ppm_hrow = nullptr;   // one row, pinned for both cards
+    auto ppm_finish = [&](int r, int P) {
+        Engine& E = *eng[r];
+        auto tic = [] { return std::chrono::steady_clock::now(); };
+        const auto af = tic();
+        {
+            const size_t pn = E.ppm_pack_size(P), fn = r == 1 ? E.f2_ctx_size() : 0;
+            if (pn + fn > ppc.xcap[r]) {   // grown on demand, kept for later prompts
+                if (ppc.xb[r]) {
+                    for (int c = 0; c < cards; ++c) sycl::ext::oneapi::experimental::release_from_device_copy(ppc.xb[r], qs[c]);
+                    std::free(ppc.xb[r]);
+                }
+                ppc.xcap[r] = (pn + fn) + (pn + fn) / 4;
+                ppc.xb[r] = pin2(ppc.xcap[r]);
+            }
+            E.ppm_pack(P, ppc.xb[r]);
+            if (r == 1) E.f2_ctx_pack(ppc.xb[r] + pn);
+            ppc.xn[r] = pn;
+            if (r == 1) ppc.f2n = fn;
+        }
+        ppm_bar.arrive_and_wait();
+        E.ppm_unpack(ppc.xb[1 - r], ppc.xn[1 - r], P);
+        if (r == 0) E.f2_ctx_unpack(ppc.xb[1] + ppc.xn[1], ppc.f2n);
+        ppm_bar.arrive_and_wait();
+        return std::chrono::duration<double, std::milli>(tic() - af).count();
+    };
+    auto ppm_first_token = [&](int r) {
+        Engine& E = *eng[r];
+        const int h = E.config().hidden;
+        if (!ppm_hrow) {   // both threads arrive here; card 0 allocates, the barrier publishes
+            if (r == 0) ppm_hrow = reinterpret_cast<float*>(pin2(size_t(h) * sizeof(float)));
+        }
+        ppm_bar.arrive_and_wait();
+        if (r == 1) E.copy_row_out(TAP3, ppm_last_rows[1] - 1, ppm_hrow);
+        ppm_bar.arrive_and_wait();
+        E.copy_row_in(ppm_hrow, N0, 0);
+        return E.head_row();
+    };
+    auto ppm_prefill = [&](int r, const std::vector<int>& ids, int P, bool finish = true) {
         Engine& E = *eng[r];
         // a short first chunk starts card 1 sooner (it waits for card 0's first chunk); INK_PPM_FIRST rows (1024)
         // INK_PPM_EQUAL (default 1): n equal chunks.  The pipeline's time is about card 1's work (n chunks x the fixed
@@ -5218,27 +5283,8 @@ int serve_main(int argc, char** argv) {
         E.ppm_stage(false);
         E.sync_all();
         const double t_loop = ms(t00);
-        auto af = tic();
-        {
-            const size_t pn = E.ppm_pack_size(P), fn = r == 1 ? E.f2_ctx_size() : 0;
-            if (pn + fn > ppc.xcap[r]) {   // grown on demand, kept for later prompts
-                if (ppc.xb[r]) {
-                    for (int c = 0; c < cards; ++c) sycl::ext::oneapi::experimental::release_from_device_copy(ppc.xb[r], qs[c]);
-                    std::free(ppc.xb[r]);
-                }
-                ppc.xcap[r] = (pn + fn) + (pn + fn) / 4;
-                ppc.xb[r] = pin2(ppc.xcap[r]);
-            }
-            E.ppm_pack(P, ppc.xb[r]);
-            if (r == 1) E.f2_ctx_pack(ppc.xb[r] + pn);
-            ppc.xn[r] = pn;
-            if (r == 1) ppc.f2n = fn;
-        }
-        ppm_bar.arrive_and_wait();
-        E.ppm_unpack(ppc.xb[1 - r], ppc.xn[1 - r], P);
-        if (r == 0) E.f2_ctx_unpack(ppc.xb[1] + ppc.xn[1], ppc.f2n);
-        ppm_bar.arrive_and_wait();
-        t_fin = ms(af);
+        ppm_last_rows[r] = ch.back().second;
+        if (finish) t_fin = ppm_finish(r, P);
         if (tm) {
             std::string cs;
             for (size_t k = 0; k < t_ch.size(); ++k) cs += (k ? " " : "") + std::to_string(ch[k].second) + ":" + std::to_string(int(t_ch[k]));
@@ -5268,14 +5314,18 @@ int serve_main(int argc, char** argv) {
         // ppm: every id but the last through the pipeline (a last short chunk of <= 8 rows goes to the TP pass with the
         // last id: the pipeline runs prompt rows only); the TP pass makes the first token's logits
         const int nids = int(R.ids.size());
-        int P = ppm && nids > 2048 ? nids - 1 : 0;
-        if (P % chunk && P % chunk <= 8) P -= P % chunk;
+        static const bool ppm_head = !(std::getenv("INK_PPM_HEAD") && std::atoi(std::getenv("INK_PPM_HEAD")) == 0) &&
+                                     !(std::getenv("INK_PPM_ODDFIRST") && std::atoi(std::getenv("INK_PPM_ODDFIRST")) == 0) &&
+                                     !(std::getenv("INK_PPM_EQUAL") && std::atoi(std::getenv("INK_PPM_EQUAL")) == 0);
+        const bool head = ppm && nids > 2048 && ppm_head;
+        int P = ppm && nids > 2048 ? (head ? nids : nids - 1) : 0;
+        if (!head && P % chunk && P % chunk <= 8) P -= P % chunk;
         int t;
         double ppm_ms = 0;
         if (P > 0) {
-            ppm_prefill(r, R.ids, P);
+            ppm_prefill(r, R.ids, P, !head);
             ppm_ms = ms_since(t0);
-            t = E.prefill(R.ids, nullptr, size_t(P));
+            t = head ? ppm_first_token(r) : E.prefill(R.ids, nullptr, size_t(P));
         } else t = E.prefill(R.ids);
         if (sampled) t = E.sample_last(sp, rng);
         const double pms = ms_since(t0);
@@ -5295,6 +5345,10 @@ int serve_main(int argc, char** argv) {
             write_all(fd, m);
         };
         emit({t});
+        if (head) {   // the kv / drafter-context hand-over, after the first token went out
+            const double fms = ppm_finish(r, P);
+            if (ppm_tm && r == 0) std::printf("request: kv hand-over after the first token %.1f ms\n", fms);
+        }
         const auto t1 = std::chrono::steady_clock::now();
         // COPY DRAFTS (2026-11-25): when the conversation's last INK_COPY_MIN tokens (opt-in, e.g. 8; default 0 = off) appeared before,
         // the up to 7 tokens that followed them are verified instead of the drafter's guesses, and the drafter is skipped
@@ -5583,11 +5637,12 @@ int main(int argc, char** argv) try {
         Engine eng(q, argv[1], ctx, chunk);
         eng.load_drafter(argv[1]);
         std::vector<int> p(ids.begin(), ids.begin() + std::min<size_t>(ids.size(), size_t(pp)));
-        // plain greedy
+        // plain greedy (INK_MTP_ONLY=1: skipped, for profiles of the speculative steps alone)
+        static const bool mtp_only = std::getenv("INK_MTP_ONLY") != nullptr;
         int nx = eng.prefill(p);
         std::vector<int> plain{nx};
         auto t0 = std::chrono::steady_clock::now();
-        for (int g = 1; g < n; ++g) { nx = eng.step(nx); plain.push_back(nx); }
+        for (int g = 1; g < n && !mtp_only; ++g) { nx = eng.step(nx); plain.push_back(nx); }
         const double tp = ms_since(t0);
         // MTP
         eng.reset();
@@ -5602,6 +5657,11 @@ int main(int argc, char** argv) try {
         }
         const double ts = ms_since(t0);
         spec.resize(n);
+        if (mtp_only) {
+            std::printf("MTP (DSpark block 8): %.1f tok/s, %d steps, %.2f tokens/step, %.1f ms/step\n", 1000.0 * (n - 1) / ts, steps,
+                        double(n - 1) / steps, ts / steps);
+            return 0;
+        }
         int same = 0;
         while (same < n && plain[same] == spec[same]) ++same;
         std::printf("prompt %d tokens, %d new tokens\n", int(p.size()), n);
