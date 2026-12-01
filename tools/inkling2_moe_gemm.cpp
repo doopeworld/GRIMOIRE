@@ -1145,6 +1145,25 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
                         es::simd<float, 16> s16 = nb.template bit_cast_view<float>().read();
                         es::simd<float, 16> sub = es::simd<float, 16>(mm) * (1.f / 512.f);
                         s16.merge(sub, ee == 0u);
+                        if constexpr ((ILV & 4) != 0) {
+                            // no table: a code byte's two E2M1 nibbles placed as fp16 bits (s.ee.m -> sign 15, ee.m at
+                            // bits 11..9: = E2M1 x 2^-14 exactly, the e = 0 code an fp16 subnormal), the hardware's fp16 ->
+                            // fp32 conversion, x (scale x 2^14) = E2M1 x scale exactly, x outer, RNE to bf16 = the table path
+                            es::simd<float, 32> s32;
+                            s32.template select<16, 2>(0) = s16 * 16384.f;
+                            s32.template select<16, 2>(1) = s16 * 16384.f;
+#pragma unroll
+                            for (int k4 = 0; k4 < 4; ++k4) {
+                                const int kp = kp0 + k4, dw = 2 * hk + (kp >> 2), j = kp & 3;
+                                const es::simd<uint32_t, 16> wx = tw.template select<16, 1>(64 * i + dw * 16);
+                                const es::simd<uint32_t, 16> t = j == 0 ? wx : es::simd<uint32_t, 16>(wx >> (8 * j));
+                                es::simd<uint32_t, 16> hp = ((t & 0x7u) << 9) | ((t & 0x8u) << 12) | ((t & 0x70u) << 21) | ((t & 0x80u) << 24);
+                                es::simd<float, 32> f = es::simd<float, 32>(hp.template bit_cast_view<sycl::half>().read());
+                                f = (f * s32) * o;
+                                es::simd<bfx, 32> bb(f);
+                                vq.template select<16, 1>(k4 * 16) = bb.template bit_cast_view<uint32_t>().read();
+                            }
+                        } else
 #pragma unroll
                         for (int k4 = 0; k4 < 4; ++k4) {
                             const int kp = kp0 + k4, dw = 2 * hk + (kp >> 2), j = kp & 3;
@@ -1207,8 +1226,14 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
                 mxb(std::integral_constant<int, 2>{});
                 mxb(std::integral_constant<int, 3>{});
             };
+            auto decode_all = [&](int st) SYCL_ESIMD_FUNCTION {
+                if constexpr ((ILV & 4) != 0) {
+                    decode_part(st, std::integral_constant<int, 0>{}); decode_part(st, std::integral_constant<int, 1>{});
+                    decode_part(st, std::integral_constant<int, 2>{}); decode_part(st, std::integral_constant<int, 3>{});
+                } else decode(st);
+            };
             fetch(0);
-            decode(0);
+            decode_all(0);
             if (nsteps > 1) fetch(1);
             es::barrier();
             if constexpr (SPB) {
@@ -1234,7 +1259,7 @@ static sycl::event ink_moe_nv_es_impl(sycl::queue& q, const InkNvEsArgs& g) {
                     if (active) {
                         if (s + 1 < nsteps) dpas_il(s, s & 1, std::true_type{});
                         else dpas_il(s, s & 1, std::false_type{});
-                    } else if (s + 1 < nsteps) decode(s + 1);
+                    } else if (s + 1 < nsteps) decode_all(s + 1);
                     if (s + 2 < nsteps) fetch(s + 2);
                     es::barrier();
                 }
@@ -1341,16 +1366,17 @@ sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g0) {
         return g.act ? ink_moe_nv_es_impl<0, 1, false, 2, 2, true>(q, g) : ink_moe_nv_es_impl<0, 0, false, 2, 2, true>(q, g);
     }
     // INK_NVES_IL: 1 decode interleaved into the DPAS blocks, 2 A prefetch a 32-K block ahead, 3 both (exact decode only)
-    // MEASURED 12-01 one B70 4K: IL 1 905 -> 882 ms a pass (default); 2 and 3 slower (the A prefetch costs)
-    static const int il_env = std::getenv("INK_NVES_IL") ? std::atoi(std::getenv("INK_NVES_IL")) : 1;
-    if (g.rows_tile == 512 && g.dmode == 0 && il_env >= 1 && il_env <= 3) {
+    // MEASURED 12-01 one B70 4K: IL 1 905 -> 882 ms a pass; 2 and 3 slower (the A prefetch costs); 5 = 1 + the table-free
+    // NVFP4 decode: 864 -> 847 (default)
+    static const int il_env = std::getenv("INK_NVES_IL") ? std::atoi(std::getenv("INK_NVES_IL")) : 5;
+    if (g.rows_tile == 512 && g.dmode == 0 && ((il_env >= 1 && il_env <= 3) || il_env == 5)) {
 #define INK_IL_CASE(V)                                                                                                      \
         if (il_env == V) {                                                                                                  \
             if (g.tiled) return g.act ? ink_moe_nv_es_impl<0, 1, true, 2, 2, false, V>(q, g) : ink_moe_nv_es_impl<0, 0, true, 2, 2, false, V>(q, g); \
             if (g.fmt == 1) return g.act ? ink_moe_nv_es_impl<1, 1, false, 2, 2, false, V>(q, g) : ink_moe_nv_es_impl<1, 0, false, 2, 2, false, V>(q, g); \
             return g.act ? ink_moe_nv_es_impl<0, 1, false, 2, 2, false, V>(q, g) : ink_moe_nv_es_impl<0, 0, false, 2, 2, false, V>(q, g); \
         }
-        INK_IL_CASE(1) INK_IL_CASE(2) INK_IL_CASE(3)
+        INK_IL_CASE(1) INK_IL_CASE(2) INK_IL_CASE(3) INK_IL_CASE(5)
 #undef INK_IL_CASE
     }
     if (g.rows_tile == 512) {   // 512-row tiles: each thread 64 rows (two 32-row halves on one decoded weight tile)
