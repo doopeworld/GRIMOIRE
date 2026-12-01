@@ -54,7 +54,7 @@ using bf16x = sycl::ext::oneapi::bfloat16;
 template <int M> class InkGemv;
 class InkMix; class InkRms; class InkGateCat; class InkGateBlend; class InkEmbed; class InkPost; class InkAtt1; class InkAtt2;
 class InkAttB; class InkAtt3; class InkResid; class InkTopk; class InkMlpConv; class InkArg1; class InkArg2; class InkPos; class InkGu; class InkDown;
-class InkQuantT; template <int> class InkGemvT8; class InkMail; class InkRMN; class InkPosP; class InkPPPack; class InkPPUnpack; class InkGateLow; class InkRouteTopk; class InkAddRoundH; class InkMixS; class InkBias; class InkBiasT; class InkPostR; class InkPostS; class InkMixQ; class InkPPPackA;
+class InkQuantT; template <int> class InkGemvT8; class InkMail; class InkRMN; class InkPosP; class InkPPPack; class InkPPUnpack; class InkGateLow; class InkRouteTopk; class InkAddRoundH; class InkMixS; class InkBias; class InkBiasT; class InkPostR; class InkPostS; class InkMixQ; class InkPPPackA; class InkSegEpoch;
 template <int> class InkMixNormPT; template <int> class InkMixT; template <int> class InkMixQT; class InkCombineV; class InkHist; class InkGather; class InkCombine; class InkDqNv; class InkDqMx; class InkActP; class InkOutB; class InkLowB; class InkGateBlendM; class InkMixNormP; class InkGateBlendN; class InkPPUnpack2; class InkAttT; class InkAddRound; class InkPartial;
 template <int M> class InkGemvM;
 template <int M> class InkGemvT;
@@ -81,6 +81,10 @@ sycl::event ink_attn_prompt(sycl::queue& q, const InkAttnArgs& g);
 sycl::event ink_attn_esimd(sycl::queue& q, const InkAttnArgs& g);
 sycl::event ink_dense_bf16(sycl::queue& q, const uint16_t* W, int N, int K, const uint16_t* x, float* y, int M);
 sycl::event ink_dense_es(sycl::queue& q, const uint16_t* W, int N, int K, const uint16_t* x, float* y, int M);
+sycl::event ink_seg_wait(sycl::queue& q, const uint32_t* flag, const uint32_t* epoch, uint32_t* err);
+// INK_SEG_DEV=1: two-card decode segments wait on the device for the peer's partial (flag after data), all segments of
+// a step submitted at once (no host meeting between them)
+static bool seg_dev_on() { static const bool m = std::getenv("INK_SEG_DEV") && std::atoi(std::getenv("INK_SEG_DEV")) == 1; return m; }
 // INK_DENSE_ES: 0 = oneDNN for full chunks, the joint_matrix GEMM (InkMoeG<2>) otherwise (old); 1 = the ESIMD GEMM
 // for the rows oneDNN does not take (default); 2 = the ESIMD GEMM for every prompt GEMM
 static int dense_es_mode() { static const int m = std::getenv("INK_DENSE_ES") ? std::atoi(std::getenv("INK_DENSE_ES")) : 1; return m; }
@@ -285,6 +289,8 @@ static long long now_ms() { return std::chrono::duration_cast<std::chrono::milli
 struct TPX {
     static constexpr int NS = 8;
     float* hb[2][NS] = {};
+    uint32_t* flg[2] = {};   // INK_SEG_DEV: card r's exchange flags (pinned in r's context; 16 words a segment), peer-written
+    uint32_t* ferr[2] = {};  // INK_SEG_DEV: card r's wait timeouts
     float* ib[2][NS] = {};   // small exchanges: card r's IN slots (pinned in r's context); the peer's host thread fills them
     // device mailboxes (INK_DEVX=1, after Xenithium's comm/mailbox_esimd.hpp, adapted to pinned host memory because the
     // Tower has no P2P): box[r] = card r's inbox, [2 parities][kBoxWords] words, every word its own flag (kEmpty until
@@ -538,6 +544,8 @@ public:
     };
     SegStep seg_[9];
     bool seg_rec_ = false;
+    int seg_waits_ = 0;
+    uint32_t* epoch_d_ = nullptr;   // INK_SEG_DEV: this card's step epoch (device), copied into the peer's flags
     std::unique_ptr<sycl_ext::command_graph<sycl_ext::graph_state::modifiable>> seg_cur_;
     SegStep* seg_dst_ = nullptr;
     bool seg_on_ = !std::getenv("INK_NO_SEG");
@@ -1306,6 +1314,14 @@ void Engine::load_rest() {
         for (int k = 0; k < TPX::NS; ++k) {  // this card's outgoing slots, pinned in its own context
             tpx_->hb[rank_][k] = sycl::malloc_host<float>(mm * h_, q_.get_context());
             tpx_->ib[rank_][k] = sycl::malloc_host<float>(size_t(64) * h_, q_.get_context());
+            if (k == 0 && seg_dev_on()) {
+                tpx_->flg[rank_] = sycl::malloc_host<uint32_t>(size_t(256) * 16, q_.get_context());
+                tpx_->ferr[rank_] = sycl::malloc_host<uint32_t>(16, q_.get_context());
+                if (!tpx_->flg[rank_] || !tpx_->ferr[rank_]) throw std::runtime_error("pinned segment flags");
+                std::memset(tpx_->flg[rank_], 0, size_t(256) * 16 * sizeof(uint32_t));
+                std::memset(tpx_->ferr[rank_], 0, 16 * sizeof(uint32_t));
+                epoch_d_ = dev_.zeros<uint32_t>(16);
+            }
             if (!tpx_->hb[rank_][k] || !tpx_->ib[rank_][k]) throw std::runtime_error("pinned host exchange buffers");
         }
     }
@@ -3139,12 +3155,19 @@ void Engine::allreduce(float* buf, size_t n) {
             sycl::float4* dst4 = reinterpret_cast<sycl::float4*>(mine);
             q_.parallel_for<InkCopyOut>(sycl::range<1>(n / 4), [=](sycl::id<1> i) { dst4[i[0]] = src4[i[0]]; });
         } else q_.memcpy(mine, buf, n * sizeof(float));
+        const bool sdev = seg_dev_on() && direct && x.flg[peer] && epoch_d_;
+        const size_t jf = seg_dst_->g.size();   // this exchange's flag (the segment it closes)
+        if (sdev) {
+            if (jf >= 256) throw std::runtime_error("segment flags: too many exchanges");
+            q_.memcpy(x.flg[peer] + jf * 16, epoch_d_, sizeof(uint32_t));   // after the data (in-order queue)
+        }
         seg_cur_->end_recording(q_);
         seg_dst_->g.push_back(std::make_unique<sycl_ext::command_graph<sycl_ext::graph_state::executable>>(seg_cur_->finalize()));
         seg_dst_->slot.push_back(k);
         seg_dst_->n.push_back(n);
         seg_cur_ = std::make_unique<sycl_ext::command_graph<sycl_ext::graph_state::modifiable>>(q_.get_context(), q_.get_device());
         seg_cur_->begin_recording(q_);
+        if (sdev) { ink_seg_wait(q_, x.flg[me] + jf * 16, epoch_d_, x.ferr[me]); ++seg_waits_; }
         const float* in = x.ib[me][k];
         if (fold_add_) { peer_in_ = in; return; }
         q_.parallel_for<InkAddRoundS>(sycl::range<1>(n), [=](sycl::id<1> i) { buf[i[0]] = bfr(buf[i[0]] + in[i[0]]); });
@@ -3258,6 +3281,10 @@ void Engine::run_seg(int M) {
         seg_dst_ = &S;
         seg_cur_ = std::make_unique<sycl_ext::command_graph<sycl_ext::graph_state::modifiable>>(q_.get_context(), q_.get_device());
         seg_cur_->begin_recording(q_);
+        if (seg_dev_on() && x.flg[me] && epoch_d_) {
+            uint32_t* ep = epoch_d_;
+            q_.single_task<InkSegEpoch>([=]() { ep[0] += 1u; });
+        }
         seg_rec_ = true;
         try { run(M); } catch (...) { seg_rec_ = false; seg_cur_->end_recording(q_); throw; }
         seg_rec_ = false;
@@ -3265,12 +3292,25 @@ void Engine::run_seg(int M) {
         S.g.push_back(std::make_unique<sycl_ext::command_graph<sycl_ext::graph_state::executable>>(seg_cur_->finalize()));
         seg_cur_.reset();
         x.counter[me] = c0;   // recording exchanged nothing
-        if (rank_ == 0) std::printf("two-card step M=%d recorded: %zu segments\n", M, S.g.size());
+        if (rank_ == 0 || seg_dev_on()) std::printf("two-card step M=%d recorded on card %d: %zu segments, %d device waits\n", M, rank_, S.g.size(), seg_waits_);
+        seg_waits_ = 0;
+        if (seg_dev_on() && x.flg[me] && epoch_d_) x.sbar.arrive_and_wait();   // both recorded before either waits on the device
     }
     align();
     const int c0 = x.counter[me];
     const size_t ns = S.g.size();
     static const bool nowait = std::getenv("INK_SEG_NOWAIT") != nullptr;   // TIMING ONLY: no exchange waits (wrong tokens)
+    if (seg_dev_on() && x.flg[me] && epoch_d_) {   // the device waits: submit the whole step
+        if (x.ferr[me][0]) {   // sticky (the waits stop waiting): say so loudly, every step
+            std::printf("WARNING: two-card segment wait TIMED OUT on card %d (INK_SEG_DEV; flag %u, wanted %u): output is not valid\n",
+                        me, x.ferr[me][1], x.ferr[me][2]);
+            std::fflush(stdout);
+        }
+        for (size_t j = 0; j < ns; ++j) q_.ext_oneapi_graph(*S.g[j]);
+        x.counter[me] = c0 + int(ns) - 1;
+        g_tp_progress = now_ms();
+        return;
+    }
     for (size_t j = 0; j < ns; ++j) {
         sycl::event ev = q_.ext_oneapi_graph(*S.g[j]);
         if (j + 1 == ns) break;

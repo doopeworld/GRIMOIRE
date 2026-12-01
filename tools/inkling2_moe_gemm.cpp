@@ -1446,6 +1446,45 @@ sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g0) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Two-card decode segments without the host in between (INK_SEG_DEV=1): the next segment's first kernel waits until the
+// peer's flag for this exchange shows this step's epoch.  The peer copies its partial into our pinned IN slot, then its
+// epoch into our flag, on its in-order queue (the flag lands after the data).  The flag is read past the caches (host
+// memory over PCIe).  A bounded spin: on a timeout the error word is set and the segment goes on (no hang).
+// ---------------------------------------------------------------------------------------------------------------
+namespace { class InkSegWait; }
+sycl::event ink_seg_wait(sycl::queue& q, const uint32_t* flag, const uint32_t* epoch, uint32_t* err) {
+    return q.submit([&](sycl::handler& h) {
+        h.parallel_for<InkSegWait>(sycl::nd_range<1>(1, 1), [=](sycl::nd_item<1>) SYCL_ESIMD_KERNEL {
+            namespace es = sycl::ext::intel::esimd;
+            constexpr auto UC = sycl::ext::oneapi::experimental::properties{es::cache_hint_L1<es::cache_hint::uncached>,
+                                                                            es::cache_hint_L2<es::cache_hint::uncached>};
+            const es::simd<uint32_t, 4> e = es::block_load<uint32_t, 4>(epoch);
+            const uint32_t want = e[0];
+            // a timeout is sticky: every later wait returns at once (wrong output, but never a hung card)
+            const es::simd<uint32_t, 4> bad = es::block_load<uint32_t, 4>(err, UC);
+            if (bad[0] != 0u) return;
+            uint32_t last = 0;
+            // the GPU may keep host lines in its caches: drop clean lines before every look, and once more after the
+            // flag is seen (the peer's partial, written before the flag, is then read fresh by the next kernels)
+            for (int it = 0; it < (1 << 20); ++it) {
+                es::fence<es::memory_kind::global, es::fence_flush_op::invalidate, es::fence_scope::gpu>();
+                const es::simd<uint32_t, 4> v = es::block_load<uint32_t, 4>(flag, UC);
+                last = v[0];
+                if (int(last - want) >= 0) {
+                    es::fence<es::memory_kind::global, es::fence_flush_op::invalidate, es::fence_scope::gpu>();
+                    return;
+                }
+            }
+            es::simd<uint32_t, 4> r(1u);   // {1, the flag's last value, the wanted epoch, 0}
+            r[1] = last;
+            r[2] = want;
+            r[3] = 0u;
+            es::block_store<uint32_t, 4>(err, r);
+        });
+    });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Dense BF16 GEMM, ESIMD: y [M][N] fp32 = x [M][K] bf16 . W^T, W [N][K] bf16 (any M, N; K % 32 == 0).  A thread owns
 // 32 rows x 64 columns (16 DPAS accumulators); A comes in 32 x 32 2-D block loads, W in transposed 2-D block loads
 // (8 dwords = 16 k of 16 rows -> the DPAS B register image), both from L1 / L2 (no SLM, no barrier), the next
