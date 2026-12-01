@@ -140,7 +140,9 @@ void Engine::experts_small(const Layer& Ly, int M) {
             });
         });
     } else
-    if (old_group || E > 128 || M * TK > 128) {
+    if (topk_grouped_) {
+        topk_grouped_ = false;   // InkTopk built the tables (its last row's work-group)
+    } else if (old_group || E > 128 || M * TK > 128) {
     q_.single_task<InkGroup>([=]() {
         int cnt[128], slot[128], cur[128];
         for (int e = 0; e < E; ++e) cnt[e] = 0;

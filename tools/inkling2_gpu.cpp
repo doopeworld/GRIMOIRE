@@ -736,6 +736,8 @@ private:
     uint16_t *xgS_ = nullptr, *actSb_ = nullptr;   // ESIMD verify experts: bf16 A rows in slot order, bf16 act
     SlotPtrs* slotptr_ = nullptr;
     int* g_info_ = nullptr;
+    int* grpcnt_ = nullptr;      // verify rows: InkTopk's finished-row counter (the last row's work-group groups, then resets it)
+    bool topk_grouped_ = false;  // this visit's InkTopk also built g_info_ (experts_small skips InkGroupP)
     template <int MODE> void gemvm(const uint16_t* W, int rows, int K, const float* x, size_t ldx, float* y, size_t ldy, int M, float cap = 0.f);
     void experts_small(const Layer& Ly, int M);
     void commit_verify(int p, int a);
@@ -1342,6 +1344,7 @@ void Engine::load_rest() {
     amxm_v_ = dev_.zeros<float>(8 * 64); amxm_i_ = dev_.zeros<int>(8 * 64);
     tkv_ = dev_.zeros<float>(8 * KC); tki_ = dev_.zeros<int>(8 * KC); tkpv_ = dev_.zeros<float>(size_t(8) * 64 * KC); tkpi_ = dev_.zeros<int>(size_t(8) * 64 * KC);
     g_info_ = dev_.zeros<int>(1024);
+    grpcnt_ = dev_.zeros<int>(16);
     {
         std::vector<SlotPtrs> sp(S_.size());
         for (size_t i = 0; i < S_.size(); ++i) {
@@ -4741,10 +4744,20 @@ void Engine::run(int M) {
             const float rscale = c_.route_scale;
             static const bool fuse_rg = std::getenv("INK_ROUTEGRP") != nullptr;   // verify rows: top-k + grouping in one work-group (MEASURED 11-24: slower, 34.8 -> 36.9 ms/step; opt-in)
             route_deferred_ = !fused_route && fuse_rg && M >= 2 && M <= 8 && En <= 128 && M * TK <= 64 && nr_in_ < 0;
+            topk_grouped_ = false;
             if (!fused_route && !route_deferred_ && nr_in_ < 0) q_.submit([&](sycl::handler& cgh) {
                 sycl::local_accessor<float, 1> key(sycl::range<1>(128), cgh), score(sycl::range<1>(128), cgh);
                 sycl::local_accessor<int, 1> byrank(sycl::range<1>(16), cgh);
                 sycl::local_accessor<float, 1> total(sycl::range<1>(1), cgh);
+                // verify rows: the last row's work-group to finish also builds the expert tables (InkGroupP's code on
+                // the rows' selections, after a device-scope counter): one launch fewer.  INK_TOPK_GRP=0 = InkGroupP
+                static const bool tgrp_on = !(std::getenv("INK_TOPK_GRP") && std::atoi(std::getenv("INK_TOPK_GRP")) == 0);
+                static const bool old_group0 = std::getenv("INK_OLD_GROUP") != nullptr;
+                const bool tgrp = tgrp_on && !old_group0 && M >= 2 && M <= 8 && En == 128 && M * TK <= 128 && grpcnt_;
+                topk_grouped_ = tgrp;
+                int* gi = g_info_;
+                int* gcnt = grpcnt_;
+                sycl::local_accessor<int, 1> gstart(sycl::range<1>(128), cgh), gord(sycl::range<1>(128), cgh), gsl(sycl::range<1>(128), cgh), glast(sycl::range<1>(1), cgh);
                 cgh.parallel_for<InkTopk>(sycl::nd_range<1>(size_t(M) * 128, 128), [=](sycl::nd_item<1> it) {
                     const int m = int(it.get_group(0)), e = int(it.get_local_id(0));
                     auto g = it.get_group();
@@ -4764,6 +4777,42 @@ void Engine::run(int M) {
                         for (int r = 0; r < TK; ++r) at += byrank[r] < e ? 1 : 0;
                         sel[size_t(m) * TK + at] = e;
                         wts[size_t(m) * TK + at] = rscale * (score[e] / (total[0] + 1e-20f));
+                    }
+                    if (!tgrp) return;
+                    sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
+                    sycl::group_barrier(g);
+                    if (e == 0) {
+                        sycl::atomic_ref<int, sycl::memory_order::acq_rel, sycl::memory_scope::device, sycl::access::address_space::global_space> c(*gcnt);
+                        const int done = c.fetch_add(1) + 1;
+                        glast[0] = done == M ? 1 : 0;
+                        if (done == M) c.store(0);
+                    }
+                    sycl::group_barrier(g);
+                    if (!glast[0]) return;
+                    sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
+                    // InkGroupP (tools/inkling2_mtp.inc), the same code: counts, used-expert list and slot starts by group
+                    // scans, each (row, choice) its slot = start + earlier pairs on the same expert
+                    const int NT = M * TK;
+                    if (e < NT) gsl[e] = sel[e];
+                    sycl::group_barrier(g);
+                    int c = 0;
+                    for (int t = 0; t < NT; ++t) c += gsl[t] == e;
+                    const int used = c > 0 ? 1 : 0;
+                    const int u = sycl::exclusive_scan_over_group(g, used, sycl::plus<int>());
+                    const int st = sycl::exclusive_scan_over_group(g, c, sycl::plus<int>());
+                    const int nd = sycl::reduce_over_group(g, used, sycl::plus<int>());
+                    gstart[e] = st; gord[e] = u;
+                    if (used) { gi[1 + u] = e; gi[129 + u] = st; }
+                    if (e == 0) { gi[0] = nd; gi[129 + nd] = NT; }
+                    sycl::group_barrier(g);
+                    if (e < NT) {
+                        const int ex = gsl[e];
+                        int before = 0;
+                        for (int t = 0; t < e; ++t) before += gsl[t] == ex;
+                        const int qq = gstart[ex] + before;
+                        gi[258 + qq] = e / TK;
+                        gi[386 + e] = qq;
+                        gi[514 + qq] = gord[ex];
                     }
                 });
             });
