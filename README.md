@@ -49,6 +49,17 @@ docker run --rm --init --stop-timeout 60 --device /dev/dri -v /path/to/models:/m
   -e INK_MODEL=/models/Inkling-2-Mini -e INK_CTX=262144 --entrypoint grimoire-inkling grimoire-b70:v1.10.21
 ```
 
+### On main after v1.10.21 (next image): Inkling 2 Mini replica mode for several users
+
+`-e INK_REPLICA=1` with two cards runs one single-card engine on each card; each request takes the first free engine,
+so two users decode at the same time (the default two-card engine serves one request at a time). One user gets
+one-card speed, and the context is what one card holds.
+
+| two Arc Pro B70, Inkling-2-Mini-Uncensored, 256-token chat answers | 1 user | 4 users | 8 users |
+|---|---:|---:|---:|
+| default (one two-card engine), total tok/s | 201-205 | 164 | 163 |
+| `INK_REPLICA=1`, total tok/s | 140-144 | **227-229** | **228-237** |
+
 ## v1.10.20: Inkling 2 Mini faster decode (experts in tiles)
 
 Not published as its own image: these changes are in [v1.10.21](https://github.com/doopeworld/GRIMOIRE/releases/tag/v1.10.21).
