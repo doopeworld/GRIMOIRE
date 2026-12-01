@@ -26,7 +26,8 @@ from tokenizers import Tokenizer
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model-dir", required=True)
-ap.add_argument("--sock", required=True)
+ap.add_argument("--sock", required=True, help="the engine socket; several, comma-separated (INK_REPLICA: one engine a card) -- "
+                "each request takes the first free engine")
 ap.add_argument("--ctx", type=int, required=True)
 ap.add_argument("--port", type=int, default=6911)
 ap.add_argument("--host", default="127.0.0.1")
@@ -193,7 +194,32 @@ class Engine:
                 return
 
 
-ENG = Engine(A.sock)
+class Pool:
+    """The engines (one, or one a card in replica mode); a request waits for the first free one, in arrival order."""
+    def __init__(self, paths):
+        self.engines = [Engine(p) for p in paths]
+        self.cv = threading.Condition()
+        self.free = list(self.engines)
+        self.waiting = []   # tickets in arrival order
+
+    def acquire(self):
+        with self.cv:
+            ticket = object()
+            self.waiting.append(ticket)
+            while not (self.free and self.waiting[0] is ticket):
+                self.cv.wait()
+            self.waiting.pop(0)
+            e = self.free.pop(0)
+            self.cv.notify_all()
+            return e
+
+    def release(self, e):
+        with self.cv:
+            self.free.insert(0, e) if e is self.engines[0] else self.free.append(e)
+            self.cv.notify_all()
+
+
+POOL = Pool([p for p in A.sock.split(",") if p])
 LOGF = open(A.log, "a") if A.log else None
 WARNED = set()
 
@@ -307,9 +333,10 @@ class H(BaseHTTPRequestHandler):
         all_ids = []
         end = None
         err = None
-        with ENG.lock:
+        eng = POOL.acquire()
+        try:
             t_start = time.perf_counter()
-            for kind, val in ENG.run(rid, ids, int(mx), temp, top_p, top_k, seed):
+            for kind, val in eng.run(rid, ids, int(mx), temp, top_p, top_k, seed):
                 if kind == "tok":
                     all_ids.extend(val)
                     for ch, txt in det.feed(val):   # one chunk per channel run, in order
@@ -320,6 +347,8 @@ class H(BaseHTTPRequestHandler):
                     end = val
                 else:
                     err = val
+        finally:
+            POOL.release(eng)
         usage = None
         if end:
             usage = {"prompt_tokens": end["prompt"], "completion_tokens": end["gen"], "total_tokens": end["prompt"] + end["gen"]}
@@ -357,18 +386,20 @@ class H(BaseHTTPRequestHandler):
 
 
 def main():
-    for _ in range(600):
-        try:
-            ENG.connect()
-            break
-        except OSError:
-            time.sleep(1)
-    else:
-        print("engine socket not reachable: " + A.sock, flush=True)
-        sys.exit(1)
+    for e in POOL.engines:
+        for _ in range(600):
+            try:
+                e.connect()
+                break
+            except OSError:
+                time.sleep(1)
+        else:
+            print("engine socket not reachable: " + e.path, flush=True)
+            sys.exit(1)
     srv = ThreadingHTTPServer((A.host, A.port), H)
     srv.daemon_threads = True
-    print("inkling server on http://%s:%d/v1 (model %s, ctx %d)" % (A.host, A.port, A.name, A.ctx), flush=True)
+    print("inkling server on http://%s:%d/v1 (model %s, ctx %d, %d engine%s)" % (A.host, A.port, A.name, A.ctx, len(POOL.engines),
+          "" if len(POOL.engines) == 1 else "s: each request takes the first free one"), flush=True)
     srv.serve_forever()
 
 

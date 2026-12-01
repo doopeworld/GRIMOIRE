@@ -18,6 +18,9 @@
 #               <model>/dflash2; INK_DFLASH2=<dir> names it, INK_DFLASH2=0 keeps DSpark
 #   INK_*       engine switches (see the engine source), e.g. INK_DRAFT_TAU (0.25), INK_NO_EPREP=1 (two cards with
 #               half the experts each; the memory plan picks it by itself when every expert on both does not fit)
+#   INK_REPLICA 1 with two cards: one single-card engine on each card instead of one two-card engine; each request
+#               takes the first free engine, so two users run at the same time (one user: one-card speed; context:
+#               what one card holds).  Default 0
 # docker stop: the front end exits, the engine ends the running request at a decode-step boundary and quits (give the
 # container --stop-timeout 60 so a long prompt can finish its pass).
 set -u
@@ -37,30 +40,69 @@ export ZES_ENABLE_SYSMAN=${ZES_ENABLE_SYSMAN:-1}   # lets the engine read the ca
 if [ -z "${ONEAPI_DEVICE_SELECTOR:-}" ]; then
   if [ "$INK_CARDS" = 2 ]; then export ONEAPI_DEVICE_SELECTOR=level_zero:0,1; else export ONEAPI_DEVICE_SELECTOR=level_zero:0; fi
 fi
-SOCK=/tmp/inkling-engine.sock
-rm -f "$SOCK" "$SOCK.ctx"
 D=/grimoire/inkling
-"$D/inkling2_gpu" "$MODEL" serve "$SOCK" "$CTX" "$CHUNK" "$INK_CARDS" &
-EPID=$!
+SOCKS=""
+EPIDS=""
+if [ "${INK_REPLICA:-0}" = 1 ] && [ "$INK_CARDS" = 2 ]; then
+  # one single-card engine a card: the two devices of ONEAPI_DEVICE_SELECTOR when it lists them (level_zero:A,B),
+  # else the first two level_zero devices
+  sel=${ONEAPI_DEVICE_SELECTOR#level_zero:}
+  [[ "$sel" =~ ^[0-9]+,[0-9]+$ ]] || sel=0,1
+  # opt-in: each engine's host threads on its own CPU cores (INK_REPLICA_CPUS="A;B", taskset lists).  MEASURED 12-01
+  # (285H, P-cores 0-2 / 3-5): no change -- two engines already run at their solo speed side by side
+  cpus=("" "")
+  if [ -n "${INK_REPLICA_CPUS:-}" ]; then
+    cpus=("${INK_REPLICA_CPUS%%;*}" "${INK_REPLICA_CPUS##*;}")
+  fi
+  i=0
+  for c in ${sel//,/ }; do
+    S=/tmp/inkling-engine-$c.sock
+    rm -f "$S" "$S.ctx"
+    pin=()
+    if [ -n "${cpus[$i]}" ] && command -v taskset >/dev/null && taskset -c "${cpus[$i]}" true 2>/dev/null; then
+      pin=(taskset -c "${cpus[$i]}")
+      echo "grimoire-inkling: engine on level_zero:$c pinned to CPUs ${cpus[$i]}"
+    fi
+    i=$((i + 1))
+    ONEAPI_DEVICE_SELECTOR=level_zero:$c "${pin[@]}" "$D/inkling2_gpu" "$MODEL" serve "$S" "$CTX" "$CHUNK" 1 &
+    EPIDS="$EPIDS $!"
+    SOCKS="$SOCKS${SOCKS:+,}$S"
+  done
+  echo "grimoire-inkling: replica mode, one engine on each of level_zero:$sel"
+else
+  S=/tmp/inkling-engine.sock
+  rm -f "$S" "$S.ctx"
+  "$D/inkling2_gpu" "$MODEL" serve "$S" "$CTX" "$CHUNK" "$INK_CARDS" &
+  EPIDS=$!
+  SOCKS=$S
+fi
 FPID=""
 stop() {
   [ -n "$FPID" ] && kill -TERM "$FPID" 2>/dev/null
-  kill -TERM "$EPID" 2>/dev/null
-  wait "$EPID"
+  kill -TERM $EPIDS 2>/dev/null
+  wait $EPIDS
   exit 0
 }
 trap stop TERM INT
-# the engine creates its socket after loading and warming up
-while [ ! -S "$SOCK" ]; do
-  kill -0 "$EPID" 2>/dev/null || { wait "$EPID"; echo "grimoire-inkling: engine exited during start"; exit 1; }
-  sleep 1
+# each engine creates its socket after loading and warming up, and writes the context its memory plan chose
+# (INK_CTX=max, or the asked one): the front end takes the smallest
+CTX0=$CTX
+CTX=""
+for S in ${SOCKS//,/ }; do
+  while [ ! -S "$S" ]; do
+    for p in $EPIDS; do
+      kill -0 "$p" 2>/dev/null || { kill -TERM $EPIDS 2>/dev/null; wait $EPIDS; echo "grimoire-inkling: engine exited during start"; exit 1; }
+    done
+    sleep 1
+  done
+  c=$CTX0
+  [ -s "$S.ctx" ] && c=$(cat "$S.ctx")
+  if [ -z "$CTX" ] || [ "$c" -lt "$CTX" ]; then CTX=$c; fi
 done
-# the engine writes the context its memory plan chose (INK_CTX=max, or the asked one)
-[ -s "$SOCK.ctx" ] && CTX=$(cat "$SOCK.ctx")
-python3 -u "$D/inkling2_server.py" --model-dir "$MODEL" --sock "$SOCK" --ctx "$CTX" --port "$PORT" --host "$HOST" --name "$NAME" &
+python3 -u "$D/inkling2_server.py" --model-dir "$MODEL" --sock "$SOCKS" --ctx "$CTX" --port "$PORT" --host "$HOST" --name "$NAME" &
 FPID=$!
-wait -n "$EPID" "$FPID"
+wait -n $EPIDS "$FPID"
 st=$?
-kill -TERM "$FPID" "$EPID" 2>/dev/null
-wait "$EPID"
+kill -TERM "$FPID" $EPIDS 2>/dev/null
+wait $EPIDS
 exit $st
