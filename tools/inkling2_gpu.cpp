@@ -54,7 +54,7 @@ using bf16x = sycl::ext::oneapi::bfloat16;
 template <int M> class InkGemv;
 class InkMix; class InkRms; class InkGateCat; class InkGateBlend; class InkEmbed; class InkPost; class InkAtt1; class InkAtt2;
 class InkAttB; class InkAtt3; class InkResid; class InkTopk; class InkMlpConv; class InkArg1; class InkArg2; class InkPos; class InkGu; class InkDown;
-class InkQuantT; template <int> class InkGemvT8; class InkMail; class InkRMN; class InkPosP; class InkPPPack; class InkPPUnpack; class InkGateLow; class InkRouteTopk; class InkAddRoundH; class InkMixS; class InkBias; class InkBiasT; class InkPostR; class InkPostS; class InkMixQ; class InkCombineV; class InkHist; class InkGather; class InkCombine; class InkDqNv; class InkDqMx; class InkActP; class InkOutB; class InkLowB; class InkGateBlendM; class InkMixNormP; class InkGateBlendN; class InkPPUnpack2; class InkAttT; class InkAddRound; class InkPartial;
+class InkQuantT; template <int> class InkGemvT8; class InkMail; class InkRMN; class InkPosP; class InkPPPack; class InkPPUnpack; class InkGateLow; class InkRouteTopk; class InkAddRoundH; class InkMixS; class InkBias; class InkBiasT; class InkPostR; class InkPostS; class InkMixQ; class InkPPPackA; class InkCombineV; class InkHist; class InkGather; class InkCombine; class InkDqNv; class InkDqMx; class InkActP; class InkOutB; class InkLowB; class InkGateBlendM; class InkMixNormP; class InkGateBlendN; class InkPPUnpack2; class InkAttT; class InkAddRound; class InkPartial;
 template <int M> class InkGemvM;
 template <int M> class InkGemvT;
 template <int M> class InkGemvTM;
@@ -316,17 +316,45 @@ public:
         if (taps) { r.push_back(TAP0); r.push_back(TAP1); }
         return r;
     }
+    // ppm, card 0: the crossing rows already final at the start of visit pa_vi_ (PRE, PREV and the bank rows made so
+    // far = pp_rows indices [1, 3 + pa_nb_)) go to the host slot ppm_xhost_ on the copy queue while the rest of the chunk
+    // runs (part A, event pa_ev_); pp_export then sends only HID and the later rows (part B).  INK_PPM_EARLY=0 = off.
+    int pa_vi_ = -1, pa_nb_ = -1;
+    uint16_t* ppm_xhost_ = nullptr;
+    sycl::event pa_ev_;
+    void pp_export_a(int M, int next_bank) {
+        const int h = h_;
+        uint16_t* st = ppstage_;
+        sycl::event e;
+        for (int k = 1; k < 3 + next_bank; ++k) {
+            const float* src = row(k == 1 ? PRE : k == 2 ? PREV : BANK0 + (k - 3));
+            uint16_t* d = st + size_t(k) * M * h;
+            e = q_.parallel_for<InkPPPackA>(sycl::range<1>(size_t(M) * h), [=](sycl::id<1> i) { d[i[0]] = tobf(src[i[0]]); });
+        }
+        uint16_t* host = ppm_xhost_ + size_t(M) * h;
+        const uint16_t* sa = st + size_t(M) * h;
+        const size_t bytes = size_t(2 + next_bank) * M * h * 2;
+        pa_ev_ = cq_->submit([&](sycl::handler& cgh) { cgh.depends_on(e); cgh.memcpy(host, sa, bytes); });
+        pa_nb_ = next_bank;
+    }
     // copy the crossing rows (bf16: every one is a copy of a bf16-rounded hidden state) into host[ rows ][M][h]
     void pp_export(uint16_t* host, int M) {
         const auto rows = pp_rows(pp_out_.next_bank, pp_out_.taps);
         uint16_t* st = ppstage_;
         const int h = h_;
+        const size_t k0 = pa_nb_ >= 0 ? size_t(3 + pa_nb_) : 0;   // part A sent: HID, then rows [3 + pa_nb_, n)
         for (size_t k = 0; k < rows.size(); ++k) {
+            if (k0 && k >= 1 && k < k0) continue;
             const float* src = row(rows[k]);
             uint16_t* d = st + k * size_t(M) * h;
             q_.parallel_for<InkPPPack>(sycl::range<1>(size_t(M) * h), [=](sycl::id<1> i) { d[i[0]] = tobf(src[i[0]]); });
         }
-        q_.memcpy(host, st, rows.size() * size_t(M) * h * 2).wait();
+        if (!k0) { q_.memcpy(host, st, rows.size() * size_t(M) * h * 2).wait(); return; }
+        q_.memcpy(host, st, size_t(M) * h * 2);
+        if (rows.size() > k0) q_.memcpy(host + k0 * M * h, st + k0 * M * h, (rows.size() - k0) * size_t(M) * h * 2);
+        q_.wait();
+        pa_ev_.wait();
+        pa_nb_ = -1;
     }
     void pp_import(const uint16_t* host, int M, const PPState& s) {
         pp_in_ = s;
@@ -372,13 +400,18 @@ public:
     // ppm, card 1: a chunk's crossing rows host -> stage buffer `buf` on the copy queue (after that buffer's last unpack)
     sycl::event pp_fetch(const uint16_t* host, int M, const PPState& s, int buf) {
         const auto rows = pp_rows(s.next_bank, s.taps);
-        uint16_t* st = buf ? ppstage2_ : ppstage_;
-        const size_t bytes = rows.size() * size_t(M) * h_ * 2;
+        return pp_fetch_rows(host, M, 0, int(rows.size()), buf);
+    }
+    // rows [k0, k1) of a hand-over (part A / part B of ppm's early export)
+    sycl::event pp_fetch_rows(const uint16_t* host, int M, int k0, int k1, int buf) {
+        uint16_t* st = (buf ? ppstage2_ : ppstage_) + size_t(k0) * M * h_;
+        const uint16_t* src = host + size_t(k0) * M * h_;
+        const size_t bytes = size_t(k1 - k0) * M * h_ * 2;
         const sycl::event dep = unpack_ev_[buf];
-        return cq_->submit([&](sycl::handler& cgh) { cgh.depends_on(dep); cgh.memcpy(st, host, bytes); });
+        return cq_->submit([&](sycl::handler& cgh) { cgh.depends_on(dep); cgh.memcpy(st, src, bytes); });
     }
     // ... and into the pool rows on the compute queue once the copy is done (= pp_import's unpack)
-    void pp_unpack(int M, const PPState& s, int buf, const sycl::event& fetched) {
+    void pp_unpack(int M, const PPState& s, int buf, const std::vector<sycl::event>& fetched) {
         pp_in_ = s;
         const auto rows = pp_rows(s.next_bank, s.taps);
         const uint16_t* st = buf ? ppstage2_ : ppstage_;
@@ -389,7 +422,7 @@ public:
             const uint16_t* sv = st + k * size_t(M) * h;
             uint16_t* bdst = bankb_ && rows[k] >= BANK0 && rows[k] < BANK0 + kMaxBankRows ? bankb_ + size_t(rows[k] - BANK0) * rs_ : nullptr;
             e = q_.submit([&](sycl::handler& cgh) {
-                if (k == 0) cgh.depends_on(fetched);
+                if (k == 0) for (const auto& fe : fetched) cgh.depends_on(fe);
                 cgh.parallel_for<InkPPUnpack2>(sycl::range<1>(size_t(M) * h), [=](sycl::id<1> i) { dst[i[0]] = bfw(sv[i[0]]); if (bdst) bdst[i[0]] = sv[i[0]]; });
             });
         }
@@ -1090,6 +1123,10 @@ void Engine::load_ppm(int S) {
         q_.memcpy(Ly.WpF, stage.data(), stage.size() * 2).wait();
     }
     ppm_on_ = true;
+    // part A of card 0's hand-over: after the last visit before the split that writes PRE / PREV (its start)
+    static const bool early = !(std::getenv("INK_PPM_EARLY") && std::atoi(std::getenv("INK_PPM_EARLY")) == 0);
+    if (early && rank_ == 0)
+        for (int vi = 0; vi < S; ++vi) if (visits_[vi].physical == c_.loop_start && (visits_[vi].pass == 0 || visits_[vi].has_message)) pa_vi_ = vi;
     pp_alloc(3 + kMaxBankRows + 2);   // + TAP0 / TAP1 (+ card 1's second stage buffer and copy queue)
 }
 
@@ -3326,6 +3363,7 @@ void Engine::run(int M) {
             copy(PRE, HID);
             bank = pre_bank;
         }
+        if (ppm_run_ && vi == pa_vi_ && ppm_xhost_) pp_export_a(M, next_bank);
         // prompt rows of a message visit: the mixes also write the attention gates' normalized bf16 inputs (GateCat's
         // work; same arithmetic and reductions); INK_NO_CATF=1 = GateCat (MEASURED 12-01: GateCat 25 ms a 4K pass)
         static const bool catf_on = !std::getenv("INK_NO_CATF") && !std::getenv("INK_NO_FUSE_GLUE");
@@ -5007,6 +5045,7 @@ int serve_main(int argc, char** argv) {
         std::mutex mu; std::condition_variable cv;
         uint16_t* slot[2] = {nullptr, nullptr};
         int ready[2] = {-1, -1}; bool busy[2] = {false, false};
+        int readyA[2] = {-1, -1}, nbA[2] = {-1, -1};   // part A of chunk readyA (card 0's early export) is in the slot
         Engine::PPState st[2];
         uint8_t* xb[2] = {nullptr, nullptr}; size_t xcap[2] = {0, 0}, xn[2] = {0, 0}, f2n = 0;   // end hand-over
     } ppc;
@@ -5055,6 +5094,7 @@ int serve_main(int argc, char** argv) {
         static const bool tm = std::getenv("INK_PPM_TIME") != nullptr;
         double t_run = 0, t_x = 0, t_wait = 0, t_fin = 0, t_ready0 = -1, t_got0 = -1;
         std::vector<double> t_ch;   // per chunk compute ms (INK_PPM_TIME)
+        std::string t_ev;           // per chunk: card 0 "A/B ready" times, card 1 "start" times (ms from the loop start)
         auto tic = [] { return std::chrono::steady_clock::now(); };
         auto ms = [](std::chrono::steady_clock::time_point a) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count(); };
         const auto t00 = tic();
@@ -5065,48 +5105,83 @@ int serve_main(int argc, char** argv) {
                 const int sidx = int(k % 2);
                 const bool taps = ch[k].first + ch[k].second > reach;
                 auto a = tic();
+                // the slot (chunk k - 2's) must be free before the chunk starts: part A goes into it mid-chunk
+                { std::unique_lock<std::mutex> l(ppc.mu); ppc.cv.wait(l, [&] { return !ppc.busy[sidx]; }); ppc.busy[sidx] = true; }
+                t_wait += ms(a);
+                E.ppm_xhost_ = ppc.slot[sidx];
+                a = tic();
                 E.ppm_chunk(ids.data() + ch[k].first, ch[k].second, taps);
+                if (E.pa_nb_ >= 0) {   // part A: published once in host memory (card 1 fetches it while this chunk runs)
+                    E.pa_ev_.wait();
+                    if (tm) t_ev += " A" + std::to_string(int(ms(t00)));
+                    { std::lock_guard<std::mutex> l(ppc.mu); ppc.readyA[sidx] = int(k); ppc.nbA[sidx] = E.pa_nb_; }
+                    ppc.cv.notify_all();
+                }
                 if (tm) { E.sync_all(); t_ch.push_back(ms(a)); t_run += t_ch.back(); }
                 a = tic();
-                { std::unique_lock<std::mutex> l(ppc.mu); ppc.cv.wait(l, [&] { return !ppc.busy[sidx]; }); }
-                t_wait += ms(a); a = tic();
                 E.pp_export(ppc.slot[sidx], ch[k].second);
                 t_x += ms(a);
-                { std::lock_guard<std::mutex> l(ppc.mu); ppc.st[sidx] = E.pp_out_; ppc.busy[sidx] = true; ppc.ready[sidx] = int(k); }
+                { std::lock_guard<std::mutex> l(ppc.mu); ppc.st[sidx] = E.pp_out_; ppc.ready[sidx] = int(k); }
                 ppc.cv.notify_all();
+                if (tm) t_ev += " B" + std::to_string(int(ms(t00)));
                 g_tp_progress = now_ms();
             }
+            E.ppm_xhost_ = nullptr;
         } else {
-            // card 0 is usually a chunk ahead: chunk k + 1's rows are copied on the copy queue while chunk k runs
-            sycl::event fev[2];
+            // card 0 is usually a chunk ahead: chunk k + 1's rows are copied on the copy queue while chunk k runs; part
+            // A (card 0's early export) as soon as it is in host memory, part B (the rest) when the chunk is done
+            std::vector<sycl::event> fev[2];
             Engine::PPState sts[2];
-            int fetched = -1;
+            int fetched = -1, fetchedA = -1, nbAk[2] = {-1, -1};
             auto try_fetch = [&](size_t k, bool block) {
                 const int sidx = int(k % 2);
-                {
-                    std::unique_lock<std::mutex> l(ppc.mu);
-                    if (block) ppc.cv.wait(l, [&] { return ppc.ready[sidx] == int(k); });
-                    else if (ppc.ready[sidx] != int(k)) return;
-                    sts[sidx] = ppc.st[sidx];
+                for (;;) {
+                    bool doA = false, doB = false;
+                    int nbA = -1;
+                    {
+                        std::unique_lock<std::mutex> l(ppc.mu);
+                        auto avail = [&] { return (fetchedA < int(k) && ppc.readyA[sidx] == int(k)) || ppc.ready[sidx] == int(k); };
+                        if (block) ppc.cv.wait(l, avail);
+                        else if (!avail()) return;
+                        if (fetchedA < int(k) && ppc.readyA[sidx] == int(k)) { doA = true; nbA = ppc.nbA[sidx]; }
+                        if (ppc.ready[sidx] == int(k)) { doB = true; sts[sidx] = ppc.st[sidx]; }
+                    }
+                    if (doA) {
+                        fev[sidx].clear();
+                        fev[sidx].push_back(E.pp_fetch_rows(ppc.slot[sidx], ch[k].second, 1, 3 + nbA, sidx));
+                        fetchedA = int(k); nbAk[sidx] = nbA;
+                    }
+                    if (doB) {
+                        const int n = int(Engine::pp_rows(sts[sidx].next_bank, sts[sidx].taps).size());
+                        if (fetchedA == int(k)) {
+                            fev[sidx].push_back(E.pp_fetch_rows(ppc.slot[sidx], ch[k].second, 0, 1, sidx));
+                            if (n > 3 + nbAk[sidx]) fev[sidx].push_back(E.pp_fetch_rows(ppc.slot[sidx], ch[k].second, 3 + nbAk[sidx], n, sidx));
+                        } else {
+                            fev[sidx].clear();
+                            fev[sidx].push_back(E.pp_fetch(ppc.slot[sidx], ch[k].second, sts[sidx], sidx));
+                        }
+                        fetched = int(k);
+                        return;
+                    }
+                    if (!block) return;   // part A issued; part B not done yet
                 }
-                fev[sidx] = E.pp_fetch(ppc.slot[sidx], ch[k].second, sts[sidx], sidx);
-                fetched = int(k);
             };
             for (size_t k = 0; k < ch.size(); ++k) {
                 const int sidx = int(k % 2);
                 auto a = tic();
                 if (fetched < int(k)) try_fetch(k, true);
                 if (k == 0 && tm) t_ready0 = ms(t00);
-                fev[sidx].wait();
+                for (auto& fe : fev[sidx]) fe.wait();
                 if (k == 0 && tm) t_got0 = ms(t00);
                 t_wait += ms(a);
-                { std::lock_guard<std::mutex> l(ppc.mu); ppc.ready[sidx] = -1; ppc.busy[sidx] = false; }
+                { std::lock_guard<std::mutex> l(ppc.mu); ppc.ready[sidx] = -1; ppc.readyA[sidx] = -1; ppc.busy[sidx] = false; }
                 ppc.cv.notify_all();
                 a = tic();
                 E.pp_unpack(ch[k].second, sts[sidx], sidx, fev[sidx]);
                 if (k + 1 < ch.size()) try_fetch(k + 1, false);
                 t_x += ms(a);
                 a = tic();
+                if (tm) t_ev += " S" + std::to_string(int(ms(t00)));
                 E.ppm_chunk(ids.data() + ch[k].first, ch[k].second, sts[sidx].taps);
                 if (k + 1 < ch.size() && fetched < int(k + 1)) try_fetch(k + 1, false);
                 if (tm) { E.sync_all(); t_ch.push_back(ms(a)); t_run += t_ch.back(); }
@@ -5140,8 +5215,8 @@ int serve_main(int argc, char** argv) {
         if (tm) {
             std::string cs;
             for (size_t k = 0; k < t_ch.size(); ++k) cs += (k ? " " : "") + std::to_string(ch[k].second) + ":" + std::to_string(int(t_ch[k]));
-            std::printf("ppm card %d: %d ids, %zu chunks, start %lld, loop %.0f ms (compute %.0f, hand-over %.0f, wait %.0f; chunk 0 ready %.0f, fetched %.0f), kv hand-over %.0f ms; rows:ms %s\n",
-                        r, P, ch.size(), t00ms, t_loop, t_run, t_x, t_wait, t_ready0, t_got0, t_fin, cs.c_str());
+            std::printf("ppm card %d: %d ids, %zu chunks, start %lld, loop %.0f ms (compute %.0f, hand-over %.0f, wait %.0f; chunk 0 ready %.0f, fetched %.0f), kv hand-over %.0f ms; rows:ms %s; at%s\n",
+                        r, P, ch.size(), t00ms, t_loop, t_run, t_x, t_wait, t_ready0, t_got0, t_fin, cs.c_str(), t_ev.c_str());
         }
         g_tp_progress = now_ms();
     };
