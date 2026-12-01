@@ -295,6 +295,19 @@ struct TPX {
     int mcount[2] = {0, 0};
     sycl::event d2h[2][NS], h2d[2][NS];
     std::barrier<> bar{2};
+    // the two host threads' meeting point between decode segments, spinning (std::barrier may sleep and pay a wake-up
+    // on each of the ~96 exchanges a step); INK_SPINBAR=0 = bar
+    struct SpinBar {
+        std::atomic<int> count{0}, phase{0};
+        void arrive_and_wait() {
+            const int ph = phase.load(std::memory_order_acquire);
+            if (count.fetch_add(1, std::memory_order_acq_rel) == 1) {
+                count.store(0, std::memory_order_relaxed);
+                phase.fetch_add(1, std::memory_order_release);
+            } else
+                while (phase.load(std::memory_order_acquire) == ph) {}
+        }
+    } sbar;
     float bv[2][8] = {};
     int bi[2][8] = {};
     float cv[2][8 * 32] = {};   // sampling: each card's top-32 (value, global id) per verify row
@@ -3276,7 +3289,9 @@ void Engine::run_seg(int M) {
         static const bool direct = !std::getenv("INK_SEG_HOSTCOPY");
         if (!direct) std::memcpy(x.ib[peer][k], x.hb[me][k], S.n[j] * sizeof(float));
         g_tp_stage[me] = 2;
-        x.bar.arrive_and_wait();
+        static const bool spinbar = !(std::getenv("INK_SPINBAR") && std::atoi(std::getenv("INK_SPINBAR")) == 0);
+        if (spinbar) x.sbar.arrive_and_wait();
+        else x.bar.arrive_and_wait();
         g_tp_wait_ms[me][1] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
         g_tp_stage[me] = 3;
         g_tp_progress = now_ms();
