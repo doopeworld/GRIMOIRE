@@ -1283,7 +1283,7 @@ std::vector<std::vector<int>> Engine::mtp_step_multi(const std::vector<int>& us,
         draft_block(ts[i], p);
         dmax_ = 7;
         const int M = std::min(dn_, rows_each - 1) + 1;
-        if (row + M > 8) throw std::runtime_error("mtp_step_multi: more than 8 verify rows (not yet)");
+        if (row + M > kMaxRows) throw std::runtime_error("mtp_step_multi: more than 64 verify rows");
         q_.memcpy(tok_ + row, d_.dtok, size_t(M) * sizeof(int));
         q_.memcpy(dr + row, d_.dtok, size_t(M) * sizeof(int));   // before the next user's drafts (in-order queue)
         bl.push_back(UBlock{us[i], row, M, p});

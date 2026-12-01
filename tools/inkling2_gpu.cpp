@@ -323,8 +323,8 @@ struct TPX {
                 while (phase.load(std::memory_order_acquire) == ph) {}
         }
     } sbar;
-    float bv[2][8] = {};
-    int bi[2][8] = {};
+    float bv[2][64] = {};   // final tokens: each card's best (value, index) per verify row (up to 64: several users)
+    int bi[2][64] = {};
     float cv[2][8 * 32] = {};   // sampling: each card's top-32 (value, global id) per verify row
     int ci[2][8 * 32] = {};
     int counter[2] = {0, 0};
@@ -1437,8 +1437,8 @@ void Engine::load_rest() {
         nvlut16_ = dev_.alloc<uint32_t>(256);
         q_.memcpy(nvlut16_, L.data(), 256 * 4).wait();
     }
-    if (i4_ || i8v_) { kp_ = (h_ + 511) / 512 * 512; xpad_ = dev_.zeros<uint16_t>(size_t(3) * 8 * kp_); xpadU_ = dev_.zeros<uint16_t>(size_t(8) * kp_); }
-    bestv_ = dev_.zeros<float>(16);
+    if (i4_ || i8v_) { kp_ = (h_ + 511) / 512 * 512; xpad_ = dev_.zeros<uint16_t>(size_t(3) * kMaxRows * kp_); xpadU_ = dev_.zeros<uint16_t>(size_t(kMaxRows) * kp_); }
+    bestv_ = dev_.zeros<float>(kMaxRows);
     if (world_ > 1) {
         peer_ = dev_.zeros<float>(mm * h_);
         for (int k = 0; k < TPX::NS; ++k) {  // this card's outgoing slots, pinned in its own context
@@ -1456,15 +1456,15 @@ void Engine::load_rest() {
         }
     }
     amx_v_ = dev_.zeros<float>(4096); amx_i_ = dev_.zeros<int>(4096);
-    tok_ = dev_.zeros<int>(std::max<size_t>(mm, 8)); next_ = dev_.zeros<int>(16); pos_d_ = dev_.zeros<int>(1);
+    tok_ = dev_.zeros<int>(std::max<size_t>(mm, 8)); next_ = dev_.zeros<int>(kMaxRows); pos_d_ = dev_.zeros<int>(1);
     vbuf_ = dev_.zeros<float>(S_.size() * 4 * size_t(kMaxRows) * size_t(h_));
     blk_ = dev_.zeros<int>(128);
     actS_ = dev_.zeros<float>(128 * size_t(c_.inter)); dbufS_ = dev_.zeros<float>(128 * size_t(h_));
     xgS_ = dev_.zeros<uint16_t>(128 * size_t(h_)); actSb_ = dev_.zeros<uint16_t>(128 * size_t(c_.inter));
     logitsM_ = dev_.zeros<float>(8 * size_t(c_.output_vocab));
-    if (i8v_) logitsR_ = dev_.zeros<float>(8 * size_t(vrows_));
-    if (i8v_) { int mx = 0; for (const auto& Ly : L_) mx = std::max(mx, Ly.NA + Ly.NB + Ly.NC); projAll_ = dev_.zeros<float>(8 * size_t(mx)); }
-    amxm_v_ = dev_.zeros<float>(8 * 64); amxm_i_ = dev_.zeros<int>(8 * 64);
+    if (i8v_) logitsR_ = dev_.zeros<float>(size_t(kMaxRows) * vrows_);
+    if (i8v_) { int mx = 0; for (const auto& Ly : L_) mx = std::max(mx, Ly.NA + Ly.NB + Ly.NC); projAll_ = dev_.zeros<float>(size_t(kMaxRows) * mx); }
+    amxm_v_ = dev_.zeros<float>(size_t(kMaxRows) * 64); amxm_i_ = dev_.zeros<int>(size_t(kMaxRows) * 64);
     tkv_ = dev_.zeros<float>(8 * KC); tki_ = dev_.zeros<int>(8 * KC); tkpv_ = dev_.zeros<float>(size_t(8) * 64 * KC); tkpi_ = dev_.zeros<int>(size_t(8) * 64 * KC);
     g_info_ = dev_.zeros<int>(1024);
     grpcnt_ = dev_.zeros<int>(16);
@@ -1655,6 +1655,15 @@ bool Engine::i8_small(const int8_t* W, const float* S, int r0, int n, int Kp, co
     if (!W) return false;
     static const int abl = std::getenv("INK_ABL") ? std::atoi(std::getenv("INK_ABL")) : 0;
     if ((abl & 2) && verify_) return true;   // DEBUG ablation (wrong output): skip the verify rows' INT8 dense GEMVs
+    if (M > 8) {   // several users' verify rows: one weight pass for up to 64 rows, launch_fp8_smallm's plan (same sums a row)
+        if (M > kMaxRows || n % 16 || Kp % 512 || (reinterpret_cast<uintptr_t>(X) & 63) || (reinterpret_cast<uintptr_t>(Y) & 63)) return false;
+        InkI8Seg sa{};
+        sa.W = W + size_t(r0) * Kp; sa.S = S + r0; sa.Kp = Kp; sa.row_bytes = Kp; sa.M = M;
+        sa.N = n; sa.e1 = n; sa.e2 = n;
+        sa.X[0] = sa.X[1] = sa.X[2] = X; sa.Y[0] = sa.Y[1] = sa.Y[2] = Y;
+        ink_i8_smallm_seg(q_, sa);
+        return true;
+    }
     b70::QuantWeight w;
     w.fmt = b70::Fmt::INT8; w.N = n; w.K = Kp; w.row_bytes = Kp; w.row_scales = 1;
     w.payload = reinterpret_cast<const uint8_t*>(W) + size_t(r0) * Kp;
@@ -3397,7 +3406,8 @@ void Engine::xchg_bytes(const void* src, size_t nmine, void* dst, size_t npeer) 
 // n rows' tokens: one card = next_; two cards = per row the better (value, lowest index on ties) of both halves
 void Engine::final_tokens(int n, int* out) {
     if (world_ == 1) { q_.memcpy(out, next_, size_t(n) * sizeof(int)).wait(); return; }
-    float v[8]; int i[8];
+    if (n > 64) throw std::runtime_error("final_tokens: 64 rows");
+    float v[64]; int i[64];
     q_.memcpy(v, bestv_, size_t(n) * sizeof(float));
     q_.memcpy(i, next_, size_t(n) * sizeof(int)).wait();
     g_tp_stage[rank_] = 6;
@@ -3557,6 +3567,7 @@ int Engine::prefill(const std::vector<int>& ids, std::vector<float>* logits_out,
 // M rows at positions *pos_d .. *pos_d + M - 1; advances *pos_d by M.  M == 1 has no host value that
 // depends on the position, so it is recorded once and replayed.
 void Engine::run(int M) {
+    const int vmax = verify_ ? int(kMaxRows) : 8;   // verify rows of several users: the paths that take up to 64 rows
     const int h = h_, MM = mmax_;
     // ppm: a pipeline-stage prompt chunk on a two-card engine -- every head, one card's arithmetic, no exchanges
     const bool ppm = ppm_run_ && M > 8;
@@ -3696,7 +3707,7 @@ void Engine::run(int M) {
         } else {
             NormBatch nb{};
             const bool gemm = M >= 32 || (gsm_ && M <= 8);
-            const bool pad4 = (i4_ && M <= 8 && Ly.Wp4.pay) || (i8v_ && M >= 2 && M <= 8 && Ly.WpR);
+            const bool pad4 = (i4_ && M <= 8 && Ly.Wp4.pay) || (i8v_ && M >= 2 && M <= vmax && Ly.WpR);
             if (v.sliding && !v.has_message) {
                 nb.j[0] = pad4 ? NormJob{in[0], Ly.nq, N0, xpad_, kp_} : NormJob{in[0], Ly.nq, N0, gemm ? nb_ : nullptr}; nb.count = 1;
                 nrm[0] = nrm[1] = nrm[2] = N0;
@@ -3704,7 +3715,7 @@ void Engine::run(int M) {
             } else {
                 const uint16_t* w[3] = {Ly.nq, Ly.nk, Ly.nv};
                 for (int j = 0; j < 3; ++j)
-                    nb.j[j] = pad4 ? NormJob{in[j], w[j], N0 + j, xpad_ + size_t(j) * 8 * kp_, kp_} : NormJob{in[j], w[j], N0 + j, gemm ? nb_ + size_t(j) * MM * h : nullptr};
+                    nb.j[j] = pad4 ? NormJob{in[j], w[j], N0 + j, xpad_ + size_t(j) * kMaxRows * kp_, kp_} : NormJob{in[j], w[j], N0 + j, gemm ? nb_ + size_t(j) * MM * h : nullptr};
                 nb.count = 3;
                 nrm[0] = N0; nrm[1] = N1; nrm[2] = N2;
             }
@@ -3715,14 +3726,14 @@ void Engine::run(int M) {
         if (i8m_ks > 0 && Ly.WpQ && M >= 2 && M <= 8 &&
             ink_es_gemv_i8m(q_, InkI8MArgs{Ly.WpQ, Ly.WpS, NA + NB + NC, h, M, row(nrm[0]), row(nrm[1]), row(nrm[2]), size_t(h), projA_, projB_, projC_,
                                            size_t(NA), size_t(NB), size_t(NC), NA, NA + NB, 0, 0.f}, i8m_ks)) {
-        } else if (i8v_ && M >= 2 && M <= 8 && Ly.WpR && same && projAll_ && [&] {
+        } else if (i8v_ && M >= 2 && M <= vmax && Ly.WpR && same && projAll_ && [&] {
                 // one input for all three segments (sliding visits): one launch over NA + NB + NC rows, then the three
                 // segments are views of the [M][NA + NB + NC] result
                 return i8_small(Ly.WpR, Ly.WpS, 0, NA + NB + NC, kp_, xpad_, projAll_, M);
             }()) {
             split_proj(NA, NB, NC, M);
-        } else if (i8v_ && M >= 2 && M <= 8 && Ly.WpR && [&] {
-                const uint16_t* xs[3] = {xpad_, same ? xpad_ : xpad_ + size_t(8) * kp_, same ? xpad_ : xpad_ + 2 * size_t(8) * kp_};
+        } else if (i8v_ && M >= 2 && M <= vmax && Ly.WpR && [&] {
+                const uint16_t* xs[3] = {xpad_, same ? xpad_ : xpad_ + size_t(kMaxRows) * kp_, same ? xpad_ : xpad_ + 2 * size_t(kMaxRows) * kp_};
                 // one launch for the three segments (each its own input / output, the single launches' plan): INK_PROJ1=0 off
                 static const bool proj1 = !(std::getenv("INK_PROJ1") && std::atoi(std::getenv("INK_PROJ1")) == 0);
                 if (proj1 && (NA + NB + NC) / 16 < 1024 && kp_ < 12288) {
@@ -3747,7 +3758,7 @@ void Engine::run(int M) {
                        i8_small(Ly.WpR, Ly.WpS, NA + NB, NC, kp_, xs[2], projC_, M);
             }()) {
         } else if (i4_ && M <= 8 && Ly.Wp4.pay && [&] {
-                const uint16_t* xs[3] = {xpad_, same ? xpad_ : xpad_ + size_t(8) * kp_, same ? xpad_ : xpad_ + 2 * size_t(8) * kp_};
+                const uint16_t* xs[3] = {xpad_, same ? xpad_ : xpad_ + size_t(kMaxRows) * kp_, same ? xpad_ : xpad_ + 2 * size_t(kMaxRows) * kp_};
                 return i4_gemv(Ly.Wp4, 0, NA, xs[0], projA_, M) && i4_gemv(Ly.Wp4, NA, NB, xs[1], projB_, M) && i4_gemv(Ly.Wp4, NA + NB, NC, xs[2], projC_, M);
             }()) {
         } else if (gsm_ && M <= 8 && [&] {
@@ -4203,7 +4214,7 @@ void Engine::run(int M) {
             // debug switches) reads a bf16 copy of the rows so far
             static const bool kv8_es = !std::getenv("INK_NO_ATTES") && !std::getenv("INK_NO_ATTSPLIT") && !std::getenv("INK_ATT_SIMT") &&
                                        !std::getenv("INK_OLD_ATTB") && !std::getenv("INK_ATT_CMP");
-            const bool kv8_native = sl.kv8 && (M == 1 || (M <= 8 && kv8_es && D == 128));
+            const bool kv8_native = sl.kv8 && (M == 1 || (M <= vmax && kv8_es && D == 128));
             if (sl.kv8 && !kv8_native) { kv8_widen(sl, M); kc = kvwk_; vc = kvwv_; }
             const int8_t* k8 = kv8_native ? reinterpret_cast<const int8_t*>(kc) : nullptr;
             const int8_t* v8 = kv8_native ? reinterpret_cast<const int8_t*>(vc) : nullptr;
@@ -4384,7 +4395,7 @@ void Engine::run(int M) {
                     InkAttnArgs aa{pA, NA, oq, orel, osink, og, H, groups, E, table, kc, vc, cap, K, win, scale, aout, aoutb, Q, posd, M, bs};
                     if (k8) { aa.ks = ks8; aa.vs = vs8; aa.capS = capS; aa.vz = vz8; }   // int8 cache: the key-split kernel reads it
                     static const bool att_split = !std::getenv("INK_NO_ATTSPLIT");
-                    if (att_split && M <= 8) {   // verify rows: one thread per (head, 256-key slice), then a merge
+                    if (att_split && M <= vmax) {   // verify rows: one thread per (head, 256-key slice), then a merge
                         // slices sized like GRIMOIRE's verify attention (~768 threads, >= 32 keys a slice): MEASURED 11-24
                         static const int chunk_env = std::getenv("INK_ATT_CHUNK") ? std::atoi(std::getenv("INK_ATT_CHUNK")) : 64;
                         // at most INK_ATT_NSMAX (256) slices: a long context widens each slice in the kernel instead of
@@ -4566,7 +4577,7 @@ void Engine::run(int M) {
             }
         }
         mark(2);
-        const bool ag_att = W > 1 && M > 8 && tp_ag_ && Ly.WoF;
+        const bool ag_att = W > 1 && M > 8 && tp_ag_ && Ly.WoF && !verify_;
         if (ppm) {   // every head's output here: the full Wo, one card's arithmetic
             dense(Ly.WoF, h, Q, aout_, size_t(Q), aoutb_, row(Z), h, M, false);
         } else if (ag_att) {
@@ -4589,11 +4600,11 @@ void Engine::run(int M) {
             else if (M == 1) gemvt<1>(Ly.WoT, h, Q, 8, aout_, row(Z), h, nullptr, nullptr, h, nullptr, nullptr);
             else if (M <= 8 && i8m_ks > 0 && Ly.WoQ &&
                      ink_es_gemv_i8m(q_, InkI8MArgs{Ly.WoQ, Ly.WoS, h, Q, M, aout_, aout_, aout_, size_t(Q), row(Z), row(Z), row(Z), size_t(h), size_t(h), size_t(h), h, h, 1, 0.f}, i8m_ks)) {}
-            else if (M <= 8 && i8v_ && i8_small(Ly.WoR, Ly.WoS, 0, h, Q, aoutb_, row(Z), M)) {}
+            else if (M <= vmax && i8v_ && i8_small(Ly.WoR, Ly.WoS, 0, h, Q, aoutb_, row(Z), M)) {}
             else if (M <= 8) gemvtm<1>(Ly.WoT, h, Q, 8, M, aout_, aout_, aout_, Q, row(Z), h, h, nullptr, 0, h, nullptr, 0, h);
             else dense(Ly.Wo, h, Q, aout_, Q, aoutb_, row(Z), h, M, false);
             static const bool fold_env = !std::getenv("INK_SEP_ADD");
-            fold_add_ = fold_env && ((M == 1 && !std::getenv("INK_RMN")) || (M > 1 && M <= 8 && verify_ && !std::getenv("INK_OLD_RESIDV")));
+            fold_add_ = fold_env && ((M == 1 && !std::getenv("INK_RMN")) || (M > 1 && M <= vmax && verify_ && !std::getenv("INK_OLD_RESIDV")));
             peer_in_ = nullptr;
             allreduce(row(Z), size_t(M) * h);
             fold_add_ = false;
@@ -4610,7 +4621,7 @@ void Engine::run(int M) {
         else if (M == 1) gemvt<0>(Ly.WoT, h, Q, 8, aout_, row(Z), h, nullptr, nullptr, h, nullptr, nullptr);
         else if (M <= 8 && i8m_ks > 0 && Ly.WoQ &&
                  ink_es_gemv_i8m(q_, InkI8MArgs{Ly.WoQ, Ly.WoS, h, Q, M, aout_, aout_, aout_, size_t(Q), row(Z), row(Z), row(Z), size_t(h), size_t(h), size_t(h), h, h, 0, 0.f}, i8m_ks)) {}
-        else if (M <= 8 && i8v_ && i8_small(Ly.WoR, Ly.WoS, 0, h, Q, aoutb_, row(Z), M)) {}
+        else if (M <= vmax && i8v_ && i8_small(Ly.WoR, Ly.WoS, 0, h, Q, aoutb_, row(Z), M)) {}
         else if (M <= 8) gemvtm<0>(Ly.WoT, h, Q, 8, M, aout_, aout_, aout_, Q, row(Z), h, h, nullptr, 0, h, nullptr, 0, h);
         else dense(Ly.Wo, h, Q, aout_, Q, aoutb_, row(Z), h, M, true);
         int bank_row = -1;
@@ -4659,14 +4670,14 @@ void Engine::run(int M) {
             float* vbZ = fold_hv2 && M > 1 && verify_ && !std::getenv("INK_HV_NOZ") ? vbuf_ + (size_t(v.cache_slot) * 4 + 2) * kMaxRows * size_t(h) : nullptr;
             const float* pz = peer_in_;   // two cards: the peer's partial of row(Z), added here (exchange add folded)
             peer_in_ = nullptr;
-            if (M > 1 && M <= 8 && verify_ && !std::getenv("INK_OLD_RESIDV")) {
+            if (M > 1 && M <= vmax && verify_ && !std::getenv("INK_OLD_RESIDV")) {
                 // verify rows: a work-item per channel walks the rows with the conv window in registers (each Z value
                 // and peer partial read once; the same per-row arithmetic as InkResid)
                 // a work-item per (channel, block): one user's rows (<= 8) with that user's ring (blk_ / seqtab_)
                 const int* bk = blk_;
                 const SeqSlot* stab = seqtab_ + v.cache_slot;
                 const size_t nsl = S_.size();
-                const int NBK = (M + 1) / 2;
+                const int NBK = std::min((M + 1) / 2, int(kMaxSeq));
                 q_.parallel_for<InkResidV>(sycl::range<1>(size_t(h) * NBK), [=](sycl::id<1> id) {
                     const int ch = int(id[0] % h), b = int(id[0] / h);
                     if (b >= bk[0]) return;
@@ -5004,7 +5015,7 @@ void Engine::run(int M) {
                 });
             }
             static const bool fold_env2 = !std::getenv("INK_SEP_ADD");
-            fold_add_ = fold_env2 && (M == 1 || (M > 1 && M <= 8 && verify_ && !std::getenv("INK_OLD_RESIDV")));
+            fold_add_ = fold_env2 && (M == 1 || (M > 1 && M <= vmax && verify_ && !std::getenv("INK_OLD_RESIDV")));
             peer_in_ = nullptr;
             allreduce(row(YB), size_t(M) * h);
             fold_add_ = false;
@@ -5022,13 +5033,13 @@ void Engine::run(int M) {
             float* vbY = fold_hv3 && M > 1 && verify_ && !std::getenv("INK_HV_NOY") ? vbuf_ + (size_t(v.cache_slot) * 4 + 3) * kMaxRows * size_t(h) : nullptr;
             const float* py = peer_in_;   // two cards: the peer's partial of row(YB), added here (exchange add folded)
             peer_in_ = nullptr;
-            if (M > 1 && M <= 8 && verify_ && !std::getenv("INK_OLD_RESIDV")) {
+            if (M > 1 && M <= vmax && verify_ && !std::getenv("INK_OLD_RESIDV")) {
                 // verify rows: a work-item per channel walks the rows (each YB value and peer partial read once)
                 // a work-item per (channel, block), as InkResidV
                 const int* bk = blk_;
                 const SeqSlot* stab = seqtab_ + v.cache_slot;
                 const size_t nsl = S_.size();
-                const int NBK = (M + 1) / 2;
+                const int NBK = std::min((M + 1) / 2, int(kMaxSeq));
                 q_.parallel_for<InkMlpConvV>(sycl::range<1>(size_t(h) * NBK), [=](sycl::id<1> id) {
                     const int ch = int(id[0] % h), b = int(id[0] / h);
                     if (b >= bk[0]) return;
@@ -5113,14 +5124,14 @@ void Engine::run(int M) {
         MixBatch mb{};
         mb.j[0] = job(bank, HID, oquery_, X0); mb.count = 1;
         mix(mb, allrows ? M : 1, allrows ? 0 : M - 1);
-        const bool padU = (i4_ && un4_.pay && M <= 8 && !allrows) || (i8v_ && unR_ && M <= 8 && all_logits_);
+        const bool padU = (i4_ && un4_.pay && M <= 8 && !allrows) || (i8v_ && unR_ && M <= vmax && all_logits_);
         NormBatch nb{}; nb.j[0] = NormJob{X0, fnorm_, N0, padU ? xpadU_ : nullptr, kp_}; nb.count = 1;
         rms(nb, allrows ? M : 1, allrows ? 0 : M - 1);
         if (taps_on) copy(N0, TAP3);
     }
     const int V = c_.output_vocab;
     static const int i8m_un = std::getenv("INK_I8M") ? std::atoi(std::getenv("INK_I8M")) : 0;
-    if (all_logits_ && logitsR_ && M <= 8 &&
+    if (all_logits_ && logitsR_ && M <= vmax &&
         ((i8m_un > 0 && unembedQ_ &&
           ink_es_gemv_i8m(q_, InkI8MArgs{unembedQ_, unembedS_, vrows_, h, M, row(N0), row(N0), row(N0), size_t(h), logitsR_, logitsR_, logitsR_,
                                          size_t(vrows_), size_t(vrows_), size_t(vrows_), vrows_, vrows_, 1, 0.f}, i8m_un)) ||

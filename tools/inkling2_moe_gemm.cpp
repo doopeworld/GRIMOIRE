@@ -1499,7 +1499,7 @@ sycl::event ink_seg_wait(sycl::queue& q, const uint32_t* flag, const uint32_t* e
 // its own input and output -- a 16-row tile never crosses a segment, and the caller checks the single launches' plan
 // (< 1024 tiles, K < 12288) so KS / kc are theirs.
 // ---------------------------------------------------------------------------------------------------------------
-namespace { class InkBf16Jobs; class InkI8SegK; }
+namespace { class InkBf16Jobs; template <int RBN> class InkI8SegK; }
 sycl::event ink_bf16_smallm_jobs(sycl::queue& q, const InkBJobs& a) {
     constexpr int CT = 16;
     const int N = a.N, K = a.K, M = a.M;
@@ -1564,26 +1564,23 @@ sycl::event ink_bf16_smallm_jobs(sycl::queue& q, const InkBJobs& a) {
     });
 }
 
-sycl::event ink_i8_smallm_seg(sycl::queue& q, const InkI8Seg& a) {
+// RBN row blocks of 8 (rows M <= 8 RBN): every weight tile decoded once for all rows; each row block runs the
+// single-block plan (KS, kc, TPT from N and K only), so a row's sums do not depend on RBN or on the other rows
+template <int RBN>
+static sycl::event ink_i8_rows_impl(sycl::queue& q, const InkI8Seg& a, int KS, int kc, int TPT) {
     constexpr int CT = 16;
     const int N = a.N, K = a.Kp, tiles = N / CT;
-    int KS = std::min(32, std::max(1, K / 256));   // launch_fp8_smallm's plan below 1024 tiles and K 12288
-    int kc = (K + KS - 1) / KS;
-    kc = (kc + 127) / 128 * 128;
-    KS = (K + kc - 1) / kc;
-    int TPT = 1;
-    while (TPT * KS < 8 && TPT * 2 * KS <= 32) TPT *= 2;
     const int groups = (tiles + TPT - 1) / TPT;
     const unsigned PW = unsigned(K) - 1, PH = unsigned(N) - 1, PP = unsigned(a.row_bytes) - 1;
     const unsigned XW = unsigned(K) * 2 - 1, XH = unsigned(a.M) - 1;
     const InkI8Seg A = a;
     return q.submit([&](sycl::handler& h) {
-        h.parallel_for<InkI8SegK>(sycl::nd_range<1>(size_t(groups) * TPT * KS, size_t(TPT) * KS),
-                                 [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        h.parallel_for<InkI8SegK<RBN>>(sycl::nd_range<1>(size_t(groups) * TPT * KS, size_t(TPT) * KS),
+                                       [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
             namespace es = sycl::ext::intel::esimd;
             namespace xmx = sycl::ext::intel::esimd::xmx;
             using bf = sycl::ext::oneapi::bfloat16;
-            es::slm_init<32 * 128 * 4>();
+            es::slm_init<12 * RBN * 128 * 4>();
             const uint32_t* payw = reinterpret_cast<const uint32_t*>(A.W);
             const int lid = int(it.get_local_id(0));
             const int tw = lid / KS, ks = lid % KS;
@@ -1596,7 +1593,7 @@ sycl::event ink_i8_smallm_seg(sycl::queue& q, const InkI8Seg& a) {
             const int ke = kb + kc < K ? kb + kc : K;
             constexpr auto PFH = sycl::ext::oneapi::experimental::properties{
                 es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>};
-            es::simd<float, 128> acc = 0.0f;
+            es::simd<float, RBN * 128> acc = 0.0f;
             if (live) {
                 for (int k = kb; k < ke; k += 128) {
                     if (k + 128 < ke) {
@@ -1609,8 +1606,6 @@ sycl::event ink_i8_smallm_seg(sycl::queue& q, const InkI8Seg& a) {
 #pragma unroll
                     for (int s4 = 0; s4 < 4; ++s4) {
                         const int kk = k + 32 * s4;
-                        const es::simd<bf, 128> a0 = es::load_2d<bf, 16, 8>(X, XW, XH, XW, kk, 0);
-                        const es::simd<bf, 128> a1 = es::load_2d<bf, 16, 8>(X, XW, XH, XW, kk + 16, 0);
                         es::simd<uint32_t, 128> vb[2];
 #pragma unroll
                         for (int j = 0; j < 8; ++j) {
@@ -1627,18 +1622,23 @@ sycl::event ink_i8_smallm_seg(sycl::queue& q, const InkI8Seg& a) {
                                 vb[kp >> 3].template select<16, 1>((kp & 7) * 16) = pk;
                             }
                         }
-                        es::simd<float, 128> c = acc;
-                        c = xmx::dpas<8, 8, float, float, bf, bf>(c, vb[0].template bit_cast_view<bf>().read(), a0);
-                        c = xmx::dpas<8, 8, float, float, bf, bf>(c, vb[1].template bit_cast_view<bf>().read(), a1);
-                        acc = c;
+#pragma unroll
+                        for (int rb = 0; rb < RBN; ++rb) {
+                            const es::simd<bf, 128> a0 = es::load_2d<bf, 16, 8>(X, XW, XH, XW, kk, rb * 8);
+                            const es::simd<bf, 128> a1 = es::load_2d<bf, 16, 8>(X, XW, XH, XW, kk + 16, rb * 8);
+                            es::simd<float, 128> c = acc.template select<128, 1>(rb * 128);
+                            c = xmx::dpas<8, 8, float, float, bf, bf>(c, vb[0].template bit_cast_view<bf>().read(), a0);
+                            c = xmx::dpas<8, 8, float, float, bf, bf>(c, vb[1].template bit_cast_view<bf>().read(), a1);
+                            acc.template select<128, 1>(rb * 128) = c;
+                        }
                     }
                 }
             }
             if (KS > 1) {
-                es::slm_block_store<float, 128>(lid * 128 * 4, acc);
+                es::slm_block_store<float, RBN * 128>(lid * RBN * 128 * 4, acc);
                 es::barrier();
                 if (ks != 0 || !live) return;
-                for (int i = 1; i < KS; ++i) acc += es::slm_block_load<float, 128>((tw * KS + i) * 128 * 4);
+                for (int i = 1; i < KS; ++i) acc += es::slm_block_load<float, RBN * 128>((tw * KS + i) * RBN * 128 * 4);
             } else if (!live) {
                 return;
             }
@@ -1648,10 +1648,32 @@ sycl::event ink_i8_smallm_seg(sycl::queue& q, const InkI8Seg& a) {
             const unsigned YW = unsigned(ns) * 4 - 1;
             const es::simd<float, 16> sc = es::block_load<float, 16>(A.S + n0);
 #pragma unroll
-            for (int r = 0; r < 8; ++r) acc.template select<16, 1>(16 * r) *= sc;
-            es::store_2d<float, 16, 8>(Y, YW, XH, YW, n0 - s0, 0, acc);
+            for (int rb = 0; rb < RBN; ++rb) {
+#pragma unroll
+                for (int r = 0; r < 8; ++r) acc.template select<16, 1>(rb * 128 + 16 * r) *= sc;
+                es::store_2d<float, 16, 8>(Y, YW, XH, YW, n0 - s0, rb * 8, es::simd<float, 128>(acc.template select<128, 1>(rb * 128)));
+            }
         });
     });
+}
+
+sycl::event ink_i8_smallm_seg(sycl::queue& q, const InkI8Seg& a) {
+    const int K = a.Kp, tiles = a.N / 16;
+    int KS = tiles >= 1024 || K >= 12288 ? 4 : std::min(32, std::max(1, K / 256));   // launch_fp8_smallm's plan
+    int kc = (K + KS - 1) / KS;
+    kc = (kc + 127) / 128 * 128;
+    KS = (K + kc - 1) / kc;
+    int TPT = 1;
+    while (TPT * KS < 8 && TPT * 2 * KS <= 32) TPT *= 2;
+    if (TPT * KS > 12) throw std::runtime_error("ink_i8_smallm_seg: K too long for the multi-row reduction");
+    const int RBN = (a.M + 7) / 8;
+    switch (RBN) {
+        case 1: return ink_i8_rows_impl<1>(q, a, KS, kc, TPT);
+        case 2: return ink_i8_rows_impl<2>(q, a, KS, kc, TPT);
+        case 3: case 4: return ink_i8_rows_impl<4>(q, a, KS, kc, TPT);
+        case 5: case 6: case 7: case 8: return ink_i8_rows_impl<8>(q, a, KS, kc, TPT);
+        default: throw std::runtime_error("ink_i8_smallm_seg: 1..64 rows");
+    }
 }
 
 // INK_SEG_DEV send: this card's partial straight into the peer's pinned IN slot by uncached stores (no copy-engine
@@ -1770,7 +1792,7 @@ static sycl::event ink_attn_es_impl(sycl::queue& q, const InkAttnArgs& g) {
     return q.submit([&](sycl::handler& h) {
         const InkAttnArgs a0 = g;
         // several users (split mode with a block table): one thread set a block; the blocks a step can have (unused exit)
-        const int nblk = (SPLIT && g.blk) ? (g.M + 1) / 2 : 1;
+        const int nblk = (SPLIT && g.blk) ? std::min((g.M + 1) / 2, 8) : 1;   // <= 8 users
         const size_t nthr = SPLIT ? size_t(g.H) * g.nsplit * nblk : size_t(nrb) * g.H * TPW;
         h.parallel_for<InkAttE<BK, TPW, SPLIT, SHARE_KV, KV8, V4>>(sycl::nd_range<1>(nthr, SPLIT ? 1 : TPW), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
             namespace es = sycl::ext::intel::esimd;
@@ -2167,7 +2189,7 @@ static sycl::event ink_attn_merge(sycl::queue& q, const InkAttnArgs& a) {
 }
 sycl::event ink_attn_esimd(sycl::queue& q, const InkAttnArgs& g) {
     if (g.ks) {   // int8 KV cache: the key-split verify kernel only (prompt rows read a bf16 copy, see the engine)
-        if (!(g.nsplit > 0 && g.M <= 8)) throw std::runtime_error("int8 KV attention: key-split rows (M <= 8) only");
+        if (!(g.nsplit > 0 && (g.M <= 8 || g.blk))) throw std::runtime_error("int8 KV attention: key-split rows (M <= 8, or blocks) only");
         if (g.vz) {
             if (g.chunk % 64 == 0) ink_attn_es_impl<64, 8, true, false, true, true>(q, g);
             else ink_attn_es_impl<32, 8, true, false, true, true>(q, g);
@@ -2175,7 +2197,7 @@ sycl::event ink_attn_esimd(sycl::queue& q, const InkAttnArgs& g) {
         else ink_attn_es_impl<32, 8, true, false, true>(q, g);
         return ink_attn_merge(q, g);
     }
-    if (g.nsplit > 0 && g.M <= 8) {
+    if (g.nsplit > 0 && (g.M <= 8 || g.blk)) {   // blocks: each <= 8 rows of one user
         if (g.chunk % 64 == 0) ink_attn_es_impl<64, 8, true>(q, g);
         else ink_attn_es_impl<32, 8, true>(q, g);
         return ink_attn_merge(q, g);
