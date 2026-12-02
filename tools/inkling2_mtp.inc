@@ -1322,12 +1322,15 @@ std::vector<std::vector<int>> Engine::mtp_step_multi(const std::vector<int>& us,
         }
         for (int i = 0; i < nu; ++i) {
             const int M = Mi[i];
-            q_.memcpy(tok_ + row, out + 8 * i, size_t(M) * sizeof(int));
             std::memcpy(dr + row, out + 8 * i, size_t(M) * sizeof(int));
             bl.push_back(UBlock{us[i], row, M, ps[i]});
             row += M;
         }
-        q_.wait();   // the token copies read out[] (this stack frame) before it ends
+        // the rows' tokens from pinned memory, no wait: the host writes tokh_ again only after this step's token
+        // read-back (final_tokens waits for the queue)
+        if (!tokh_) { tokh_ = sycl::malloc_host<int>(kMaxRows, q_.get_context()); if (!tokh_) throw std::runtime_error("pinned tokens"); }
+        std::memcpy(tokh_, dr, size_t(row) * sizeof(int));
+        q_.memcpy(tok_, tokh_, size_t(row) * sizeof(int));
     }
     for (int i = 0; i < nu && !one_pass && rows_each > 1; ++i) {
         use_user(us[i]);

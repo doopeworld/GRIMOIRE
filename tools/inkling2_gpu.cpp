@@ -804,6 +804,9 @@ private:
     SeqSlot* seqtab_ = nullptr;   // device [kMaxSeq][S_.size()]
     int* blk_ = nullptr;          // device: [0] blocks, [1 + 4 b ..] {user, first row, rows, first position}, [64 + r] block of row r
     int blk_h_[128] = {};         // host copy of the last blocks written
+    int* blkp_[4] = {};           // pinned copies of the block tables (set_blocks), used in turn
+    int blkpi_ = 0;
+    int* tokh_ = nullptr;         // pinned verify-row tokens (mtp_step_multi)
     void set_blocks_one(int M, int p);   // one user's M verify rows at positions p..
     float *logitsR_ = nullptr, *amxm_v_ = nullptr; int* amxm_i_ = nullptr;
     float *tkv_ = nullptr, *tkpv_ = nullptr; int *tki_ = nullptr, *tkpi_ = nullptr;   // top-KC: final [8][KC], partial [8][64][KC]
@@ -1297,9 +1300,13 @@ void Engine::set_blocks(const std::vector<UBlock>& bl) {
         for (int r = 0; r < B.M; ++r) b[64 + B.r0 + r] = int(i);
     }
     if (std::memcmp(b, blk_h_, sizeof(b)) == 0) return;
-    q_.wait();   // the previous copy out of blk_h_ is done before it changes
     std::memcpy(blk_h_, b, sizeof(b));
-    q_.memcpy(blk_, blk_h_, sizeof(blk_h_));
+    // from pinned memory, four buffers in turn: a buffer is written again only four tables later, after the steps between
+    // read its tokens back (final_tokens waits for the queue) -- no wait here
+    if (!blkp_[0]) for (int j = 0; j < 4; ++j) { blkp_[j] = sycl::malloc_host<int>(128, q_.get_context()); if (!blkp_[j]) throw std::runtime_error("pinned blocks"); }
+    blkpi_ = (blkpi_ + 1) & 3;
+    std::memcpy(blkp_[blkpi_], b, sizeof(b));
+    q_.memcpy(blk_, blkp_[blkpi_], sizeof(b));
 }
 
 void Engine::add_users(int n) {

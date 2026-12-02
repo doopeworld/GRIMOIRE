@@ -18,8 +18,12 @@
 #               <model>/dflash2; INK_DFLASH2=<dir> names it, INK_DFLASH2=0 keeps DSpark
 #   INK_*       engine switches (see the engine source), e.g. INK_DRAFT_TAU (0.25), INK_NO_EPREP=1 (two cards with
 #               half the experts each; the memory plan picks it by itself when every expert on both does not fit)
-#   INK_USERS   N (2..8): up to N requests decode at the same time in one engine (the greedy ones in one verify pass a
-#               step, each user's own caches); INK_CTX is then EACH user's context.  Default 1 (one request at a time)
+#   INK_USERS   N (2..16): up to N requests decode at the same time (each user its own caches; INK_CTX is then EACH
+#               user's context).  Two cards: one engine a card with N/2 users each, every card's users in one verify
+#               pass a step (MEASURED 12-02, 8 chat answers of 256 tokens: 1/2/4/8 users 175/304/355/497 tok/s);
+#               INK_TP_USERS=1: one two-card engine for all N (177/239/266/355); INK_EP=1: one engine a card sharing
+#               the experts of both cards' rows (193/251/308/423).  Default 1: one request at a time on both cards (one
+#               user 240 tok/s)
 #   INK_REPLICA 1 with two cards: one single-card engine on each card instead of one two-card engine; each request
 #               takes the first free engine, so two users run at the same time (one user: one-card speed; context:
 #               what one card holds).  Default 0
@@ -43,6 +47,13 @@ if [ -z "${ONEAPI_DEVICE_SELECTOR:-}" ]; then
   if [ "$INK_CARDS" = 2 ]; then export ONEAPI_DEVICE_SELECTOR=level_zero:0,1; else export ONEAPI_DEVICE_SELECTOR=level_zero:0; fi
 fi
 D=/grimoire/inkling
+# INK_USERS on two cards: one engine a card with half the users each (unless INK_TP_USERS=1, INK_EP=1 or INK_REPLICA set)
+if [ "${INK_USERS:-1}" -gt 1 ] && [ "$INK_CARDS" = 2 ] && [ -z "${INK_REPLICA:-}" ] && [ "${INK_TP_USERS:-0}" != 1 ] && [ "${INK_EP:-0}" != 1 ]; then
+  INK_REPLICA=1
+  INK_USERS_ALL=$INK_USERS
+  export INK_USERS=$(( (INK_USERS + 1) / 2 ))
+  echo "grimoire-inkling: $INK_USERS_ALL users = one engine a card with $INK_USERS each (INK_TP_USERS=1: one two-card engine)"
+fi
 SOCKS=""
 EPIDS=""
 if [ "${INK_REPLICA:-0}" = 1 ] && [ "$INK_CARDS" = 2 ]; then
