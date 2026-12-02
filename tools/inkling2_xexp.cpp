@@ -607,6 +607,10 @@ sycl::event ink_moe_small_tiled_nvfp4(sycl::queue& q, const InkSmArgs& g, int ep
     if (g.rb == 2)   // 4 column blocks x 2 halves a K slice: the RB 1 work-group size
         return epi == 1 ? ink_moe_small_impl<0, 1, 6, 4, true, 2>(q, g)
                         : ink_moe_small_impl<0, 2, 3, 4, true, 2>(q, g);
+    // INK_SM_TNTT (4 / 8): column threads a work-group of the tiled kernels (the same sums).  MEASURED 12-02 one B70,
+    // 4 users x 8 rows: verify 39.89 (8) -> 38.94 ms (4); 16 exceeds the 64-thread work-group limit.  Default 4
+    static const int tt = [] { const char* e = std::getenv("INK_SM_TNTT"); return e ? std::atoi(e) : 4; }();
+    if (tt == 4) return epi == 1 ? ink_moe_small_impl<0, 1, 6, 4, true>(q, g) : ink_moe_small_impl<0, 2, 3, 4, true>(q, g);
     return epi == 1 ? ink_moe_small_impl<0, 1, 6, 8, true>(q, g)
                     : ink_moe_small_impl<0, 2, 3, 8, true>(q, g);
 }
