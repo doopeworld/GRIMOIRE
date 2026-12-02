@@ -65,7 +65,8 @@ for _s, _i in TJ["model"]["vocab"].items():
         ID2BYTES[_i] = _s.encode("utf-8")
 SPECIAL = {a["id"] for a in TJ.get("added_tokens", [])}
 MSG_MODEL, C_TEXT, C_THINK, END_MSG = 200001, 200004, 200008, 200010
-C_CONTENT = {200004, 200022, 200057, 200049}   # text, tool error, invoke tool text, invoke tool json
+C_TOOL_JSON, C_TOOL_TEXT = 200049, 200057      # a tool call: <|message_model|>NAME<|content_invoke_tool_json|>{"name":..,"args":{..}}
+C_CONTENT = {200004, 200022}                   # text, tool error
 ROLE = {"user": "<|message_user|>", "assistant": "<|message_model|>", "system": "<|message_system|>", "tool": "<|message_tool|>"}
 EFFORT = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99}
 
@@ -85,9 +86,45 @@ def _effort_text(eff):
     return "<|message_system|><|content_text|>Thinking effort level: " + ("0" if num == 0.0 else str(num)) + "<|end_message|>"
 
 
-def render(messages, effort=None):
+def _tool_specs(tools):
+    """chat_template.jinja's tool_declare: [{description, name, parameters, type}] sorted keys, compact"""
+    specs = []
+    for t in tools:
+        fn = t.get("function") if isinstance(t.get("function"), dict) else t
+        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str):
+            raise ValueError("a tool needs a function name")
+        specs.append({"description": fn.get("description") or "", "name": fn["name"], "parameters": fn.get("parameters") or {},
+                      "type": t.get("type") or "function"})
+    return "<|message_system|>tool_declare<|content_xml|>" + json.dumps(specs, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "<|end_message|>"
+
+
+def _tool_call_text(tc):
+    """an assistant tool call as the template renders it (arguments as an object, keys sorted)"""
+    fn = tc.get("function") or {}
+    name = fn.get("name")
+    if not isinstance(name, str):
+        raise ValueError("tool call function name must be a string")
+    args = fn.get("arguments") or {}
+    if isinstance(args, str):   # OpenAI clients send the arguments as a JSON string
+        args = json.loads(args) if args.strip() else {}
+    if not isinstance(args, dict):
+        raise ValueError("tool call arguments must be an object")
+    inner = ",".join(json.dumps(k, ensure_ascii=False) + ":" + json.dumps(args[k], ensure_ascii=False, separators=(",", ":")) for k in sorted(args))
+    return ("<|message_model|>" + name + "<|content_invoke_tool_json|>" + '{"name":' + json.dumps(name, ensure_ascii=False) +
+            ',"args":{' + inner + "}}<|end_message|>")
+
+
+def render(messages, effort=None, tools=None):
     out = []
     emitted = False
+    if tools:
+        out.append(_tool_specs(tools))
+    calls = {}   # tool_call_id -> function name (a tool result without a name takes its call's)
+    for m in messages:
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                if tc.get("id") and isinstance((tc.get("function") or {}).get("name"), str):
+                    calls[tc["id"]] = tc["function"]["name"]
     for m in messages:
         role = m.get("role")
         if role not in ROLE:
@@ -98,6 +135,8 @@ def render(messages, effort=None):
         rtok = ROLE[role]
         if role in ("tool", "assistant") and m.get("name"):
             rtok += m["name"]
+        elif role == "tool" and m.get("tool_call_id") in calls:
+            rtok += calls[m["tool_call_id"]]
         rc = m.get("reasoning_content")
         if role == "assistant" and rc:
             out.append(rtok + "<|content_thinking|>" + rc + "<|end_message|>")
@@ -115,7 +154,8 @@ def render(messages, effort=None):
                 else:
                     raise ValueError("unsupported content part: %s" % part.get("type"))
         if role == "assistant" and m.get("tool_calls"):
-            raise ValueError("assistant tool_calls are not supported by this front end")
+            for tc in m["tool_calls"]:
+                out.append(_tool_call_text(tc))
         if role == "assistant":
             out.append("<|content_model_end_sampling|>")
     if not emitted:
@@ -124,28 +164,54 @@ def render(messages, effort=None):
 
 
 class Detok:
-    """Token ids -> (reasoning, content) text, following the response_template channels."""
+    """Token ids -> (reasoning, content) text and tool calls, following the response_template channels."""
 
     def __init__(self):
         self.chan = None
         self.hdr = False
         self.dec = {"r": codecs.getincrementaldecoder("utf-8")("replace"), "c": codecs.getincrementaldecoder("utf-8")("replace")}
+        self.name = b""   # the speaker / tool name between <|message_model|> and its content marker
+        self.call = b""   # a tool call's JSON
+
+    def _tool(self):
+        name = self.name.decode("utf-8", "replace").strip()
+        raw = self.call.decode("utf-8", "replace").strip()
+        args = raw
+        try:
+            o = json.loads(raw)
+            if isinstance(o, dict) and "args" in o:
+                name = name or str(o.get("name") or "")
+                args = json.dumps(o["args"], ensure_ascii=False)
+            elif isinstance(o, dict):
+                args = json.dumps(o, ensure_ascii=False)
+        except ValueError:
+            pass
+        return {"name": name, "arguments": args}
 
     def feed(self, ids):
-        """-> [(channel 'r' | 'c', text)] in generation order (a step can end the thinking and start the answer)"""
+        """-> [(channel 'r' | 'c', text) | ('t', {name, arguments})] in generation order"""
         seg = []
         for t in ids:
             if t in SPECIAL:
+                if self.chan == "t" and t in (END_MSG, MSG_MODEL, 200006):
+                    seg.append(("t", self._tool()))
+                    self.call = b""
                 if t == MSG_MODEL:
-                    self.chan, self.hdr = None, True
+                    self.chan, self.hdr, self.name = None, True, b""
                 elif t == C_THINK:
                     self.chan, self.hdr = "r", False
+                elif t in (C_TOOL_JSON, C_TOOL_TEXT):
+                    self.chan, self.hdr, self.call = "t", False, b""
                 elif t in C_CONTENT:
                     self.chan, self.hdr = "c", False
                 elif t == END_MSG:
                     self.chan, self.hdr = None, False
                 continue
-            if self.hdr:   # speaker name between <|message_model|> and its content marker
+            if self.hdr:   # speaker / tool name between <|message_model|> and its content marker
+                self.name += ID2BYTES.get(t, b"")
+                continue
+            if self.chan == "t":
+                self.call += ID2BYTES.get(t, b"")
                 continue
             ch = self.chan or "c"
             txt = self.dec[ch].decode(ID2BYTES.get(t, b""), False)
@@ -360,7 +426,10 @@ class H(BaseHTTPRequestHandler):
             else:
                 ctk = body.get("chat_template_kwargs") or {}
                 effort = ctk.get("reasoning_effort", body.get("reasoning_effort"))
-                text = render(body.get("messages") or [], effort)
+                tools = body.get("tools") or None
+                if body.get("tool_choice") == "none":
+                    tools = None
+                text = render(body.get("messages") or [], effort, tools)
                 ids = TOK.encode(text, add_special_tokens=False).ids
         except Exception as e:  # noqa: BLE001
             self._json(400, {"error": {"message": "bad request: %s" % e, "type": "invalid_request_error"}})
@@ -418,6 +487,7 @@ class H(BaseHTTPRequestHandler):
                 d = dict(role="assistant", **d)
             return d
         rtxt, ctxt = [], []
+        tcalls = []
         all_ids = []
         end = None
         err = None
@@ -428,6 +498,12 @@ class H(BaseHTTPRequestHandler):
                 if kind == "tok":
                     all_ids.extend(val)
                     for ch, txt in det.feed(val):   # one chunk per channel run, in order
+                        if ch == "t":   # a whole tool call
+                            tc = {"id": "call_" + uuid.uuid4().hex[:24], "type": "function", "function": txt}
+                            if stream:
+                                send(chunk(delta({"tool_calls": [dict(index=len(tcalls), **tc)]})))
+                            tcalls.append(tc)
+                            continue
                         if stream:
                             send(chunk(delta({"reasoning_content": txt} if ch == "r" else {"content": txt})))
                         (rtxt if ch == "r" else ctxt).append(txt)
@@ -445,7 +521,7 @@ class H(BaseHTTPRequestHandler):
             if err:
                 send({"error": {"message": err}})
             else:
-                send(chunk(delta({}), "stop" if end["reason"] == "stop" else "length"))
+                send(chunk(delta({}), "tool_calls" if tcalls else ("stop" if end["reason"] == "stop" else "length")))
                 if inc_usage:
                     send({"id": rid, "object": "chat.completion.chunk", "created": created, "model": A.name, "choices": [], "usage": usage})
             send_done = b"data: [DONE]\n\n"
@@ -465,11 +541,14 @@ class H(BaseHTTPRequestHandler):
                              "choices": [{"index": 0, "text": "".join(rtxt) + "".join(ctxt), "finish_reason": "stop" if end["reason"] == "stop" else "length"}],
                              "usage": usage, "timings": tm, **({"token_ids": all_ids} if body.get("debug_ids") else {})})
             return
-        msg = {"role": "assistant", "content": "".join(ctxt)}
+        msg = {"role": "assistant", "content": "".join(ctxt) if (ctxt or not tcalls) else None}
         if any(rtxt):
             msg["reasoning_content"] = "".join(rtxt)
+        if tcalls:
+            msg["tool_calls"] = tcalls
+        fin = "tool_calls" if tcalls else ("stop" if end["reason"] == "stop" else "length")
         self._json(200, {"id": rid, "object": "chat.completion", "created": created, "model": A.name,
-                         "choices": [{"index": 0, "message": msg, "finish_reason": "stop" if end["reason"] == "stop" else "length"}],
+                         "choices": [{"index": 0, "message": msg, "finish_reason": fin}],
                          "usage": usage, **({"token_ids": all_ids} if body.get("debug_ids") else {})})
 
 
