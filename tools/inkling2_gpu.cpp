@@ -60,7 +60,7 @@ template <int> class InkMixNormPT; template <int> class InkMixT; template <int> 
 template <int M> class InkGemvM;
 template <int M> class InkGemvT;
 template <int M> class InkGemvTM;
-class InkAgAsm; class InkAgTo16; class InkAgFrom16; class InkCombineR; class InkDAttS; class InkDAttM; class InkTopK1; class InkTopK2; class InkDXB; class InkNormRoute; class InkCopyOut; class InkResidV; class InkMlpConvV; class InkSplitP; class InkAddRoundS; class InkFoldQ; class InkFinB; class InkPosV2; class InkRouteGrp; class InkArgC1; class InkArgC2; class InkGroupP; class InkGateBlend2; class InkRowQ; class InkGatherS; class InkGroup; class InkGuS; class InkDownS; class InkCombS; class InkCommit; class InkCommitU; class InkTopkG; class InkDenseXb; class InkEpEpoch; class InkEpEpochA; class InkEpPack; class InkEpUnpack; class InkF2CatM; class InkF2HNM; class InkF2KVM; class InkF2EdgeM; class InkCopy; class InkMixNorm; class InkKVCtx;
+class InkAgAsm; class InkAgTo16; class InkAgFrom16; class InkCombineR; class InkDAttS; class InkDAttM; class InkTopK1; class InkTopK2; class InkDXB; class InkNormRoute; class InkCopyOut; class InkResidV; class InkMlpConvV; class InkSplitP; class InkAddRoundS; class InkFoldQ; class InkFinB; class InkPosV2; class InkRouteGrp; class InkArgC1; class InkArgC2; class InkGroupP; class InkGateBlend2; class InkRowQ; class InkGatherS; class InkGroup; class InkGuS; class InkDownS; class InkCombS; class InkCommit; class InkCommitU; class InkAgAsmV; class InkTopkG; class InkDenseXb; class InkEpEpoch; class InkEpEpochA; class InkEpPack; class InkEpUnpack; class InkF2CatM; class InkF2HNM; class InkF2KVM; class InkF2EdgeM; class InkCopy; class InkMixNorm; class InkKVCtx;
 class InkKvWiden; class InkRoutePlan; class InkGatherD; class InkActPD; class InkDEmbed; class InkDNorm; class InkAddRes; class InkQKRope; class InkDAtt; class InkSilu; class InkRnnIn; class InkRnn; class InkFold; class InkArgM1; class InkArgMV; class InkHistV; class InkPosV;
 
 struct InkAttnArgs {
@@ -299,6 +299,7 @@ struct Layer {
     uint16_t *WpT = nullptr, *WoT = nullptr, *WrT = nullptr, *cdownT[4]{};  // decode tiles [N/16][K/8][16][8]
     int8_t *WpQ = nullptr, *WoQ = nullptr;   // INK_I8=1: the same tiles as int8, one fp32 scale per row
     int8_t *WpR = nullptr, *WoR = nullptr;   // the same int8 values row-major, K padded to 512 (GRIMOIRE INT8 small-M, verify)
+    int8_t* WoFR = nullptr; float* WoFS = nullptr;   // two cards: the full Wo in int8 (one card's quantization), several users' verify
     Q4 Wp4, Wo4;                               // INK_I4=1
     // two cards, pipeline prompt pass (ppm): this layer as one card runs it -- every head's projection rows (WpF,
     // one card's layout and sizes NAF / NBF / NCF) and the per-head weight arrays from their first head
@@ -787,6 +788,7 @@ private:
     int xr0_ = 0, xr1_ = 0;
     float* aoutF_ = nullptr; uint16_t *aoutFb_ = nullptr, *peer16_ = nullptr, *xg16_ = nullptr;
     void xchg_bytes(const void* src, size_t nmine, void* dst, size_t npeer);
+    const void* seg_xchg(const void* src, size_t bytes);   // recording a two-card step: bytes out, the peer's in
     void dequant_used(PackedFormat f, int N, int K, const uint8_t* pay, const uint8_t* scl, size_t rb, size_t sb, int nu, int outer_at, uint16_t* dst, int u0 = 0);
     void hist_update(float* hist, const float* src, size_t ld, int n, int M);
     void hist_update_v(int slot, int kind, const float* src, size_t ld, int n, int M);
@@ -861,6 +863,7 @@ public:
     int ep_handshake(int R);         // both cards: this step's rows out, the peer's rows back
     void ep_assist(int Mp);          // a card without rows: its expert half for the peer's Mp rows, every visit
     void ep_idle() { const int Rp = ep_handshake(0); if (Rp > 0 && Rp <= int(kMaxRows)) ep_assist(Rp); }   // a step without users
+    void record_rows(const std::vector<int>& us, int R);
     bool ep() const { return ep_; }
 private:
     void experts_ep(const Layer& Ly, int M);
@@ -1028,6 +1031,23 @@ void Engine::load_dense() {
             const size_t QF = size_t(a.heads) * D;
             Ly.WoF = dev_.alloc<uint16_t>(size_t(h_) * QF);
             q_.memcpy(Ly.WoF, host(t + "wo_ud.weight"), size_t(h_) * QF * 2).wait();
+            if (i8v_ && QF % 512 == 0) {   // and in int8 (per row absmax / 127, round to nearest even: quant_tiled's rule)
+                const uint16_t* src = reinterpret_cast<const uint16_t*>(host(t + "wo_ud.weight"));
+                std::vector<int8_t> qv(size_t(h_) * QF);
+                std::vector<float> sv(static_cast<size_t>(h_));
+                for (int n = 0; n < h_; ++n) {
+                    float mx = 0.f;
+                    for (size_t k = 0; k < QF; ++k) mx = std::max(mx, std::fabs(bfw(src[size_t(n) * QF + k])));
+                    const float sc = mx > 0.f ? mx / 127.f : 1.f;
+                    sv[size_t(n)] = sc;
+                    for (size_t k = 0; k < QF; ++k)
+                        qv[size_t(n) * QF + k] = int8_t(std::min(127.f, std::max(-127.f, std::nearbyint(bfw(src[size_t(n) * QF + k]) / sc))));
+                }
+                Ly.WoFR = dev_.alloc<int8_t>(qv.size());
+                Ly.WoFS = dev_.alloc<float>(sv.size());
+                q_.memcpy(Ly.WoFR, qv.data(), qv.size());
+                q_.memcpy(Ly.WoFS, sv.data(), sv.size() * sizeof(float)).wait();
+            }
         }
         {   // this card's columns of the attention output projection
             const uint16_t* src = reinterpret_cast<const uint16_t*>(host(t + "wo_ud.weight"));
@@ -3436,6 +3456,28 @@ void Engine::hist_update_v(int slot, int kind, const float* src, size_t ld, int 
     });
 }
 
+// Recording a two-card step (seg_rec_): this card's bytes into the peer's IN slot closes the segment; the next one
+// starts with the peer's bytes in this card's IN slot (the replay meets the peer in between, as allreduce)
+const void* Engine::seg_xchg(const void* src, size_t bytes) {
+    TPX& x = *tpx_;
+    const int me = rank_, peer = 1 - rank_;
+    if (!seg_rec_ || bytes > size_t(64) * h_ * sizeof(float) || std::getenv("INK_SEG_HOSTCOPY")) throw std::runtime_error("seg_xchg");
+    const int k = x.counter[me]++ % TPX::NS;
+    const bool sdev = seg_dev_on() && x.flg[peer] && epoch_d_;
+    const size_t jf = seg_dst_->g.size();
+    if (sdev && jf >= 256) throw std::runtime_error("segment flags: too many exchanges");
+    q_.memcpy(x.ib[peer][k], src, bytes);
+    if (sdev) q_.memcpy(x.flg[peer] + jf * 16, epoch_d_, sizeof(uint32_t));
+    seg_cur_->end_recording(q_);
+    seg_dst_->g.push_back(std::make_unique<sycl_ext::command_graph<sycl_ext::graph_state::executable>>(seg_cur_->finalize()));
+    seg_dst_->slot.push_back(k);
+    seg_dst_->n.push_back((bytes + 3) / 4);
+    seg_cur_ = std::make_unique<sycl_ext::command_graph<sycl_ext::graph_state::modifiable>>(q_.get_context(), q_.get_device());
+    seg_cur_->begin_recording(q_);
+    if (sdev) { ink_seg_wait(q_, x.flg[me] + jf * 16, epoch_d_, x.ferr[me]); ++seg_waits_; }
+    return x.ib[me][k];
+}
+
 void Engine::allreduce(float* buf, size_t n) {
     // Host-mediated: copy out, wait for our own copy, meet the other card's thread, copy its part in.
     // No event of one device is ever waited on by the other device's queue.
@@ -4866,8 +4908,33 @@ void Engine::run(int M) {
         }
         mark(2);
         const bool ag_att = W > 1 && M > 8 && tp_ag_ && Ly.WoF && !verify_;
+        // two cards, verify passes past 8 rows (several users): the heads' bf16 outputs are exchanged (exact: aout is
+        // bf16-rounded; 2 bytes a head value instead of a 4-byte partial of every hidden value: 1/3 of the link bytes)
+        // and both cards run the full Wo in bf16 (weights read once for all rows).  INK_AG_VERIFY=0: the partial sums
+        static const bool ag_v_on = !(std::getenv("INK_AG_VERIFY") && std::atoi(std::getenv("INK_AG_VERIFY")) == 0);
+        const bool ag_v = ag_v_on && W > 1 && M > 8 && verify_ && tp_ag_ && Ly.WoF && (seg_rec_ || !seg_on_);
         if (ppm) {   // every head's output here: the full Wo, one card's arithmetic
             dense(Ly.WoF, h, Q, aout_, size_t(Q), aoutb_, row(Z), h, M, false);
+        } else if (ag_v) {
+            const uint16_t* theirs;
+            if (seg_rec_) theirs = static_cast<const uint16_t*>(seg_xchg(aoutb_, size_t(M) * Q * 2));
+            else { xchg_bytes(aoutb_, size_t(M) * Q * 2, peer16_, size_t(M) * Q * 2); theirs = peer16_; }
+            const uint16_t* mine = aoutb_;
+            uint16_t* afb = aoutFb_;
+            const int QL = Q, me = rank_;
+            q_.parallel_for<InkAgAsmV>(sycl::range<1>(size_t(M) * 2 * Q), [=](sycl::id<1> id) {
+                const size_t t = id[0], m = t / (2 * QL), c = t % (2 * QL);
+                const int r = int(c / QL);
+                afb[t] = r == me ? mine[m * QL + c % QL] : theirs[m * QL + c % QL];
+            });
+            // the full Wo in int8 (half the bytes of bf16; MEASURED 12-02: the bf16 GEMV ran 62 us a visit at ~230 GB/s)
+            if (!(Ly.WoFR && i8_small(Ly.WoFR, Ly.WoFS, 0, h, 2 * Q, aoutFb_, row(Z), M))) {
+                InkBJobs ja{};
+                ja.W[0] = ja.W[1] = ja.W[2] = Ly.WoF; ja.X[0] = ja.X[1] = ja.X[2] = aoutFb_; ja.Y[0] = ja.Y[1] = ja.Y[2] = row(Z);
+                ja.njobs = 1; ja.N = h; ja.K = 2 * Q; ja.M = M; ja.row_bytes = int64_t(2 * Q) * 2;
+                ink_bf16_smallm_jobs(q_, ja);
+            }
+            peer_in_ = nullptr;
         } else if (ag_att) {
             // prompt rows: exchange the heads' bf16 outputs (exact: aout is bf16-rounded), both cards run the full Wo
             xchg_bytes(aoutb_, size_t(M) * Q * 2, peer16_, size_t(M) * Q * 2);
@@ -6555,7 +6622,7 @@ int serve_main(int argc, char** argv) {
             for (int vr = 2; vr <= 8; ++vr) { E.set_rows_tau(vr, 0.0); gen(r, w, -1); }
             E.set_rows_tau(rf, tau);
         }
-        if (users > 1) {   // several users: record the step graphs of 2..N users (8 rows each) before serving
+        if (users > 1) {   // several users: record the step graphs of 2..N users and of every rows bucket before serving
             Engine& E = *eng[r];
             std::vector<int> p(w.ids.begin(), w.ids.begin() + 64);
             for (int k = 2; k <= users; ++k) {
@@ -6563,6 +6630,12 @@ int serve_main(int argc, char** argv) {
                 for (int u = 0; u < k; ++u) { E.use_user(u); E.reset(); us.push_back(u); ts.push_back(E.prefill(p)); g_tp_progress = now_ms(); }
                 E.mtp_step_multi(us, ts, urows);
                 g_tp_progress = now_ms();
+            }
+            if (cards > 1) {   // the adaptive rows' totals (multiples of INK_MU_BUCKET_TP)
+                static const int bk = std::getenv("INK_MU_BUCKET_TP") ? std::max(1, std::atoi(std::getenv("INK_MU_BUCKET_TP"))) : 8;
+                std::vector<int> us;
+                for (int u = 0; u < users; ++u) { E.use_user(u); E.reset(); us.push_back(u); E.prefill(p); g_tp_progress = now_ms(); }
+                for (int R = bk; R <= 8 * users && R <= 64; R += bk) { E.record_rows(us, R); g_tp_progress = now_ms(); }
             }
             for (int u = users - 1; u >= 0; --u) { E.use_user(u); E.reset(); }
         }
