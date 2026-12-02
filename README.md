@@ -12,6 +12,36 @@ The aim is straightforward: make high-performance local LLM inference possible o
 >
 > **main is the current code.** Two-GPU tensor parallel, Intel oneDNN for the prompt GEMMs and the Qwen3.8-Flash-Next two-card speed-ups were merged into main on 2026-10-28 (before, they were on the `dual-1022` / `onednn-1025` branches) and are in release **v1.10.0**. **GGUF support** joined main on 2026-10-29 (it was on `feature/gguf-battlemage`) and is in release **v1.10.1**; **v1.10.2** includes the native GGUF decode and prompt speed-ups and MTP on GGUF; **v1.10.3** adds three opt-in speed modes and changes no default; **v1.10.4** (2026-11-05) makes MXFP4 speculative decoding faster (Qwen3.8-27B MXFP4 + MTP: +26% for one user), lets 4-bit models use the overlapped two-GPU prompt path (Qwen3.8-27B GPTQ on two B70s: pp4096 1,733 -> 3,093), halves the two-GPU decode exchange, and keeps Flash-Next fast on a busy machine ([details](#served-image-validation-2026-11-05-v1104)). **v1.10.6** (2026-11-13) makes speculative decoding serve several users at once on one and two cards: Swift-1.5 Qwen3.8-27B GPTQ-Int4 on two B70s scores **133.6** in BetterBench against vLLM's 131.0 on the same machine and wins at 1, 2, 4 and 8 users; it also runs Qwen3.8-27B-Uncensored (FP8 as INT8) on two cards with a 262K context ([details](#release-v1106-2026-11-13)). v1.10.6's source joined main on 2026-11-15 together with **copy drafting** and faster long prompts (no release image yet, [details](#on-main-since-2026-11-15-no-release-image-yet)). **v1.10.8** (2026-11-17) reads prompts faster on one and two cards (one B70 4K: 2,698 tok/s, two B70s 3,480), fixes Qwen3.8 INT8 on one card and speeds up Flash-Next on long prompts ([details](#release-v1108-2026-11-17)). **v1.10.9** (2026-11-18) makes Qwen3.8-Flash-Next write much faster at long context (two B70s, after a 60K prompt: 31 -> 46 tok/s), loads Flash-Next 4-bit on two cards and speeds up one-card speculative decoding ([details](#release-v1109-2026-11-18)). **v1.10.10** adds opt-in pooled KV for supported single-GPU profiles and reduces Flash-Next MTP verification time on two cards ([benchmark results](tools/bench/pp1117/RESULTS-2026-11-20.md)). **v1.10.11** (2026-11-24) adds an OpenAI-compatible server for **Inkling 2 Mini** on one or two Arc Pro B70s: 250.8 tok/s on a code answer with MTP, 5,557 tok/s reading a 32K prompt ([details](#v11011-inkling-2-mini-server)). **v1.10.12** (2026-11-25) gives it a 262,144-token context on two B70s and makes decode with a long context much faster (87.8 tok/s after a 216K-token prompt, was 14.3). **v1.10.13** (2026-11-25) makes Qwen3.8-27B DFlash2 faster (two B70s, BetterBench 136.6 -> 142.8). **v1.10.14** (2026-11-26) drafts Inkling 2 Mini with the DFlash2 drafter: BetterBench on two B70s 141.8 -> **173.5**, 304 tok/s on a code answer ([details](#v11014-inkling-2-mini-with-the-dflash2-drafter)).
 
+## v1.10.22: Inkling 2 Mini serves several users at once
+
+[Download the image](https://github.com/doopeworld/GRIMOIRE/releases/tag/v1.10.22) (`grimoire-b70:v1.10.22`, B70 + B60).
+
+- **`-e INK_USERS=8`:** up to 8 requests decode together. On two cards one two-card engine verifies every user's draft
+  rows in one pass a step, with every expert kept on both cards, so one user keeps the two-card speed. `INK_CTX` is
+  then each user's context.
+- **`-e INK_REPLICA=1` with `INK_USERS`:** one engine per card, half the users each: more total speed at 8 users, one
+  card's speed for a lone user.
+- Each user's verify rows follow its drafter's confidence; faster expert choice, drafter and step glue; short prompts
+  (9-31 tokens) read faster.
+- Single-user answers unchanged: the release check's greedy prose and code texts are identical to v1.10.21; BetterBench
+  quick decode 194.6-195.3 (v1.10.21: 191.8-198.5).
+
+| two Arc Pro B70, Inkling-2-Mini-Uncensored, 8 chat prompts, 256-token answers, total tok/s | 1 user | 2 users | 4 users | 8 users |
+|---|---:|---:|---:|---:|
+| v1.10.21 (one request at a time) | 204 | 174 | 164 | 163 |
+| v1.10.22 `INK_USERS=8` | **242-247** | **251-255** | **306-313** | **420-436** |
+| v1.10.22 `INK_USERS=8 INK_REPLICA=1` | 175 | 302-304 | 318-355 | **474-497** |
+
+Sampled (temperature 0.7), `INK_USERS=8`, 8 users: 422-431 tok/s.
+
+```
+docker load < grimoire-b70-v1.10.22.tar.gz
+docker run --rm --init --stop-timeout 60 --device /dev/dri -v /path/to/models:/models:ro -p 6911:6911 \
+  -e INK_MODEL=/models/Inkling-2-Mini -e INK_CTX=16384 -e INK_USERS=8 --entrypoint grimoire-inkling grimoire-b70:v1.10.22
+```
+
+Without `INK_USERS` the server runs one request at a time with the full context (`INK_CTX=262144` as in v1.10.21).
+
 ## v1.10.21: Inkling 2 Mini two-card prompts 2.2x faster, faster decode
 
 [Download the image](https://github.com/doopeworld/GRIMOIRE/releases/tag/v1.10.21) (`grimoire-b70:v1.10.21`, B70 + B60).
@@ -48,17 +78,6 @@ docker load < grimoire-b70-v1.10.21.tar.gz
 docker run --rm --init --stop-timeout 60 --device /dev/dri -v /path/to/models:/models:ro -p 6911:6911 \
   -e INK_MODEL=/models/Inkling-2-Mini -e INK_CTX=262144 --entrypoint grimoire-inkling grimoire-b70:v1.10.21
 ```
-
-### On main after v1.10.21 (next image): Inkling 2 Mini replica mode for several users
-
-`-e INK_REPLICA=1` with two cards runs one single-card engine on each card; each request takes the first free engine,
-so two users decode at the same time (the default two-card engine serves one request at a time). One user gets
-one-card speed, and the context is what one card holds.
-
-| two Arc Pro B70, Inkling-2-Mini-Uncensored, 256-token chat answers | 1 user | 4 users | 8 users |
-|---|---:|---:|---:|
-| default (one two-card engine), total tok/s | 201-205 | 164 | 163 |
-| `INK_REPLICA=1`, total tok/s | 140-144 | **227-229** | **228-237** |
 
 ## v1.10.20: Inkling 2 Mini faster decode (experts in tiles)
 
