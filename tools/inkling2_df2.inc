@@ -314,6 +314,8 @@ void Engine::f2_block_multi(int U, const int* ts, const int* ps, const int* us, 
         const bool sq = sps && sps[i];   // a sampled user's drafts drawn from q (dqs[7 i ..] = its q)
         if (sq) { dsp_ = sps[i]; drng_ = rngs[i]; }
         f2_pick(ts[i], i);
+        ucut_[i] = dcut_;
+        for (int e = 0; e < 7; ++e) uconf_[i][e] = dconf_[e];
         if (sq && dqs) for (int e = 0; e < 7; ++e) dqs[size_t(i) * 7 + size_t(e)] = dq_[e];
         dsp_ = nullptr; drng_ = nullptr;
         std::memcpy(out + 8 * i, dtok_h_, 8 * sizeof(int));
@@ -573,6 +575,7 @@ void Engine::f2_walk(int t, const float* scb, const int* idb) {
     const int nd = std::min(dmax_, 7);
     dtok_h_[0] = t;
     dn_ = nd;
+    dcut_ = nd;
     double dcum = 1.0, conf = 1.0;
     // greedy: stop the draft at the first candidate whose running selector confidence (T = 1) falls below gtau -- fewer
     // verify rows when the drafter is unsure.  MEASURED 12-01 two B70 (6 code / 2 prose raw prompts, 256 greedy):
@@ -621,14 +624,20 @@ void Engine::f2_walk(int t, const float* scb, const int* idb) {
             Dist& d = dq_[e];
             d.n = 1; d.id[0] = idb[e * 16 + best]; d.p[0] = 1.0;
         }
-        const double gt = full_drafts_ ? 0.0 : gtau;   // several users in one pass: every user's full 8 rows
+        const double gt = full_drafts_ && !cut_only_ ? 0.0 : gtau;   // several users in one pass: every user's full 8 rows
         if (!samp && gt > 0.0) {   // greedy: verify up to the first draft the selector (T = 1) finds unlikely
             for (int c = 0; c < 16; ++c) { pr[c] = std::exp(double(row[c]) - mx); s += pr[c]; }
             conf *= pr[pick] / s;
         }
         dtok_h_[1 + e] = idb[e * 16 + pick];
         prev = pick;
-        if ((samp && dtau_ > 0.0 && dcum < dtau_ && !full_drafts_) || (!samp && gt > 0.0 && conf < gt)) { dn_ = e + 1; break; }
+        dconf_[e] = samp ? dcum : conf;
+        const bool cut = (samp && dtau_ > 0.0 && dcum < dtau_ && (!full_drafts_ || cut_only_)) || (!samp && gt > 0.0 && conf < gt);
+        if (cut_only_) {   // several users: every draft walked, the cut only recorded (the step picks each user's rows)
+            if (cut && dcut_ == nd) dcut_ = e + 1;
+            continue;
+        }
+        if (cut) { dn_ = e + 1; break; }
     }
     for (int e = dn_; e < 7; ++e) dtok_h_[1 + e] = dtok_h_[dn_];   // unused rows: any valid id
 }
@@ -690,6 +699,8 @@ void Engine::f2_pick_multi(int U, const int* ts, const Samp* const* sps, std::mt
         const bool sq = sps && sps[i];   // a sampled user's drafts drawn from q (dqs[7 i ..] = its q)
         if (sq) { dsp_ = sps[i]; drng_ = rngs[i]; }
         f2_walk(ts[i], f2m_sc_.data() + size_t(i) * 7 * 256, f2m_id_.data() + size_t(i) * 112);
+        ucut_[i] = dcut_;
+        for (int e = 0; e < 7; ++e) uconf_[i][e] = dconf_[e];
         if (sq && dqs) for (int e = 0; e < 7; ++e) dqs[size_t(i) * 7 + size_t(e)] = dq_[e];
         dsp_ = nullptr; drng_ = nullptr;
         std::memcpy(out + 8 * i, dtok_h_, 8 * sizeof(int));

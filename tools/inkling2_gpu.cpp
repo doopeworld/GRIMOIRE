@@ -60,7 +60,7 @@ template <int> class InkMixNormPT; template <int> class InkMixT; template <int> 
 template <int M> class InkGemvM;
 template <int M> class InkGemvT;
 template <int M> class InkGemvTM;
-class InkAgAsm; class InkAgTo16; class InkAgFrom16; class InkCombineR; class InkDAttS; class InkDAttM; class InkTopK1; class InkTopK2; class InkDXB; class InkNormRoute; class InkCopyOut; class InkResidV; class InkMlpConvV; class InkSplitP; class InkAddRoundS; class InkFoldQ; class InkFinB; class InkPosV2; class InkRouteGrp; class InkArgC1; class InkArgC2; class InkGroupP; class InkGateBlend2; class InkRowQ; class InkGatherS; class InkGroup; class InkGuS; class InkDownS; class InkCombS; class InkCommit; class InkCommitU; class InkTopkG; class InkF2CatM; class InkF2HNM; class InkF2KVM; class InkF2EdgeM; class InkCopy; class InkMixNorm; class InkKVCtx;
+class InkAgAsm; class InkAgTo16; class InkAgFrom16; class InkCombineR; class InkDAttS; class InkDAttM; class InkTopK1; class InkTopK2; class InkDXB; class InkNormRoute; class InkCopyOut; class InkResidV; class InkMlpConvV; class InkSplitP; class InkAddRoundS; class InkFoldQ; class InkFinB; class InkPosV2; class InkRouteGrp; class InkArgC1; class InkArgC2; class InkGroupP; class InkGateBlend2; class InkRowQ; class InkGatherS; class InkGroup; class InkGuS; class InkDownS; class InkCombS; class InkCommit; class InkCommitU; class InkTopkG; class InkDenseXb; class InkF2CatM; class InkF2HNM; class InkF2KVM; class InkF2EdgeM; class InkCopy; class InkMixNorm; class InkKVCtx;
 class InkKvWiden; class InkRoutePlan; class InkGatherD; class InkActPD; class InkDEmbed; class InkDNorm; class InkAddRes; class InkQKRope; class InkDAtt; class InkSilu; class InkRnnIn; class InkRnn; class InkFold; class InkArgM1; class InkArgMV; class InkHistV; class InkPosV;
 
 struct InkAttnArgs {
@@ -838,6 +838,19 @@ private:
     void set_blocks(const std::vector<UBlock>& bl);
     int user_ = 0;                                     // the active user
     bool full_drafts_ = false;                         // greedy drafts never cut short (several users: rows = 8 x users)
+    bool cut_only_ = false;                            // with full_drafts_: the walk records where it would cut (dcut_)
+    int dcut_ = 7;                                     // drafts before the cut (the last walk)
+    double dconf_[7] = {};                             // the last walk's running confidence after each draft
+    int ucut_[8] = {};
+    uint16_t* dxb_ = nullptr; size_t dxbn_ = 0;   // dense(): bf16 rows of 9..31-row GEMM inputs
+    // INK_SMALL_PROMPT_MOE=1 (opt-in): prompt chunks of 9..64 rows through the small-row expert kernels (experts_small,
+    // the verify arithmetic) and the unfused glue (its fp32 MoE input).  MEASURED 12-02 one B70: a 27-token pass 89 ->
+    // 70 ms; the short prompts' greedy texts change (prompt rows in the decode arithmetic), so not default
+    static bool small_prompt_moe() {
+        static const bool on = std::getenv("INK_SMALL_PROMPT_MOE") && std::atoi(std::getenv("INK_SMALL_PROMPT_MOE")) == 1;
+        return on;
+    }                                 // several users: each user's cut, confidences (f2_block_multi)
+    double uconf_[8][7] = {};
     std::vector<std::vector<Slot>> uS_;                // each user's slots (host copies; S_ = the active user's)
     std::vector<int> upos_;
     std::vector<std::vector<uint16_t*>> uf2_;          // each user's drafter rings: kc, vc per drafter layer
@@ -1977,6 +1990,26 @@ void Engine::dense(const uint16_t* W, int N, int K, const float* x, size_t ldx, 
         w.fmt = b70::Fmt::BF16; w.N = N; w.K = K; w.payload = reinterpret_cast<const uint8_t*>(W); w.row_bytes = int64_t(K) * 2;
         if (!b70::gemm_fast_supported(w, M) || ldy != size_t(N)) throw std::runtime_error("GEMM shape not supported");
         b70::launch_gemm_fast(q_, w, reinterpret_cast<const bf16x*>(xb), y, M);
+        return;
+    }
+    // 9..31 rows (short prompts): the ESIMD GEMM of the 32-row path (weights read once) on a bf16 copy of x -- the norm
+    // kernels write the bf16 GEMM input only from 32 rows.  MEASURED 12-02 one B70, a 27-token prompt pass: the 8-row
+    // GEMVs below (every weight read ceil(M / 8) times, 1,152 launches) took 68 of 144 ms.  INK_DENSE_SMALL=0: old
+    static const bool small_es = !(std::getenv("INK_DENSE_SMALL") && std::atoi(std::getenv("INK_DENSE_SMALL")) == 0);
+    if (small_es && M > 8 && M < 32 && K % 32 == 0 && ldy == size_t(N) && dense_es_mode() >= 1 && !use_onednn) {
+        if (!dxb_ || size_t(M) * K > dxbn_) {
+            if (seg_rec_) throw std::runtime_error("dense: scratch during a recording");
+            dxbn_ = 32 * std::max<size_t>(size_t(K), 8192);
+            dxb_ = dev_.alloc<uint16_t>(dxbn_);
+        }
+        uint16_t* d = dxb_;
+        const size_t lx = ldx;
+        const int Kk = K;
+        q_.parallel_for<InkDenseXb>(sycl::range<1>(size_t(M) * K), [=](sycl::id<1> i) {
+            const size_t m = i[0] / size_t(Kk), k = i[0] % size_t(Kk);
+            d[i[0]] = tobf(x[m * lx + k]);
+        });
+        ink_dense_es(q_, W, N, K, d, y, M);
         return;
     }
     if (M == 1) {
@@ -4748,7 +4781,7 @@ void Engine::run(int M) {
             bank_row = BANK0 + next_bank++;
         }
         static const bool rmn_off = !std::getenv("INK_RMN");   // fused residual/mix/norm: opt-in (measured slower, not bit-identical)
-        const bool fuse_m = fuse_glue && M >= 32 && !v.has_message && !verify_ && c_.conv == 4;
+        const bool fuse_m = fuse_glue && M >= 32 && !(small_prompt_moe() && M <= 64) && !v.has_message && !verify_ && c_.conv == 4;
         if (fuse_m) {
             // residual step + MLP mix + MLP norm in one kernel (bf16 out = the router's / experts' input)
             if (bank_row >= 0) bank.push_back(bank_row);
@@ -4869,7 +4902,7 @@ void Engine::run(int M) {
             int ctrl[1] = {3};
             gb.j[0] = GateJob{XM, M3, GM, Ly.cgain[3], Ly.cforget[3]};
             gb.count = 1;
-            const bool fuse_g = fuse_glue && M >= 32 && !verify_;
+            const bool fuse_g = fuse_glue && M >= 32 && !(small_prompt_moe() && M <= 64) && !verify_;   // the small-row experts read row(NM)
             const uint16_t* gw[1] = {Ly.nm};
             uint16_t* go[1] = {nmb_};
             gates(gb, Ly, ctrl, M, fuse_g ? gw : nullptr, fuse_g ? go : nullptr);
@@ -5224,7 +5257,7 @@ void Engine::run(int M) {
         static const int ag_moe_min = std::getenv("INK_AG_MOE_MIN") ? std::atoi(std::getenv("INK_AG_MOE_MIN")) : 384;
         const bool ag_moe = W > 1 && M > 8 && M >= ag_moe_min && tp_ag_ && rep_;
         if (M == 1) experts_decode(Ly);
-        else if (M <= vmax) experts_small(Ly, M);   // verify rows of several users: up to 64
+        else if (M <= vmax || (small_prompt_moe() && M <= 64)) experts_small(Ly, M);   // verify rows of several users: up to 64; short prompts
         else {
             if (ag_moe) { xrow_ = true; xr0_ = rank_ == 0 ? 0 : M / 2; xr1_ = rank_ == 0 ? M / 2 : M; }
             experts_prompt(Ly, M);

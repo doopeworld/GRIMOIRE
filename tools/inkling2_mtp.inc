@@ -1295,11 +1295,32 @@ std::vector<std::vector<int>> Engine::mtp_step_multi(const std::vector<int>& us,
         std::mt19937_64* rga[kMaxSeq] = {};
         for (int i = 0; i < nu; ++i)
             if (sps && (*sps)[size_t(i)].temp > 0.f && sample_drafts) { spa[i] = &(*sps)[size_t(i)]; rga[i] = (*rngs)[size_t(i)]; }
+        // one card: each user's rows up to its drafter's confidence cut (gtau, as one user), the total then filled to a
+        // multiple of INK_MU_BUCKET (4) with the next most confident rows -- one recorded graph a total.
+        // INK_MU_ADAPT=0: every user's full rows
+        static const bool adapt_env = !(std::getenv("INK_MU_ADAPT") && std::atoi(std::getenv("INK_MU_ADAPT")) == 0);
+        static const int bucket = std::getenv("INK_MU_BUCKET") ? std::max(1, std::atoi(std::getenv("INK_MU_BUCKET"))) : 4;
+        const bool adapt = adapt_env && world_ == 1;
+        cut_only_ = adapt;
         f2_block_multi(nu, tsa, ps, usa, out, dn, spa, rga, udq_);
+        cut_only_ = false;
         full_drafts_ = false;
         dmax_ = 7;
+        int Mi[kMaxSeq];
+        int Rt = 0;
         for (int i = 0; i < nu; ++i) {
-            const int M = std::min(dn[i], rows_each - 1) + 1;
+            Mi[i] = std::min(adapt ? ucut_[i] : dn[i], rows_each - 1) + 1;
+            Rt += Mi[i];
+        }
+        while (adapt && Rt % bucket) {
+            int bi = -1;
+            for (int i = 0; i < nu; ++i)
+                if (Mi[i] < rows_each && Mi[i] - 1 < dn[i] && (bi < 0 || uconf_[i][Mi[i] - 1] > uconf_[bi][Mi[bi] - 1])) bi = i;
+            if (bi < 0) break;
+            ++Mi[bi]; ++Rt;
+        }
+        for (int i = 0; i < nu; ++i) {
+            const int M = Mi[i];
             q_.memcpy(tok_ + row, out + 8 * i, size_t(M) * sizeof(int));
             std::memcpy(dr + row, out + 8 * i, size_t(M) * sizeof(int));
             bl.push_back(UBlock{us[i], row, M, ps[i]});
