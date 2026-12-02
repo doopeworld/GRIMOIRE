@@ -856,6 +856,7 @@ private:
     // two-card arithmetic).  Pinned host slots + device-side waits (no host in the step).  A card without rows this step
     // runs the expert half for the other card's rows (ep_assist).
     bool ep_ = false, ep_step_ = false, ep_moe_ = false;
+    bool ep_use_ = true;     // this step exchanges with the peer (both cards' plans agree)
     int ep_mp_ = 0, ep_j_ = 0;
     float* epk_ = nullptr;   // this card's packed rows: [64][h + 64] (MoE input, 8 choices, 8 weights)
 public:
@@ -865,6 +866,7 @@ public:
     void ep_idle() { const int Rp = ep_handshake(0); if (Rp > 0 && Rp <= int(kMaxRows)) ep_assist(Rp); }   // a step without users
     void record_rows(const std::vector<int>& us, int R);
     bool ep() const { return ep_; }
+    void set_ep_use(bool on) { ep_use_ = on; }
 private:
     void experts_ep(const Layer& Ly, int M);
     // INK_SMALL_PROMPT_MOE=1 (opt-in): prompt chunks of 9..64 rows through the small-row expert kernels (experts_small,
@@ -5961,15 +5963,28 @@ static int serve_ep(const std::string& model, const std::string& sock, bool ctx_
         std::chrono::steady_clock::time_point t1;
     };
     std::vector<EUser> mu(static_cast<size_t>(2 * upc));
-    struct EPl { int kind = 0; int u = -1; std::vector<int> cu[2]; std::vector<std::vector<int>> out[2]; };   // 0 quit, 1 admit u, 2 step
+    // 0 quit, 1 admit u (the other card meanwhile steps its users alone), 2 step; ep: the cards exchange this step (only
+    // one card has users: the other runs its expert half for them)
+    struct EPl { int kind = 0; int u = -1; bool ep = false; std::vector<int> cu[2]; std::vector<std::vector<int>> out[2]; };
     EPl plan;
     std::barrier<> go(2);
     int cur_fd = -1;
+    auto local_step = [&](int r) {   // this card's users, no exchange
+        Engine& E = *eng[r];
+        std::vector<int> us, ts;
+        std::vector<Engine::Samp> sps;
+        std::vector<std::mt19937_64*> rgs;
+        for (int u : plan.cu[r]) { EUser& U = mu[size_t(u)]; us.push_back(U.lu); ts.push_back(U.t); sps.push_back(U.sp); rgs.push_back(&U.rng); }
+        plan.out[r].clear();
+        if (us.empty()) return;
+        E.set_ep_use(false);
+        plan.out[r] = E.mtp_step_multi(us, ts, us.size() > 1 ? urows : 8, &sps, &rgs);
+    };
     auto exec = [&](int r) {
         Engine& E = *eng[r];
         if (plan.kind == 1) {
             EUser& U = mu[size_t(plan.u)];
-            if (U.card != r) return;
+            if (U.card != r) { local_step(r); return; }
             E.use_user(U.lu);
             const auto t0 = std::chrono::steady_clock::now();
             E.reset();
@@ -5988,7 +6003,8 @@ static int serve_ep(const std::string& model, const std::string& sock, bool ctx_
             std::vector<Engine::Samp> sps;
             std::vector<std::mt19937_64*> rgs;
             for (int u : plan.cu[r]) { EUser& U = mu[size_t(u)]; us.push_back(U.lu); ts.push_back(U.t); sps.push_back(U.sp); rgs.push_back(&U.rng); }
-            if (us.empty()) { E.ep_idle(); plan.out[r].clear(); }
+            E.set_ep_use(plan.ep);
+            if (us.empty()) { if (plan.ep) E.ep_idle(); plan.out[r].clear(); }
             else plan.out[r] = E.mtp_step_multi(us, ts, us.size() > 1 ? urows : 8, &sps, &rgs);
             g_tp_progress = now_ms();
         }
@@ -6095,14 +6111,23 @@ static int serve_ep(const std::string& model, const std::string& sock, bool ctx_
                 int lu = 0;
                 while (lu < upc && used[lu]) ++lu;
                 if (lu >= upc) { std::lock_guard<std::mutex> lk(qm); pend.push_front(std::move(R)); continue; }
+                plan.cu[0].clear(); plan.cu[1].clear();   // the other card's users step meanwhile
+                for (int u = 0; u < 2 * upc; ++u) {
+                    EUser& V = mu[size_t(u)];
+                    if (!V.on || V.card == c) continue;
+                    if (eng[V.card]->user_pos(V.lu) + 8 > eng[V.card]->limit()) { finish(V, "length", fd); continue; }
+                    plan.cu[V.card].push_back(u);
+                }
                 EUser& U = mu[size_t(fu)];
                 U = EUser{};
                 U.on = true; U.R = R; U.card = c; U.lu = lu; U.sampled = R.temp > 0.f;
                 U.sp = Engine::Samp{R.temp, R.top_p, R.top_k};
                 U.rng.seed(R.seed);
                 g_serve_busy = true;
-                plan.kind = 1; plan.u = fu;
+                plan.kind = 1; plan.u = fu; plan.ep = false;
                 run_plan();
+                for (int cc = 0; cc < 2; ++cc)
+                    for (size_t i = 0; i < plan.cu[cc].size() && i < plan.out[cc].size(); ++i) take(mu[size_t(plan.cu[cc][i])], plan.out[cc][i], fd);
                 if (is_stop_tok(U.t)) finish(U, "stop", fd);
                 else if (U.ngen >= U.R.max_new) finish(U, "length", fd);
                 continue;
@@ -6121,6 +6146,10 @@ static int serve_ep(const std::string& model, const std::string& sock, bool ctx_
                 plan.cu[U.card].push_back(u);
             }
             if (plan.cu[0].empty() && plan.cu[1].empty()) continue;
+            // the exchange only when one card is without users (it then runs its expert half for the other's rows);
+            // INK_EP_ALWAYS=1: every step
+            static const bool ep_always = std::getenv("INK_EP_ALWAYS") && std::atoi(std::getenv("INK_EP_ALWAYS")) == 1;
+            plan.ep = ep_always || plan.cu[0].empty() != plan.cu[1].empty();
             run_plan();
             for (int c = 0; c < 2; ++c)
                 for (size_t i = 0; i < plan.cu[c].size(); ++i) take(mu[size_t(plan.cu[c][i])], plan.out[c][i], fd);
@@ -6632,7 +6661,7 @@ int serve_main(int argc, char** argv) {
                 g_tp_progress = now_ms();
             }
             if (cards > 1) {   // the adaptive rows' totals (multiples of INK_MU_BUCKET_TP)
-                static const int bk = std::getenv("INK_MU_BUCKET_TP") ? std::max(1, std::atoi(std::getenv("INK_MU_BUCKET_TP"))) : 8;
+                static const int bk = std::getenv("INK_MU_BUCKET_TP") ? std::max(1, std::atoi(std::getenv("INK_MU_BUCKET_TP"))) : 4;
                 std::vector<int> us;
                 for (int u = 0; u < users; ++u) { E.use_user(u); E.reset(); us.push_back(u); E.prefill(p); g_tp_progress = now_ms(); }
                 for (int R = bk; R <= 8 * users && R <= 64; R += bk) { E.record_rows(us, R); g_tp_progress = now_ms(); }

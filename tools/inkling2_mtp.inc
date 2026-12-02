@@ -1321,10 +1321,10 @@ std::vector<std::vector<int>> Engine::mtp_step_multi(const std::vector<int>& us,
         // multiple of INK_MU_BUCKET (4) with the next most confident rows -- one recorded graph a total.
         // INK_MU_ADAPT=0: every user's full rows
         static const bool adapt_env = !(std::getenv("INK_MU_ADAPT") && std::atoi(std::getenv("INK_MU_ADAPT")) == 0);
-        // two cards: buckets of INK_MU_BUCKET_TP (8) rows (a recorded segment-graph set a total, warm-up records them);
+        // two cards: buckets of INK_MU_BUCKET_TP (4) rows (a recorded segment-graph set a total, warm-up records them);
         // both ranks walk the same drafts and confidences, so they cut the same rows
         static const int bucket1 = std::getenv("INK_MU_BUCKET") ? std::max(1, std::atoi(std::getenv("INK_MU_BUCKET"))) : 4;
-        static const int bucket2 = std::getenv("INK_MU_BUCKET_TP") ? std::max(1, std::atoi(std::getenv("INK_MU_BUCKET_TP"))) : 8;
+        static const int bucket2 = std::getenv("INK_MU_BUCKET_TP") ? std::max(1, std::atoi(std::getenv("INK_MU_BUCKET_TP"))) : 4;   // MEASURED 12-02: 4 vs 8 -> 2 users 252-255 vs 242, 8 users 431 vs 420
         const int bucket = world_ == 1 ? bucket1 : bucket2;
         const bool adapt = adapt_env;
         cut_only_ = adapt;
@@ -1380,7 +1380,7 @@ std::vector<std::vector<int>> Engine::mtp_step_multi(const std::vector<int>& us,
         row += M;
     }
     const int R = row;
-    if (ep_) {   // EP pair: rows out / in; both cards' rows in one exchange pass when they fit (else each card alone)
+    if (ep_ && ep_use_) {   // EP pair: rows out / in; both cards' rows in one exchange pass when they fit (else each card alone)
         const int Rp = ep_handshake(R);
         ep_step_ = R + Rp <= int(kMaxRows);
         ep_mp_ = Rp;
