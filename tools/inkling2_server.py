@@ -32,6 +32,8 @@ ap.add_argument("--sock", required=True, help="the engine socket; several, comma
 ap.add_argument("--ctx", type=int, required=True)
 ap.add_argument("--mux", action="store_true", help="the engine serves several users at once (INK_USERS): every request goes "
                 "out on one connection as it comes, the replies are routed by request id")
+ap.add_argument("--mux-users", type=int, default=8, help="with --mux and several engines (INK_REPLICA): requests one engine "
+                "serves at once (its INK_USERS); a request goes to the engine with the fewest")
 ap.add_argument("--port", type=int, default=6911)
 ap.add_argument("--host", default="127.0.0.1")
 ap.add_argument("--name", default="inkling-2-mini")
@@ -255,17 +257,33 @@ class MuxEngine:
 
 
 class Pool:
-    """The engines (one, or one a card in replica mode); a request waits for the first free one, in arrival order."""
-    def __init__(self, paths, mux=False):
-        self.mux = mux   # one engine that serves every request at once: no waiting here
-        self.engines = [MuxEngine(paths[0])] if mux else [Engine(p) for p in paths]
+    """The engines (one, or one a card in replica mode); a request waits for the first free one, in arrival order.
+    mux: each engine serves up to cap requests at once; a request takes the engine with the fewest (one engine: always)."""
+    def __init__(self, paths, mux=False, cap=8):
+        self.mux = mux
+        self.cap = max(1, cap)
+        self.engines = [MuxEngine(p) for p in paths] if mux else [Engine(p) for p in paths]
         self.cv = threading.Condition()
         self.free = list(self.engines)
         self.waiting = []   # tickets in arrival order
+        self.active = {id(e): 0 for e in self.engines}
 
     def acquire(self):
-        if self.mux:
+        if self.mux and len(self.engines) == 1:
             return self.engines[0]
+        if self.mux:
+            with self.cv:
+                ticket = object()
+                self.waiting.append(ticket)
+                while True:
+                    e = min(self.engines, key=lambda x: self.active[id(x)])
+                    if self.waiting[0] is ticket and self.active[id(e)] < self.cap:
+                        break
+                    self.cv.wait()
+                self.waiting.pop(0)
+                self.active[id(e)] += 1
+                self.cv.notify_all()
+                return e
         with self.cv:
             ticket = object()
             self.waiting.append(ticket)
@@ -277,14 +295,19 @@ class Pool:
             return e
 
     def release(self, e):
+        if self.mux and len(self.engines) == 1:
+            return
         if self.mux:
+            with self.cv:
+                self.active[id(e)] -= 1
+                self.cv.notify_all()
             return
         with self.cv:
             self.free.insert(0, e) if e is self.engines[0] else self.free.append(e)
             self.cv.notify_all()
 
 
-POOL = Pool([p for p in A.sock.split(",") if p], A.mux)
+POOL = Pool([p for p in A.sock.split(",") if p], A.mux, A.mux_users)
 LOGF = open(A.log, "a") if A.log else None
 WARNED = set()
 

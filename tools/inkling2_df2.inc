@@ -307,6 +307,9 @@ void Engine::f2_block_multi(int U, const int* ts, const int* ps, const int* us, 
                             const Samp* const* sps, std::mt19937_64* const* rngs, Dist* dqs) {
     f2_layers(U, ts, ps, us);
     f2_head(U);
+    // INK_F2_PICKM=0: each user's pick in turn (three host round trips a user)
+    static const bool pickm = !(std::getenv("INK_F2_PICKM") && std::atoi(std::getenv("INK_F2_PICKM")) == 0);
+    if (pickm && U > 1) { f2_pick_multi(U, ts, sps, rngs, out, dn, dqs); return; }
     for (int i = 0; i < U; ++i) {
         const bool sq = sps && sps[i];   // a sampled user's drafts drawn from q (dqs[7 i ..] = its q)
         if (sq) { dsp_ = sps[i]; drng_ = rngs[i]; }
@@ -560,6 +563,12 @@ void Engine::f2_pick(int t, int i) {
         });
     }
     q_.memcpy(f2h_sc_, F.sc, sizeof(f2h_sc_)).wait();
+    f2_walk(t, f2h_sc_, f2h_id_);
+    q_.memcpy(d_.dtok, dtok_h_, 8 * sizeof(int)).wait();
+}
+
+// The drafter's walk over its 7 x 16 x 16 edge scores (host): dtok_h_ = t + the drafts, dn_, dq_ (sampled)
+void Engine::f2_walk(int t, const float* scb, const int* idb) {
     // the walk (host): greedy = argmax chain; sampling = a draw from softmax(score / T) per step (q of the verify)
     const int nd = std::min(dmax_, 7);
     dtok_h_[0] = t;
@@ -574,7 +583,7 @@ void Engine::f2_pick(int t, int i) {
     std::uniform_real_distribution<double> U(0.0, 1.0);
     int prev = 0;
     for (int e = 0; e < nd; ++e) {
-        const float* row = f2h_sc_ + (e * 16 + (e == 0 ? 0 : prev)) * 16;
+        const float* row = scb + (e * 16 + (e == 0 ? 0 : prev)) * 16;
         double pr[16], mx = row[0], s = 0.0;
         for (int c = 1; c < 16; ++c) mx = std::max(mx, double(row[c]));
         int best = 0;
@@ -601,7 +610,7 @@ void Engine::f2_pick(int t, int i) {
             for (int j = 0; j < keep; ++j) s += pr[ord[j]];
             Dist& d = dq_[e];
             d.n = keep;
-            for (int j = 0; j < keep; ++j) { d.id[j] = f2h_id_[e * 16 + ord[j]]; d.p[j] = pr[ord[j]] / s; }
+            for (int j = 0; j < keep; ++j) { d.id[j] = idb[e * 16 + ord[j]]; d.p[j] = pr[ord[j]] / s; }
             const double u = U(*drng_);
             double acc = 0.0;
             int jp = keep - 1;
@@ -610,19 +619,160 @@ void Engine::f2_pick(int t, int i) {
             dcum *= d.p[jp];
         } else if (dsp_) {   // temperature 0 through mtp_step_s: a point-mass q
             Dist& d = dq_[e];
-            d.n = 1; d.id[0] = f2h_id_[e * 16 + best]; d.p[0] = 1.0;
+            d.n = 1; d.id[0] = idb[e * 16 + best]; d.p[0] = 1.0;
         }
         const double gt = full_drafts_ ? 0.0 : gtau;   // several users in one pass: every user's full 8 rows
         if (!samp && gt > 0.0) {   // greedy: verify up to the first draft the selector (T = 1) finds unlikely
             for (int c = 0; c < 16; ++c) { pr[c] = std::exp(double(row[c]) - mx); s += pr[c]; }
             conf *= pr[pick] / s;
         }
-        dtok_h_[1 + e] = f2h_id_[e * 16 + pick];
+        dtok_h_[1 + e] = idb[e * 16 + pick];
         prev = pick;
         if ((samp && dtau_ > 0.0 && dcum < dtau_ && !full_drafts_) || (!samp && gt > 0.0 && conf < gt)) { dn_ = e + 1; break; }
     }
     for (int e = dn_; e < 7; ++e) dtok_h_[1 + e] = dtok_h_[dn_];   // unused rows: any valid id
-    q_.memcpy(d_.dtok, dtok_h_, 8 * sizeof(int)).wait();
+}
+
+// f2_pick for U users at once (rows 8 i + 1 .. 8 i + 7 of the drafter pass): the projections and edge scores of every
+// user in one pass, one candidate read-back and one score read-back for all (f2_pick's arithmetic a user), then each
+// user's walk
+void Engine::f2_pick_multi(int U, const int* ts, const Samp* const* sps, std::mt19937_64* const* rngs, int* out, int* dn, Dist* dqs) {
+    F2& F = f2_;
+    const int h = h_;
+    if (!F.hpU) {
+        F.hpU = dev_.zeros<float>(size_t(kMaxSeq) * 7 * size_t(F.rank));
+        F.scU = dev_.zeros<float>(size_t(kMaxSeq) * 7 * 256);
+        F.cidU = dev_.zeros<int>(size_t(kMaxSeq) * 112);
+        F.cvalU = dev_.zeros<float>(size_t(kMaxSeq) * 112);
+        f2m_id_.assign(size_t(kMaxSeq) * 112, 0);
+        f2m_v_.assign(size_t(kMaxSeq) * 112, 0.f);
+        f2m_sc_.assign(size_t(kMaxSeq) * 7 * 256, 0.f);
+    }
+    for (int i = 0; i < U; ++i)
+        gemvm<0>(F.hpW, F.rank, h, F.fin + size_t(8 * i + 1) * h, h, F.hpU + size_t(i) * 7 * F.rank, F.rank, 7);
+    topk_rows(F.base, vrows_, vvalid_, 8 * U, v0_, 0.f, 16);   // every block row (row 8 i unused)
+    std::vector<float> cv(size_t(8 * U) * KC);
+    std::vector<int> ci(size_t(8 * U) * KC);
+    cands(8 * U, cv.data(), ci.data());
+    for (int i = 0; i < U; ++i)
+        for (int e = 0; e < 7; ++e)
+            for (int c = 0; c < 16; ++c) {
+                f2m_id_[size_t(i) * 112 + e * 16 + c] = ci[size_t(8 * i + 1 + e) * KC + c];
+                f2m_v_[size_t(i) * 112 + e * 16 + c] = cv[size_t(8 * i + 1 + e) * KC + c];
+            }
+    q_.memcpy(F.cidU, f2m_id_.data(), size_t(U) * 112 * sizeof(int));
+    q_.memcpy(F.cvalU, f2m_v_.data(), size_t(U) * 112 * sizeof(float));
+    {
+        struct TS { int t[8]; };
+        TS tsv{};
+        for (int i = 0; i < U; ++i) tsv.t[i] = ts[i];
+        const int* cid = F.cidU;
+        const float *cval = F.cvalU, *hp = F.hpU;
+        const uint16_t *A = F.pred, *B = F.succ;
+        float* sc = F.scU;
+        const int R = F.rank;
+        const float cap = F.softcap;
+        q_.parallel_for<InkF2EdgeM>(sycl::nd_range<1>(size_t(U) * 7 * 256, 256), [=](sycl::nd_item<1> it) {
+            const int g = int(it.get_group(0)), i = g / 7, e = g % 7, lid = int(it.get_local_id(0)), pp = lid / 16, c = lid % 16;
+            const int* cu = cid + i * 112;
+            const int pid = e == 0 ? tsv.t[i] : cu[(e - 1) * 16 + pp];
+            const int cand = cu[e * 16 + c];
+            const uint16_t *a = A + size_t(pid) * R, *b = B + size_t(cand) * R;
+            const float* hv = hp + (size_t(i) * 7 + e) * R;
+            float s = 0.f;
+            for (int k = 0; k < R; ++k) s += bfr(bfw(a[k]) * hv[k]) * bfw(b[k]);
+            const float v = cval[i * 112 + e * 16 + c] + bfr(s);
+            sc[((size_t(i) * 7 + e) * 16 + pp) * 16 + c] = cap * sycl::tanh(v / cap);
+        });
+    }
+    q_.memcpy(f2m_sc_.data(), F.scU, size_t(U) * 7 * 256 * sizeof(float)).wait();
+    for (int i = 0; i < U; ++i) {
+        const bool sq = sps && sps[i];   // a sampled user's drafts drawn from q (dqs[7 i ..] = its q)
+        if (sq) { dsp_ = sps[i]; drng_ = rngs[i]; }
+        f2_walk(ts[i], f2m_sc_.data() + size_t(i) * 7 * 256, f2m_id_.data() + size_t(i) * 112);
+        if (sq && dqs) for (int e = 0; e < 7; ++e) dqs[size_t(i) * 7 + size_t(e)] = dq_[e];
+        dsp_ = nullptr; drng_ = nullptr;
+        std::memcpy(out + 8 * i, dtok_h_, 8 * sizeof(int));
+        dn[i] = dn_;
+    }
+}
+
+// Several users' accepted rows into their drafter contexts in one pass: user b's rows[b] target rows from m0s[b] at
+// positions p0s[b].. (f2_commit's arithmetic a row; the weights read once for all users)
+void Engine::f2_commit_multi(int n, const int* us, const int* p0s, const int* m0s, const int* rowss) {
+    F2& F = f2_;
+    struct CB { int n; int st[9]; int m0[8]; int p0[8]; };
+    CB cb{};
+    cb.n = n;
+    int T = 0;
+    for (int b = 0; b < n; ++b) { cb.st[b] = T; cb.m0[b] = m0s[b]; cb.p0[b] = p0s[b]; T += rowss[b]; }
+    cb.st[n] = T;
+    if (T < 1) return;
+    const int h = h_, KD = F.kvh * 128, cap = F.cap;
+    const float eps = F.eps, theta = F.theta;
+    {
+        const float* pool = pool_;
+        const size_t RS = rs_;
+        float* cat = F.cat;
+        uint16_t* catb = F.catb;
+        const bool wf = T < 32;
+        q_.parallel_for<InkF2CatM>(sycl::range<1>(size_t(T) * 4 * h), [=](sycl::id<1> id) {
+            const size_t m = id[0] / (4 * size_t(h)), k = id[0] % (4 * size_t(h)), tp = k / h, i = k % h;
+            int b = 0;
+            while (b + 1 < cb.n && int(m) >= cb.st[b + 1]) ++b;
+            const size_t src = size_t(cb.m0[b]) + (m - size_t(cb.st[b]));
+            const float v = bfr(pool[(TAP0 + tp) * RS + src * h + i]);
+            catb[id[0]] = tobf(v);
+            if (wf) cat[id[0]] = v;
+        });
+    }
+    dense(F.fcW, h, 4 * h, F.cat, 4 * size_t(h), F.catb, F.ctx, h, T, true);
+    {
+        const float* ctx = F.ctx;
+        float* cn = F.ctxn;
+        uint16_t* cbf = F.ctxb;
+        const uint16_t* w = F.hnorm;
+        q_.parallel_for<InkF2HNM>(sycl::nd_range<1>(size_t(T) * 256, 256), [=](sycl::nd_item<1> it) {
+            const size_t m = it.get_group(0);
+            const int lid = int(it.get_local_id(0));
+            float ss = 0.f;
+            for (int i = lid; i < h; i += 256) { const float v = bfr(ctx[m * h + i]); ss += v * v; }
+            ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
+            const float rs = 1.f / sycl::sqrt(ss / float(h) + eps);
+            for (int i = lid; i < h; i += 256) { const float y = bfr((bfr(ctx[m * h + i]) * rs) * bfw(w[i])); cn[m * h + i] = y; cbf[m * h + i] = tobf(y); }
+        });
+    }
+    for (int l = 0; l < F.L; ++l) {
+        F2Layer& L = F.Ly[l];
+        dense(L.kvW, 2 * KD, h, F.ctxn, h, F.ctxb, F.kv, 2 * KD, T, true);
+        struct RP { uint16_t* kc[8]; uint16_t* vc[8]; };
+        RP rp{};
+        for (int b = 0; b < n; ++b) {
+            const bool act = uS_.empty() || us[b] == user_;
+            rp.kc[b] = act ? L.kc : uf2_[size_t(us[b])][2 * size_t(l)];
+            rp.vc[b] = act ? L.vc : uf2_[size_t(us[b])][2 * size_t(l) + 1];
+        }
+        const float* kv = F.kv;
+        const uint16_t* kn = L.kn;
+        const int nkv = F.kvh;
+        q_.parallel_for<InkF2KVM>(sycl::nd_range<1>(size_t(T) * 2 * nkv * 16, 2 * nkv * 16), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            auto sg = it.get_sub_group();
+            const int m = int(it.get_group(0)), hd = int(sg.get_group_linear_id()), lane = int(sg.get_local_linear_id());
+            int b = 0;
+            while (b + 1 < cb.n && m >= cb.st[b + 1]) ++b;
+            const int pos = cb.p0[b] + (m - cb.st[b]);
+            const size_t slot = size_t(pos % cap);
+            uint16_t* kc = rp.kc[b];
+            uint16_t* vc = rp.vc[b];
+            const float* row = kv + size_t(m) * 2 * KD;
+            if (hd < nkv) f2_head_norm_rope(sg, row + hd * 128, nullptr, kc + slot * KD + hd * 128, kn, pos, eps, theta);
+            else {
+                const int vh = hd - nkv;
+#pragma unroll
+                for (int e = 0; e < 8; ++e) vc[slot * KD + vh * 128 + lane * 8 + e] = tobf(row[KD + vh * 128 + lane * 8 + e]);
+            }
+        });
+    }
 }
 
 // Context K/V for target rows m0.. at positions p0..: fc over the four taps, hidden_norm, every layer's k / v, k norm +

@@ -241,7 +241,7 @@ sycl::event ink_xexp(sycl::queue& q, const InkXArgs& g) {
 // from L1 with one 2-D load per 32 K.  Groups from InkGroup: gi[0] = entries, gi[kGiE + u] = expert id,
 // gi[kGiS + u] .. gi[kGiS + u + 1] = its slots (<= 8; an expert with more spans several entries).  EPI 1: softcapped SwiGLU -> bf16 act [slot][Ne/2]; EPI 2: bf(out) as fp32.
 // ---------------------------------------------------------------------------------------------------------------
-namespace { template <int F, int EPI, int KS, int TNT, bool Tiled> class InkMoeSmE; }
+namespace { template <int F, int EPI, int KS, int TNT, bool Tiled, int RB> class InkMoeSmE; }
 // expert table offsets: tools/inkling2_gpu.cpp (kGiE ...), keep equal
 constexpr int kGiE = 1, kGiS = 257, kGiR = 514, kGiP = 1026, kGiU = 1538;
 struct InkSmArgs {
@@ -255,8 +255,12 @@ struct InkSmArgs {
     int U;
     int alu = 1;   // NVFP4 nibble decode: 1 ALU bit trick, 0 SLM table
     int own = -1;  // >= 0: every expert on this card; used expert u is this card's iff u % 2 == own
+    int rb = 1;    // 2: entries of up to 16 slots (RB 2 kernels)
 };
-template <int F, int EPI, int KS, int TNT = 8, bool Tiled = false>
+// RB 2 (entries of up to 16 slots): a thread owns 16 output columns (one half of a 32-column block) for both 8-row
+// blocks of its entry -- the same registers as RB 1's 32 columns x 8 rows, each weight tile decoded once for 16 rows,
+// every row's sums in RB 1's order
+template <int F, int EPI, int KS, int TNT = 8, bool Tiled = false, int RB = 1>
 static sycl::event ink_moe_small_impl(sycl::queue& q, const InkSmArgs& g) {
     static_assert(!Tiled || F == 0);
     // 11-24 v2: weights decode to fp16 with NO per-weight arithmetic (NVFP4: byte -> fp16 pair from a 1 KB SLM table;
@@ -270,15 +274,18 @@ static sycl::event ink_moe_small_impl(sycl::queue& q, const InkSmArgs& g) {
         // two cards: only this card's (parity) used-expert slots; alu bit 128 (INK_EXP_PARITY=1, test): expert id parity
         const bool epar = (a.alu & 128) != 0;
         const int Ug = a.own >= 0 && !epar ? (a.U + 1) / 2 : a.U;
-        h.parallel_for<InkMoeSmE<F, EPI, KS, TNT, Tiled>>(sycl::nd_range<1>(size_t(Ug) * nG * TNT * KS, TNT * KS), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+        constexpr bool HM = RB > 1;              // half-column threads
+        constexpr int TH = HM ? 2 * TNT : TNT;     // threads a K slice
+        h.parallel_for<InkMoeSmE<F, EPI, KS, TNT, Tiled, RB>>(sycl::nd_range<1>(size_t(Ug) * nG * TH * KS, TH * KS), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
             namespace es = sycl::ext::intel::esimd;
             namespace xmx = sycl::ext::intel::esimd::xmx;
             using hf = sycl::half;
             using bfx = sycl::ext::oneapi::bfloat16;
             constexpr auto PFH = sycl::ext::oneapi::experimental::properties{es::cache_hint_L1<es::cache_hint::cached>, es::cache_hint_L2<es::cache_hint::cached>};
-            es::slm_init<1024 + (KS - 1) * TNT * 1024>();   // LUT, then the K-split partial sums
+            es::slm_init<1024 + (KS - 1) * TH * 1024>();   // LUT, then the K-split partial sums
             const int lid0 = int(it.get_local_id(0)), grp = int(it.get_group(0));
-            const int lid = lid0 % TNT, ks = lid0 / TNT;     // ks: this thread's K slice (KS threads per 32 columns)
+            const int lid = lid0 % TH, ks = lid0 / TH;     // ks: this thread's K slice (KS threads per 32 columns)
+            const int cb = HM ? lid / 2 : lid, hsel = HM ? lid % 2 : 0;   // HM: 32-column block, its half
             const int ug = grp / nG, ng = grp % nG;
             const int u = a.own >= 0 && !epar ? 2 * ug + a.own : ug;
             const bool lut_needed = F == 0 && (a.alu & 1) == 0 && (a.alu & 4) == 0;   // the SLM table only for the table decode
@@ -289,9 +296,12 @@ static sycl::event ink_moe_small_impl(sycl::queue& q, const InkSmArgs& g) {
             if (a.own < 0 && (e < a.e0 || e >= a.e0 + a.en)) return;
             if (a.own >= 0 && epar && (e & 1) != a.own) return;
             const int el = a.own >= 0 ? e : e - a.e0, p0 = a.gi[kGiS + u], np = a.gi[kGiS + u + 1] - p0;
+            const bool two = HM && np > 8;   // the entry's second 8-row block
             const float o = F == 0 ? a.amax[e] / a.den[0] : 1.f;
-            const int nb = ng * TNT + lid;
-            const int rh0 = el * a.Ne + nb * 32, rh1 = rh0 + 16;
+            const int nb = ng * TNT + cb;
+            const int rh0 = el * a.Ne + nb * 32 + 16 * hsel, rh1 = rh0 + 16;   // HM: rh0 only
+            constexpr int NH = HM ? 1 : 2;   // weight halves a thread
+            auto ai = [](int rb, int hh) { return HM ? rb * 128 : hh * 128; };   // acc offset of (row block, half)
             const hf* Ab = reinterpret_cast<const hf*>(a.A);
             const unsigned AW = unsigned(a.K) * 2 - 1, AH = unsigned(a.slots) - 1;
             const uint32_t* payw = reinterpret_cast<const uint32_t*>(a.pay);
@@ -327,7 +337,7 @@ static sycl::event ink_moe_small_impl(sycl::queue& q, const InkSmArgs& g) {
             };
             auto load_step = [&](int kn) SYCL_ESIMD_FUNCTION {
                 load_tile(kn, rh0, nx0, n0a, n0b);
-                load_tile(kn, rh1, nx1, n1a, n1b);
+                if constexpr (!HM) load_tile(kn, rh1, nx1, n1a, n1b);
             };
             // K slices: contiguous (ks * K/KS ..) or interleaved 128-K steps (ks, ks + KS, ..: the KS threads of a group
             // read neighbouring 64-byte pieces of the same rows at the same time)
@@ -340,41 +350,45 @@ static sycl::event ink_moe_small_impl(sycl::queue& q, const InkSmArgs& g) {
                 } else if (!Tiled && k + kstep < kend) {
                     if constexpr (F == 0) {
                         es::prefetch_2d<uint32_t, 16, 16>(payw, PW, PH, PP, (k + 128) / 8, rh0, PFH);
-                        es::prefetch_2d<uint32_t, 16, 16>(payw, PW, PH, PP, (k + 128) / 8, rh1, PFH);
+                        if constexpr (!HM) es::prefetch_2d<uint32_t, 16, 16>(payw, PW, PH, PP, (k + 128) / 8, rh1, PFH);
                     } else {
 #pragma unroll
                         for (int pf = 0; pf < 2; ++pf) {
                             es::prefetch_2d<uint32_t, 16, 16>(payw, PW, PH, PP, (k + 128) / 4 + 16 * pf, rh0, PFH);
-                            es::prefetch_2d<uint32_t, 16, 16>(payw, PW, PH, PP, (k + 128) / 4 + 16 * pf, rh1, PFH);
+                            if constexpr (!HM) es::prefetch_2d<uint32_t, 16, 16>(payw, PW, PH, PP, (k + 128) / 4 + 16 * pf, rh1, PFH);
                         }
                     }
                 }
                 es::simd<uint32_t, 256> st0, st1;   // NVFP4: this step's payload, [16 rows][16 dwords] per half
                 es::simd<uint32_t, 16> s0a, s0b, s1a, s1b;
                 if (F == 0 && whole && dbuf) {
-                    st0 = nx0; st1 = nx1; s0a = n0a; s0b = n0b; s1a = n1a; s1b = n1b;
+                    st0 = nx0; s0a = n0a; s0b = n0b;
+                    if constexpr (!HM) { st1 = nx1; s1a = n1a; s1b = n1b; }
                     if (!Tiled && pf2 && k + 2 * kstep < kend) {   // the step after next into L1: two steps of loads in flight
                         es::prefetch_2d<uint32_t, 16, 16>(payw, PW, PH, PP, (k + 2 * kstep) / 8, rh0, PFH);
-                        es::prefetch_2d<uint32_t, 16, 16>(payw, PW, PH, PP, (k + 2 * kstep) / 8, rh1, PFH);
+                        if constexpr (!HM) es::prefetch_2d<uint32_t, 16, 16>(payw, PW, PH, PP, (k + 2 * kstep) / 8, rh1, PFH);
                     }
                     if (k + kstep < kend) load_step(k + kstep);
                 } else if constexpr (Tiled) {
                     load_tile(k, rh0, st0, s0a, s0b);
-                    load_tile(k, rh1, st1, s1a, s1b);
+                    if constexpr (!HM) load_tile(k, rh1, st1, s1a, s1b);
                 } else {
                 if constexpr (F == 0) {
                     if (whole) {
                         st0 = es::load_2d<uint32_t, 16, 16, 1, false, false>(payw, PW, PH, PP, k / 8, rh0);
-                        st1 = es::load_2d<uint32_t, 16, 16, 1, false, false>(payw, PW, PH, PP, k / 8, rh1);
+                        if constexpr (!HM) st1 = es::load_2d<uint32_t, 16, 16, 1, false, false>(payw, PW, PH, PP, k / 8, rh1);
                     }
                 }
                 if constexpr (F == 0) {
-                    const es::simd<uint32_t, 16> so0 = (iv + unsigned(rh0)) * SB + unsigned(k / 16), so1 = (iv + unsigned(rh1)) * SB + unsigned(k / 16);
+                    const es::simd<uint32_t, 16> so0 = (iv + unsigned(rh0)) * SB + unsigned(k / 16);
                     s0a = es::gather<uint32_t, 16>(sclw, so0); s0b = es::gather<uint32_t, 16>(sclw, so0 + 4u);
-                    s1a = es::gather<uint32_t, 16>(sclw, so1); s1b = es::gather<uint32_t, 16>(sclw, so1 + 4u);
+                    if constexpr (!HM) {
+                        const es::simd<uint32_t, 16> so1 = (iv + unsigned(rh1)) * SB + unsigned(k / 16);
+                        s1a = es::gather<uint32_t, 16>(sclw, so1); s1b = es::gather<uint32_t, 16>(sclw, so1 + 4u);
+                    }
                 } else {
                     s0a = es::gather<uint32_t, 16>(sclw, (iv + unsigned(rh0)) * SB + unsigned(k / 32));
-                    s1a = es::gather<uint32_t, 16>(sclw, (iv + unsigned(rh1)) * SB + unsigned(k / 32));
+                    if constexpr (!HM) s1a = es::gather<uint32_t, 16>(sclw, (iv + unsigned(rh1)) * SB + unsigned(k / 32));
                 }
                 }
 #pragma unroll 1
@@ -382,8 +396,10 @@ static sycl::event ink_moe_small_impl(sycl::queue& q, const InkSmArgs& g) {
                     const int kk = k + 32 * b;
                     es::simd<hf, 256> av = es::load_2d<hf, 16, 8, 2>(Ab, AW, AH, AW, kk, p0);
                     const es::simd<hf, 128> a0 = av.template select<128, 1>(0), a1 = av.template select<128, 1>(128);
+                    es::simd<hf, 256> av2;
+                    if constexpr (HM) { if (two) av2 = es::load_2d<hf, 16, 8, 2>(Ab, AW, AH, AW, kk, p0 + 8); }
 #pragma unroll
-                    for (int hh = 0; hh < 2; ++hh) {
+                    for (int hh = 0; hh < NH; ++hh) {
                         const int rh = hh ? rh1 : rh0;
                         if constexpr (F == 0) {
                             es::simd<uint32_t, 64> tw;
@@ -440,8 +456,18 @@ static sycl::event ink_moe_small_impl(sycl::queue& q, const InkSmArgs& g) {
                                                                                                     hk ? a1 : a0);
 #pragma unroll
                                 for (int r = 0; r < 8; ++r)
-                                    acc.template select<16, 1>(hh * 128 + r * 16) = es::simd<float, 16>(acc.template select<16, 1>(hh * 128 + r * 16)) +
-                                                                                    es::simd<float, 16>(c.template select<16, 1>(r * 16)) * s16;
+                                    acc.template select<16, 1>(ai(0, hh) + r * 16) = es::simd<float, 16>(acc.template select<16, 1>(ai(0, hh) + r * 16)) +
+                                                                                     es::simd<float, 16>(c.template select<16, 1>(r * 16)) * s16;
+                                if constexpr (HM) {
+                                    if (two) {
+                                        const es::simd<hf, 128> bq = hk ? es::simd<hf, 128>(av2.template select<128, 1>(128)) : es::simd<hf, 128>(av2.template select<128, 1>(0));
+                                        c = xmx::dpas<8, 8, float, float, hf, hf>(zero, es::simd<hf, 256>(vb.template bit_cast_view<hf>()), bq);
+#pragma unroll
+                                        for (int r = 0; r < 8; ++r)
+                                            acc.template select<16, 1>(ai(1, 0) + r * 16) = es::simd<float, 16>(acc.template select<16, 1>(ai(1, 0) + r * 16)) +
+                                                                                            es::simd<float, 16>(c.template select<16, 1>(r * 16)) * s16;
+                                    }
+                                }
                             }
                         } else {
                             es::simd<uint32_t, 128> tw = es::load_2d<uint32_t, 8, 16, 1, true, false>(payw, PW, PH, PP, kk / 4, rh);
@@ -463,18 +489,30 @@ static sycl::event ink_moe_small_impl(sycl::queue& q, const InkSmArgs& g) {
                             c = xmx::dpas<8, 8, float, float, hf, hf>(c, es::simd<hf, 256>(vb.template select<128, 1>(128).template bit_cast_view<hf>()), a1);
 #pragma unroll
                             for (int r = 0; r < 8; ++r)
-                                acc.template select<16, 1>(hh * 128 + r * 16) = es::simd<float, 16>(acc.template select<16, 1>(hh * 128 + r * 16)) +
-                                                                                es::simd<float, 16>(c.template select<16, 1>(r * 16)) * s16;
+                                acc.template select<16, 1>(ai(0, hh) + r * 16) = es::simd<float, 16>(acc.template select<16, 1>(ai(0, hh) + r * 16)) +
+                                                                                 es::simd<float, 16>(c.template select<16, 1>(r * 16)) * s16;
+                            if constexpr (HM) {
+                                if (two) {
+                                    c = xmx::dpas<8, 8, float, float, hf, hf>(zero, es::simd<hf, 256>(vb.template select<128, 1>(0).template bit_cast_view<hf>()),
+                                                                              es::simd<hf, 128>(av2.template select<128, 1>(0)));
+                                    c = xmx::dpas<8, 8, float, float, hf, hf>(c, es::simd<hf, 256>(vb.template select<128, 1>(128).template bit_cast_view<hf>()),
+                                                                              es::simd<hf, 128>(av2.template select<128, 1>(128)));
+#pragma unroll
+                                    for (int r = 0; r < 8; ++r)
+                                        acc.template select<16, 1>(ai(1, 0) + r * 16) = es::simd<float, 16>(acc.template select<16, 1>(ai(1, 0) + r * 16)) +
+                                                                                        es::simd<float, 16>(c.template select<16, 1>(r * 16)) * s16;
+                                }
+                            }
                         }
                     }
                 }
             }
             if constexpr (KS > 1) {   // K-split partials meet in SLM, summed in slice order by the slice-0 thread
-                if (ks > 0) es::slm_block_store<float, 256>(1024u + unsigned((ks - 1) * TNT + lid) * 1024u, acc);
+                if (ks > 0) es::slm_block_store<float, 256>(1024u + unsigned((ks - 1) * TH + lid) * 1024u, acc);
                 es::barrier();
                 if (ks > 0) return;
 #pragma unroll
-                for (int j = 1; j < KS; ++j) acc += es::slm_block_load<float, 256>(1024u + unsigned((j - 1) * TNT + lid) * 1024u);
+                for (int j = 1; j < KS; ++j) acc += es::slm_block_load<float, 256>(1024u + unsigned((j - 1) * TH + lid) * 1024u);
             }
             const unsigned OH = unsigned(p0 + np) - 1;   // rows past this expert's slots are clipped by the 2-D store
             if constexpr (EPI == 1) {
@@ -486,6 +524,35 @@ static sycl::event ink_moe_small_impl(sycl::queue& q, const InkSmArgs& g) {
                     r.merge(-r, x < 0.0f);
                     return r;
                 };
+                if constexpr (HM) {   // per row block: this half's 8 act columns of 8 rows
+#pragma unroll
+                    for (int rb = 0; rb < 2; ++rb) {
+                        if (rb == 1 && !two) break;
+                        es::simd<float, 128> v = acc.template select<128, 1>(ai(rb, 0));
+                        es::simd<float, 64> gv = v.template select<64, 2>(0), uv = v.template select<64, 2>(1);
+                        gv = es::simd<float, 64>(es::simd<bfx, 64>(gv));
+                        uv = es::simd<float, 64>(es::simd<bfx, 64>(uv));
+                        const es::simd<float, 64> z = es::exp2(es::abs(gv) * -L2E);
+                        es::simd<float, 64> num = 1.0f;
+                        num.merge(z, gv < 0.0f);
+                        const es::simd<float, 64> r = (gc * th(gv / gc)) * (num / (1.0f + z)) * (uc * th(uv / uc));
+                        const es::simd<float, 64> rbf = es::simd<bfx, 64>(r);
+                        es::simd<hf, 64> rh16 = rbf;
+                        es::simd<uint16_t, 64> rbits = rh16.template bit_cast_view<uint16_t>().read();
+                        if (a.alu & 8) {
+                            es::simd<uint16_t, 64> pr;
+#pragma unroll
+                            for (int r8 = 0; r8 < 8; ++r8) {
+                                pr.template select<4, 2>(r8 * 8) = rbits.template select<4, 1>(r8 * 8);
+                                pr.template select<4, 2>(r8 * 8 + 1) = rbits.template select<4, 1>(r8 * 8 + 4);
+                            }
+                            rbits = pr;
+                        }
+                        const unsigned HW2 = unsigned(a.Ne / 2) * 2 - 1;
+                        es::store_2d<uint16_t, 8, 8>(static_cast<uint16_t*>(a.out), HW2, OH, HW2, nb * 16 + 8 * hsel, p0 + 8 * rb, rbits);
+                    }
+                    return;
+                }
                 es::simd<uint16_t, 128> ov;
 #pragma unroll
                 for (int hh = 0; hh < 2; ++hh) {
@@ -517,6 +584,15 @@ static sycl::event ink_moe_small_impl(sycl::queue& q, const InkSmArgs& g) {
             } else {
                 float* Of = static_cast<float*>(a.out);
                 const unsigned OW = unsigned(a.Ne) * 4 - 1;
+                if constexpr (HM) {
+#pragma unroll
+                    for (int rb = 0; rb < 2; ++rb) {
+                        if (rb == 1 && !two) break;
+                        es::simd<float, 128> v = acc.template select<128, 1>(ai(rb, 0));
+                        if constexpr (EPI == 2) v = es::simd<float, 128>(es::simd<bfx, 128>(v));
+                        es::store_2d<float, 16, 8>(Of, OW, OH, OW, nb * 32 + 16 * hsel, p0 + 8 * rb, v);
+                    }
+                } else
 #pragma unroll
                 for (int hh = 0; hh < 2; ++hh) {
                     es::simd<float, 128> v = acc.template select<128, 1>(hh * 128);
@@ -528,6 +604,9 @@ static sycl::event ink_moe_small_impl(sycl::queue& q, const InkSmArgs& g) {
     });
 }
 sycl::event ink_moe_small_tiled_nvfp4(sycl::queue& q, const InkSmArgs& g, int epi) {
+    if (g.rb == 2)   // 4 column blocks x 2 halves a K slice: the RB 1 work-group size
+        return epi == 1 ? ink_moe_small_impl<0, 1, 6, 4, true, 2>(q, g)
+                        : ink_moe_small_impl<0, 2, 3, 4, true, 2>(q, g);
     return epi == 1 ? ink_moe_small_impl<0, 1, 6, 8, true>(q, g)
                     : ink_moe_small_impl<0, 2, 3, 8, true>(q, g);
 }
@@ -536,6 +615,17 @@ sycl::event ink_moe_small_esimd(sycl::queue& q, const InkSmArgs& g, int fmt, int
     const int ksel = kenv > 0 ? kenv : 6;   // MEASURED 11-24: one card KS 3/6 = 38.4/38.3 ms (KS 1 48.0); two cards KS 6 ilv 24.8 vs KS 3 25.2 ms/step (down K 1152 -> 3)
     int ks = 1;
     for (int c : {6, 3, 2}) if (c <= ksel && g.K % (128 * c) == 0) { ks = c; break; }
+    if (g.rb == 2) {   // 16-slot entries: K split 6 / 3 / 1, 4 column blocks x 2 halves
+        auto go2 = [&](auto KSc) {
+            constexpr int K_ = decltype(KSc)::value;
+            if (fmt == 0) return epi == 1 ? ink_moe_small_impl<0, 1, K_, 4, false, 2>(q, g) : ink_moe_small_impl<0, 2, K_, 4, false, 2>(q, g);
+            return epi == 1 ? ink_moe_small_impl<1, 1, K_, 4, false, 2>(q, g) : ink_moe_small_impl<1, 2, K_, 4, false, 2>(q, g);
+        };
+        const bool ilv2 = (g.alu & 32) || g.own >= 0;
+        if (g.K >= 768 && (ilv2 || g.K % 768 == 0)) return go2(std::integral_constant<int, 6>{});
+        if (g.K >= 384 && (ilv2 || g.K % 384 == 0)) return go2(std::integral_constant<int, 3>{});
+        return go2(std::integral_constant<int, 1>{});
+    }
     // INK_SM_KSG / INK_SM_KSD (1, 2, 3, 6, 9): the K split of the gate_up / down kernel alone; with interleaved slices
     // (two cards) the split need not divide K (a slice takes steps ks, ks + KS, ..); 9 runs with 4 column threads
     static const int kg = [] { const char* e = std::getenv("INK_SM_KSG"); return e ? std::atoi(e) : 0; }();

@@ -146,11 +146,14 @@ void Engine::experts_small(const Layer& Ly, int M) {
     if (old_group || E > 128 || M * TK > 512) throw std::runtime_error("experts_small: <= 128 experts and <= 512 (row, choice) pairs");
     // the tables from one 128-thread work-group (ink_group_tables: slots by expert, 8-slot entries)
     const int NT = M * TK;
+    const int ES16 = sm_entry_slots(M);
     q_.submit([&](sycl::handler& cgh) {
         sycl::local_accessor<int, 1> start(sycl::range<1>(128), cgh), ord(sycl::range<1>(128), cgh), sl(sycl::range<1>(512), cgh);
-        cgh.parallel_for<InkGroupP>(sycl::nd_range<1>(128, 128), [=](sycl::nd_item<1> it) {
+        sycl::local_accessor<uint32_t, 1> mask(sycl::range<1>(256), cgh);
+        cgh.parallel_for<InkGroupP>(sycl::nd_range<1>(128, 128), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             ink_group_tables(it, sel, gi, NT, TK, E, sl.get_multi_ptr<sycl::access::decorated::no>().get(),
-                             start.get_multi_ptr<sycl::access::decorated::no>().get(), ord.get_multi_ptr<sycl::access::decorated::no>().get());
+                             start.get_multi_ptr<sycl::access::decorated::no>().get(), ord.get_multi_ptr<sycl::access::decorated::no>().get(),
+                             mask.get_multi_ptr<sycl::access::decorated::no>().get(), ES16);
         });
     });
     }
@@ -184,11 +187,17 @@ void Engine::experts_small(const Layer& Ly, int M) {
         const int sm_alu_dn = sm_alu0 | (sm_perm && Ly.fdn == PackedFormat::NVFP4 ? 4 : 0) | epar;
         static const bool sm_stat = std::getenv("INK_SM_STAT") != nullptr;   // debug: distinct experts per verify visit
         if (sm_stat) {
-            static long calls = 0, sum = 0, rows = 0;
-            int nd = 0;
-            q_.memcpy(&nd, gi, sizeof(int)).wait();
-            ++calls; sum += nd; rows += M;
-            if (calls % 480 == 0) std::printf("smstat: %ld verify visits, %.1f distinct experts per visit, %.2f rows\n", calls, double(sum) / calls, double(rows) / calls);
+            static long calls[65] = {}, sum[65] = {}, dsum[65] = {};
+            int hg[1 + 256];
+            q_.memcpy(hg, gi, sizeof(hg)).wait();
+            const int nd = hg[0];
+            bool seen[256] = {};
+            int dist = 0;
+            for (int k = 0; k < nd && k < 256; ++k) { const int ex = hg[kGiE + k]; if (ex >= 0 && ex < 256 && !seen[ex]) { seen[ex] = true; ++dist; } }
+            const int mb = std::min(M, 64);
+            ++calls[mb]; sum[mb] += nd; dsum[mb] += dist;
+            if (calls[mb] % 480 == 0) std::printf("smstat: %d rows: %ld verify visits, %.1f expert entries (<= 8 rows each), %.1f distinct experts per visit\n",
+                                                  M, calls[mb], double(sum[mb]) / calls[mb], double(dsum[mb]) / calls[mb]);
         }
         // INK_ABL (DEBUG, wrong output): bit 1 skips the verify expert kernels, bit 4 the down kernel only, bit 8 gate_up only -- wall-time ablation
         static const int abl = std::getenv("INK_ABL") ? std::atoi(std::getenv("INK_ABL")) : 0;
@@ -196,8 +205,11 @@ void Engine::experts_small(const Layer& Ly, int M) {
             if (Ly.tiled_experts) ink_moe_small_tiled_nvfp4(q_, args, epi);
             else ink_moe_small_esimd(q_, args, fmt, epi);
         };
-        if (!(abl & 9)) launch(InkSmArgs{Ly.gu, Ly.gus, 2 * I, h, wen_ * 2 * I, xg, slots, actSb_, gi, e0, en, Ly.gua, Ly.gud, nvlut16_, gcap, ucap, U, sm_alu, own_}, fg, 1);
-        if (!(abl & 5)) launch(InkSmArgs{Ly.dn, Ly.dns, h, I, wen_ * h, actSb_, slots, dbuf, gi, e0, en, Ly.dna, Ly.dnd, nvlut16_, 0.f, 0.f, U, sm_alu_dn, own_}, fd, 2);
+        InkSmArgs ga{Ly.gu, Ly.gus, 2 * I, h, wen_ * 2 * I, xg, slots, actSb_, gi, e0, en, Ly.gua, Ly.gud, nvlut16_, gcap, ucap, U, sm_alu, own_};
+        InkSmArgs da{Ly.dn, Ly.dns, h, I, wen_ * h, actSb_, slots, dbuf, gi, e0, en, Ly.dna, Ly.dnd, nvlut16_, 0.f, 0.f, U, sm_alu_dn, own_};
+        ga.rb = da.rb = sm_entry_slots(M) / 8;   // the tables above: entries of up to 8 rb slots
+        if (!(abl & 9)) launch(ga, fg, 1);
+        if (!(abl & 5)) launch(da, fd, 2);
     }
     if (!es_ok && rep_) throw std::runtime_error("verify experts: replicated experts need the ESIMD kernels");
     if (!es_ok) {
@@ -1236,12 +1248,18 @@ std::vector<std::vector<int>> Engine::mtp_step_multi(const std::vector<int>& us,
     if (!f2_.ok) throw std::runtime_error("mtp_step_multi: the DFlash2 drafter");
     const int nu = int(us.size());
     if (nu < 1 || nu > kMaxSeq || ts.size() != us.size()) throw std::invalid_argument("mtp_step_multi: users");
-    rows_each = std::max(2, std::min(8, rows_each));
+    rows_each = std::max(1, std::min(8, rows_each));   // 1: no drafts (plain batched decode of every user's next token)
     // INK_MS_TIME=1: drafting / verify / commit wall ms of the several-user steps (queue drained at each mark)
     static const bool mst = std::getenv("INK_MS_TIME") != nullptr;
-    static double ms_acc[3] = {0, 0, 0};
+    static double ms_acc[4] = {0, 0, 0, 0};
     static long ms_n = 0;
+    static double ms_wall = 0, ms_tok = 0, ms_us = 0;   // call-to-call wall ms, tokens out, user-steps
+    static std::chrono::steady_clock::time_point ms_last{};
     auto mark_t = std::chrono::steady_clock::now();
+    if (mst && nu >= 2) {
+        if (ms_last.time_since_epoch().count() != 0) ms_wall += std::chrono::duration<double, std::milli>(mark_t - ms_last).count();
+        ms_last = mark_t;
+    }
     auto mark = [&](int k) {
         if (!mst || nu < 2) return;
         q_.wait();
@@ -1254,7 +1272,17 @@ std::vector<std::vector<int>> Engine::mtp_step_multi(const std::vector<int>& us,
     int row = 0;
     int dr[kMaxRows];
     static const bool f2multi = !(std::getenv("INK_F2_MULTI") && std::atoi(std::getenv("INK_F2_MULTI")) == 0);
-    const bool one_pass = nu >= 2 && f2multi;
+    const bool one_pass = nu >= 2 && f2multi && rows_each > 1;
+    if (rows_each == 1) {   // no drafter: each user's anchor row alone (its next token from the target)
+        for (int i = 0; i < nu; ++i) {
+            const int p = user_pos(us[i]);
+            if (p + 8 > limit_) throw std::runtime_error("context full");
+            dr[row] = ts[i];
+            bl.push_back(UBlock{us[i], row, 1, p});
+            ++row;
+        }
+        q_.memcpy(tok_, dr, size_t(row) * sizeof(int)).wait();
+    }
     if (one_pass) {   // every user's block in one drafter pass (full blocks: rows = 8 x users)
         int ps[kMaxSeq], tsa[kMaxSeq], usa[kMaxSeq], out[8 * kMaxSeq], dn[kMaxSeq];
         for (int i = 0; i < nu; ++i) {
@@ -1279,7 +1307,7 @@ std::vector<std::vector<int>> Engine::mtp_step_multi(const std::vector<int>& us,
         }
         q_.wait();   // the token copies read out[] (this stack frame) before it ends
     }
-    for (int i = 0; i < nu && !one_pass; ++i) {
+    for (int i = 0; i < nu && !one_pass && rows_each > 1; ++i) {
         use_user(us[i]);
         const int p = pos_;
         if (p + 8 > limit_) throw std::runtime_error("context full");
@@ -1322,6 +1350,7 @@ std::vector<std::vector<int>> Engine::mtp_step_multi(const std::vector<int>& us,
     mark(1);
     std::vector<std::vector<int>> out;
     out.resize(size_t(nu));
+    int cu[kMaxSeq], cp0[kMaxSeq], cm0[kMaxSeq], crows[kMaxSeq];   // the drafter commits of every user (one pass)
     for (int i = 0; i < nu; ++i) {
         const UBlock& B = bl[size_t(i)];
         int a = 0;
@@ -1351,17 +1380,23 @@ std::vector<std::vector<int>> Engine::mtp_step_multi(const std::vector<int>& us,
         while (a < B.M - 1 && nx[B.r0 + a] == dr[B.r0 + a + 1]) ++a;
         use_user(B.u);
         commit_user(B.u, B.p, a, B.r0);
-        draft_commit(B.p, B.r0, a + 1);
+        if (f2_.ok && nu > 1) { cu[i] = B.u; cp0[i] = B.p; cm0[i] = B.r0; crows[i] = a + 1; }   // the drafter contexts below, one pass
+        else draft_commit(B.p, B.r0, a + 1);
         pos_ = B.p + a + 1;
         upos_[size_t(B.u)] = pos_;
-        q_.memcpy(pos_d_, &upos_[size_t(B.u)], sizeof(int));
+        q_.fill(pos_d_, pos_, 1);
         out[size_t(i)].assign(dr + B.r0 + 1, dr + B.r0 + 1 + a);
         out[size_t(i)].push_back(nx[B.r0 + a]);
     }
     mark(2);
+    if (f2_.ok && nu > 1) f2_commit_multi(nu, cu, cp0, cm0, crows);
+    mark(3);
+    if (mst && nu >= 2) { for (int i = 0; i < nu; ++i) ms_tok += double(out[size_t(i)].size()); ms_us += nu; }
     if (mst && nu >= 2 && ++ms_n % 20 == 0)
-        std::printf("multi step (card %d, %d users, %d rows): draft %.2f verify %.2f commit %.2f ms (%ld steps)\n", rank_, nu, R,
-                    ms_acc[0] / ms_n, ms_acc[1] / ms_n, ms_acc[2] / ms_n, ms_n);
+        std::printf("multi step (card %d, %d users, %d rows): draft %.2f verify %.2f commit %.2f + drafter commit %.2f ms, "
+                    "call-to-call %.2f ms, %.2f tokens a user-step (%ld steps)\n",
+                    rank_, nu, R, ms_acc[0] / ms_n, ms_acc[1] / ms_n, ms_acc[2] / ms_n, ms_acc[3] / ms_n, ms_wall / ms_n,
+                    ms_tok / std::max(1.0, ms_us), ms_n);
     return out;
 }
 

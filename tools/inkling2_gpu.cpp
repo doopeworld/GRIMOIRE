@@ -60,7 +60,7 @@ template <int> class InkMixNormPT; template <int> class InkMixT; template <int> 
 template <int M> class InkGemvM;
 template <int M> class InkGemvT;
 template <int M> class InkGemvTM;
-class InkAgAsm; class InkAgTo16; class InkAgFrom16; class InkCombineR; class InkDAttS; class InkDAttM; class InkTopK1; class InkTopK2; class InkDXB; class InkNormRoute; class InkCopyOut; class InkResidV; class InkMlpConvV; class InkSplitP; class InkAddRoundS; class InkFoldQ; class InkFinB; class InkPosV2; class InkRouteGrp; class InkArgC1; class InkArgC2; class InkGroupP; class InkGateBlend2; class InkRowQ; class InkGatherS; class InkGroup; class InkGuS; class InkDownS; class InkCombS; class InkCommit; class InkCommitU; class InkCopy; class InkMixNorm; class InkKVCtx;
+class InkAgAsm; class InkAgTo16; class InkAgFrom16; class InkCombineR; class InkDAttS; class InkDAttM; class InkTopK1; class InkTopK2; class InkDXB; class InkNormRoute; class InkCopyOut; class InkResidV; class InkMlpConvV; class InkSplitP; class InkAddRoundS; class InkFoldQ; class InkFinB; class InkPosV2; class InkRouteGrp; class InkArgC1; class InkArgC2; class InkGroupP; class InkGateBlend2; class InkRowQ; class InkGatherS; class InkGroup; class InkGuS; class InkDownS; class InkCombS; class InkCommit; class InkCommitU; class InkTopkG; class InkF2CatM; class InkF2HNM; class InkF2KVM; class InkF2EdgeM; class InkCopy; class InkMixNorm; class InkKVCtx;
 class InkKvWiden; class InkRoutePlan; class InkGatherD; class InkActPD; class InkDEmbed; class InkDNorm; class InkAddRes; class InkQKRope; class InkDAtt; class InkSilu; class InkRnnIn; class InkRnn; class InkFold; class InkArgM1; class InkArgMV; class InkHistV; class InkPosV;
 
 struct InkAttnArgs {
@@ -158,30 +158,57 @@ sycl::event ink_moe_nv_esimd(sycl::queue& q, const InkNvEsArgs& g);
 constexpr int kGiE = 1, kGiS = 257, kGiR = 514, kGiP = 1026, kGiU = 1538, kGiN = 2050;
 // the tables from one 128-work-item group (work-item = expert, E <= 128), NT <= 512 pairs; sl / start / ord: local
 // memory of 512 / 128 / 128 ints.  At most 8 pairs an expert (<= 8 rows) gives the previous one-entry-an-expert tables.
+// The expert tables of NT (row, choice) pairs from one 128-thread work-group (E <= 128): slots grouped by expert in
+// pair order, entries of <= 8 slots.  Counts by local atomics, then each expert's thread walks the pairs in order
+// (every thread reads the same pair: an SLM broadcast) -- the same tables as the pair-by-pair rank count.
 static inline void ink_group_tables(const sycl::nd_item<1>& it, const int* selg, int* gi, int NT, int TK, int E,
-                                    int* sl, int* start, int* ord) {
+                                    int* sl, int* start, int* ord, uint32_t* mask, int ES = 8) {
+    // rows NT / TK <= 64, E <= 128, sub-groups of 16, any work-group size L >= 16 (selg == sl: pairs already in SLM).
+    // An expert is chosen at most once a row, so its slots in pair order = its rows in order: one 64-bit row mask an
+    // expert, and a pair's place among its expert's slots = the bits below its row (no walk over the pairs)
     auto g = it.get_group();
-    const int e = int(it.get_local_id(0));
-    for (int t = e; t < NT; t += 128) sl[t] = selg[t];
+    auto sg = it.get_sub_group();
+    const int e = int(it.get_local_id(0)), L = int(it.get_local_range(0));
+    if (selg != sl) for (int t = e; t < NT; t += L) sl[t] = selg[t];
+    for (int i = e; i < 256; i += L) mask[i] = 0u;
     sycl::group_barrier(g);
-    int c = 0;
-    if (e < E) for (int t = 0; t < NT; ++t) c += sl[t] == e;
-    const int ne = (c + 7) / 8;
-    const int u = sycl::exclusive_scan_over_group(g, ne, sycl::plus<int>());
-    const int st = sycl::exclusive_scan_over_group(g, c, sycl::plus<int>());
-    const int nd = sycl::reduce_over_group(g, ne, sycl::plus<int>());
-    start[e] = st; ord[e] = u;
-    for (int k = 0; k < ne; ++k) { gi[kGiE + u + k] = e; gi[kGiS + u + k] = st + 8 * k; }
-    if (e == 0) { gi[0] = nd; gi[kGiS + nd] = NT; }
+    for (int t = e; t < NT; t += L) {
+        const int m = t / TK;
+        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(
+            mask[2 * sl[t] + (m >> 5)]).fetch_or(1u << (m & 31));
+    }
     sycl::group_barrier(g);
-    for (int t = e; t < NT; t += 128) {
-        const int ex = sl[t];
-        int before = 0;
-        for (int t2 = 0; t2 < t; ++t2) before += sl[t2] == ex;
+    if (sg.get_group_linear_id() == 0) {   // 16 lanes x 8 experts: slots, entries, their prefix sums
+        const int l = int(sg.get_local_linear_id());
+        int cs[8], ns[8], sc = 0, sn = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int ex = 8 * l + j;
+            const int c = ex < E ? int(sycl::popcount(mask[2 * ex]) + sycl::popcount(mask[2 * ex + 1])) : 0;
+            cs[j] = c; ns[j] = (c + ES - 1) / ES; sc += c; sn += ns[j];
+        }
+        int pc = sycl::exclusive_scan_over_group(sg, sc, sycl::plus<int>());
+        int pn = sycl::exclusive_scan_over_group(sg, sn, sycl::plus<int>());
+        const int nd = sycl::reduce_over_group(sg, sn, sycl::plus<int>());
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { start[8 * l + j] = pc; ord[8 * l + j] = pn; pc += cs[j]; pn += ns[j]; }
+        if (l == 0) { gi[0] = nd; gi[kGiS + nd] = NT; }
+    }
+    sycl::group_barrier(g);
+    for (int ex = e; ex < E; ex += L) {
+        const int c = int(sycl::popcount(mask[2 * ex]) + sycl::popcount(mask[2 * ex + 1]));
+        const int ne = (c + ES - 1) / ES, u = ord[ex], st = start[ex];
+        for (int k = 0; k < ne; ++k) { gi[kGiE + u + k] = ex; gi[kGiS + u + k] = st + ES * k; }
+    }
+    for (int t = e; t < NT; t += L) {
+        const int m = t / TK, ex = sl[t];
+        const uint32_t lo = mask[2 * ex], hi = mask[2 * ex + 1];
+        const int before = m < 32 ? int(sycl::popcount(lo & ((1u << m) - 1u)))
+                                  : int(sycl::popcount(lo) + sycl::popcount(hi & ((1u << (m - 32)) - 1u)));
         const int qq = start[ex] + before;
-        gi[kGiR + qq] = t / TK;
+        gi[kGiR + qq] = m;
         gi[kGiP + t] = qq;
-        gi[kGiU + qq] = ord[ex] + before / 8;
+        gi[kGiU + qq] = ord[ex] + before / ES;
     }
 }
 
@@ -196,6 +223,7 @@ struct InkSmArgs {
     int U;
     int alu = 1;
     int own = -1;
+    int rb = 1;   // 2: entries of up to 16 slots (tools/inkling2_xexp.cpp keeps the same layout)
 };
 sycl::event ink_moe_small_esimd(sycl::queue& q, const InkSmArgs& g, int fmt, int epi);
 sycl::event ink_moe_small_tiled_nvfp4(sycl::queue& q, const InkSmArgs& g, int epi);
@@ -854,6 +882,8 @@ private:
         uint16_t *catb = nullptr, *ctxb = nullptr;
         int* cid = nullptr;
         float* cval = nullptr;
+        float *hpU = nullptr, *scU = nullptr, *cvalU = nullptr;   // several users' pick (f2_pick_multi)
+        int* cidU = nullptr;
     };
     static constexpr int kF2NS = 32;   // drafter attention: key slices per KV head
     F2 f2_{};
@@ -871,6 +901,16 @@ private:
     void f2_block_multi(int U, const int* ts, const int* ps, const int* us, int* out, int* dn,
                         const Samp* const* sps = nullptr, std::mt19937_64* const* rngs = nullptr, Dist* dqs = nullptr);
     void f2_commit(int p0, int m0, int rows);
+    void f2_commit_multi(int n, const int* us, const int* p0s, const int* m0s, const int* rowss);
+    void f2_walk(int t, const float* scb, const int* idb);
+    // slots an expert entry of the small-M expert kernels holds: 16 past 8 verify rows (one weight read for an expert's
+    // 9..16 rows) with INK_SM16=1, else 8
+    static int sm_entry_slots(int M) {
+        static const bool on = std::getenv("INK_SM16") && std::atoi(std::getenv("INK_SM16")) == 1;   // MEASURED 12-02 one B70 4 users: expert kernels 25.84 vs 25.67 ms a step (the repeat reads of an expert's second entry hit L2): opt-in
+        return on && M > 8 ? 16 : 8;
+    }
+    void f2_pick_multi(int U, const int* ts, const Samp* const* sps, std::mt19937_64* const* rngs, int* out, int* dn, Dist* dqs);
+    std::vector<int> f2m_id_; std::vector<float> f2m_v_, f2m_sc_;
   public:
     void load_drafter(const std::string& model_dir);   // INK_DFLASH2=<dir>: DFlash2, else the release's DSpark (mtp.safetensors)
     bool df2() const { return f2_.ok; }
@@ -1303,7 +1343,7 @@ void Engine::use_user(int u) {
     upos_[size_t(user_)] = pos_;
     S_ = uS_[u];
     pos_ = upos_[u];
-    q_.memcpy(pos_d_, &upos_[u], sizeof(int));   // upos_[u] holds until this user's position changes again
+    q_.fill(pos_d_, upos_[size_t(u)], 1);   // the value now (a pageable-memory copy could wait on the queue)
     for (size_t l = 0; l < f2_.Ly.size(); ++l) { f2_.Ly[l].kc = uf2_[u][2 * l]; f2_.Ly[l].vc = uf2_[u][2 * l + 1]; }
     user_ = u;
 }
@@ -3502,7 +3542,24 @@ int Engine::final_token(int m) {
 }
 
 void Engine::run_seg(int M) {
-    if (world_ == 1 || !seg_on_ || M > (verify_ ? int(kMaxRows) : 8) || (tpx_ && tpx_->box[0])) { run(M); return; }
+    if (world_ == 1) {
+        // one card: a verify pass of M rows recorded once as one graph and replayed (every per-user value is read on
+        // the device: blk_ / seqtab_ / pos_d_), so ~1,300 launches a step do not wait on the host.  INK_GRAPH1=0: off
+        static const bool g1 = !(std::getenv("INK_GRAPH1") && std::atoi(std::getenv("INK_GRAPH1")) == 0);
+        if (!g1 || !seg_on_ || !use_graph || !verify_ || M < 2 || M > int(kMaxRows)) { run(M); return; }
+        SegStep& S = seg_[M];
+        if (S.g.empty()) {
+            q_.wait();
+            sycl_ext::command_graph<sycl_ext::graph_state::modifiable> g(q_.get_context(), q_.get_device());
+            g.begin_recording(q_);
+            try { run(M); } catch (...) { g.end_recording(q_); throw; }
+            g.end_recording(q_);
+            S.g.push_back(std::make_unique<sycl_ext::command_graph<sycl_ext::graph_state::executable>>(g.finalize()));
+        }
+        q_.ext_oneapi_graph(*S.g[0]);
+        return;
+    }
+    if (!seg_on_ || M > (verify_ ? int(kMaxRows) : 8) || (tpx_ && tpx_->box[0])) { run(M); return; }
     TPX& x = *tpx_;
     const int me = rank_, peer = 1 - rank_;
     SegStep& S = seg_[M];
@@ -4979,7 +5036,81 @@ void Engine::run(int M) {
             static const bool fuse_rg = std::getenv("INK_ROUTEGRP") != nullptr;   // verify rows: top-k + grouping in one work-group (MEASURED 11-24: slower, 34.8 -> 36.9 ms/step; opt-in)
             route_deferred_ = !fused_route && fuse_rg && M >= 2 && M <= 8 && En <= 128 && M * TK <= 64 && nr_in_ < 0;
             topk_grouped_ = false;
-            if (!fused_route && !route_deferred_ && nr_in_ < 0) q_.submit([&](sycl::handler& cgh) {
+            // verify rows (<= 64, 128 experts): ONE work-group -- a sub-group a row (top-k by rounds of the largest key,
+            // lowest index on ties), then the expert tables from the selections in local memory (no device-scope
+            // counter).  The same choices, weights and tables.  INK_TOPK_ONE=0: the work-group-a-row kernel below
+            static const bool tone_on = !(std::getenv("INK_TOPK_ONE") && std::atoi(std::getenv("INK_TOPK_ONE")) == 0) &&
+                                        !(std::getenv("INK_TOPK_GRP") && std::atoi(std::getenv("INK_TOPK_GRP")) == 0) &&
+                                        !std::getenv("INK_OLD_GROUP") && !std::getenv("INK_OLD_TOPK");
+            const bool tone = tone_on && !fused_route && !route_deferred_ && nr_in_ < 0 && M >= 2 && M <= vmax && En == 128 && TK == 8 && M * TK <= 512;
+            if (tone) {
+                const int ES = sm_entry_slots(M);
+                const int L = std::min(1024, std::max(128, (16 * M + 127) / 128 * 128));
+                int* gi = g_info_;
+                static const int tabl0 = std::getenv("INK_TOPK_ABL") ? std::atoi(std::getenv("INK_TOPK_ABL")) : 0;
+                const int tabl = tabl0;
+                q_.submit([&](sycl::handler& cgh) {
+                    sycl::local_accessor<int, 1> gstart(sycl::range<1>(128), cgh), gord(sycl::range<1>(128), cgh), gsl(sycl::range<1>(512), cgh);
+                    sycl::local_accessor<uint32_t, 1> gmask(sycl::range<1>(256), cgh);
+                    cgh.parallel_for<InkTopkG>(sycl::nd_range<1>(size_t(L), size_t(L)), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                        auto sg = it.get_sub_group();
+                        const int lane = int(sg.get_local_linear_id()), sgid = int(sg.get_group_linear_id()), nsg = L / 16;
+                        int* sl = gsl.get_multi_ptr<sycl::access::decorated::no>().get();
+                        for (int m = sgid; m < M && !(tabl & 2); m += nsg) {   // TIMING ONLY 2: no selection
+                            float sc[8], ky[8];
+                            bool tk[8];
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) {
+                                const int ex = lane + 16 * j;
+                                sc[j] = sigm(lg[size_t(m) * En + ex]);
+                                ky[j] = sc[j] + bias[ex];
+                                tk[j] = false;
+                            }
+                            int idr[8];
+                            float sr[8];
+#pragma unroll
+                            for (int r = 0; r < 8; ++r) {   // TK == 8: every index static (registers, no scratch)
+                                float bk = -INFINITY;
+                                int bi = 1 << 30;
+#pragma unroll
+                                for (int j = 0; j < 8; ++j) {
+                                    const int ex = lane + 16 * j;
+                                    if (!tk[j] && (ky[j] > bk || (ky[j] == bk && ex < bi))) { bk = ky[j]; bi = ex; }
+                                }
+                                const float gk = sycl::reduce_over_group(sg, bk, sycl::maximum<float>());
+                                const int gidx = sycl::reduce_over_group(sg, bk == gk ? bi : (1 << 30), sycl::minimum<int>());
+                                float mine = 0.f;
+#pragma unroll
+                                for (int j = 0; j < 8; ++j)
+                                    if (lane + 16 * j == gidx) { tk[j] = true; mine = sc[j]; }
+                                idr[r] = gidx;
+                                sr[r] = sycl::reduce_over_group(sg, mine, sycl::plus<float>());
+                            }
+                            float tot = 0.f;
+#pragma unroll
+                            for (int r = 0; r < 8; ++r) tot += sr[r];
+                            float myv = 0.f;
+                            int myi = 0;
+#pragma unroll
+                            for (int r = 0; r < 8; ++r) if (r == lane) { myi = idr[r]; myv = sr[r]; }
+                            int at = 0;
+#pragma unroll
+                            for (int r = 0; r < 8; ++r) at += idr[r] < myi ? 1 : 0;
+                            if (lane < 8) {
+                                sel[size_t(m) * 8 + at] = myi;
+                                wts[size_t(m) * 8 + at] = rscale * (myv / (tot + 1e-20f));
+                                sl[m * 8 + at] = myi;
+                            }
+                        }
+                        sycl::group_barrier(it.get_group());
+                        if (tabl & 1) return;   // TIMING ONLY (INK_TOPK_ABL=1): no tables (stale tables, wrong output)
+                        ink_group_tables(it, sl, gi, M * TK, TK, En, sl, gstart.get_multi_ptr<sycl::access::decorated::no>().get(),
+                                         gord.get_multi_ptr<sycl::access::decorated::no>().get(), gmask.get_multi_ptr<sycl::access::decorated::no>().get(), ES);
+                    });
+                });
+                topk_grouped_ = true;
+            }
+            if (!tone && !fused_route && !route_deferred_ && nr_in_ < 0) q_.submit([&](sycl::handler& cgh) {
                 sycl::local_accessor<float, 1> key(sycl::range<1>(128), cgh), score(sycl::range<1>(128), cgh);
                 sycl::local_accessor<int, 1> byrank(sycl::range<1>(16), cgh);
                 sycl::local_accessor<float, 1> total(sycl::range<1>(1), cgh);
@@ -4988,13 +5119,66 @@ void Engine::run(int M) {
                 static const bool tgrp_on = !(std::getenv("INK_TOPK_GRP") && std::atoi(std::getenv("INK_TOPK_GRP")) == 0);
                 static const bool old_group0 = std::getenv("INK_OLD_GROUP") != nullptr;
                 const bool tgrp = tgrp_on && !old_group0 && M >= 2 && M <= vmax && En == 128 && M * TK <= 512 && grpcnt_;
+                const int ES16 = sm_entry_slots(M);
                 topk_grouped_ = tgrp;
                 int* gi = g_info_;
                 int* gcnt = grpcnt_;
                 sycl::local_accessor<int, 1> gstart(sycl::range<1>(128), cgh), gord(sycl::range<1>(128), cgh), gsl(sycl::range<1>(512), cgh), glast(sycl::range<1>(1), cgh);
-                cgh.parallel_for<InkTopk>(sycl::nd_range<1>(size_t(M) * 128, 128), [=](sycl::nd_item<1> it) {
-                    const int m = int(it.get_group(0)), e = int(it.get_local_id(0));
+                sycl::local_accessor<uint32_t, 1> gmask(sycl::range<1>(256), cgh);
+                // INK_OLD_TOPK=1: a work-group a row (rank by count over 128 keys); default for 128 experts: a sub-group a row,
+                // top-k by k rounds of (largest key, lowest index) over the sub-group -- the same choices, order and sums
+                static const bool sgk = !std::getenv("INK_OLD_TOPK");
+                const bool sgrow = sgk && En == 128 && TK <= 8;
+                const size_t nwg = sgrow ? (size_t(M) + 7) / 8 : size_t(M);
+                cgh.parallel_for<InkTopk>(sycl::nd_range<1>(nwg * 128, 128), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
                     auto g = it.get_group();
+                    if (sgrow) {
+                        auto sg = it.get_sub_group();
+                        const int lane = int(sg.get_local_linear_id());
+                        const int m = int(it.get_group(0)) * 8 + int(sg.get_group_linear_id());
+                        if (m < M) {
+                            float sc[8], ky[8];
+                            bool tk[8];
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) {
+                                const int ex = lane + 16 * j;
+                                sc[j] = sigm(lg[size_t(m) * En + ex]);
+                                ky[j] = sc[j] + bias[ex];
+                                tk[j] = false;
+                            }
+                            int idr[8];
+                            float sr[8];
+                            for (int r = 0; r < TK; ++r) {
+                                float bk = -INFINITY;
+                                int bi = 1 << 30;
+#pragma unroll
+                                for (int j = 0; j < 8; ++j) {
+                                    const int ex = lane + 16 * j;
+                                    if (!tk[j] && (ky[j] > bk || (ky[j] == bk && ex < bi))) { bk = ky[j]; bi = ex; }
+                                }
+                                const float gk = sycl::reduce_over_group(sg, bk, sycl::maximum<float>());
+                                const int gidx = sycl::reduce_over_group(sg, bk == gk ? bi : (1 << 30), sycl::minimum<int>());
+                                float mine = 0.f;
+#pragma unroll
+                                for (int j = 0; j < 8; ++j)
+                                    if (lane + 16 * j == gidx) { tk[j] = true; mine = sc[j]; }
+                                idr[r] = gidx;
+                                sr[r] = sycl::reduce_over_group(sg, mine, sycl::plus<float>());
+                            }
+                            float tot = 0.f;
+                            for (int r = 0; r < TK; ++r) tot += sr[r];
+                            if (lane < TK) {
+                                float myv = 0.f;
+                                int myi = 0;
+                                for (int r = 0; r < TK; ++r) if (r == lane) { myi = idr[r]; myv = sr[r]; }
+                                int at = 0;
+                                for (int r = 0; r < TK; ++r) at += idr[r] < myi ? 1 : 0;
+                                sel[size_t(m) * TK + at] = myi;
+                                wts[size_t(m) * TK + at] = rscale * (myv / (tot + 1e-20f));
+                            }
+                        }
+                    } else {
+                    const int m = int(it.get_group(0)), e = int(it.get_local_id(0));
                     if (e < En) { const float sc = sigm(lg[size_t(m) * En + e]); score[e] = sc; key[e] = sc + bias[e]; }
                     sycl::group_barrier(g);
                     int rank = 1 << 30;
@@ -5012,14 +5196,16 @@ void Engine::run(int M) {
                         sel[size_t(m) * TK + at] = e;
                         wts[size_t(m) * TK + at] = rscale * (score[e] / (total[0] + 1e-20f));
                     }
+                    }
                     if (!tgrp) return;
                     sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
                     sycl::group_barrier(g);
-                    if (e == 0) {
+                    if (it.get_local_id(0) == 0) {
                         sycl::atomic_ref<int, sycl::memory_order::acq_rel, sycl::memory_scope::device, sycl::access::address_space::global_space> c(*gcnt);
+                        const int nwgs = int(it.get_group_range(0));
                         const int done = c.fetch_add(1) + 1;
-                        glast[0] = done == M ? 1 : 0;
-                        if (done == M) c.store(0);
+                        glast[0] = done == nwgs ? 1 : 0;
+                        if (done == nwgs) c.store(0);
                     }
                     sycl::group_barrier(g);
                     if (!glast[0]) return;
@@ -5028,7 +5214,7 @@ void Engine::run(int M) {
                     ink_group_tables(it, sel, gi, M * TK, TK, En,
                                      gsl.get_multi_ptr<sycl::access::decorated::no>().get(),
                                      gstart.get_multi_ptr<sycl::access::decorated::no>().get(),
-                                     gord.get_multi_ptr<sycl::access::decorated::no>().get());
+                                     gord.get_multi_ptr<sycl::access::decorated::no>().get(), gmask.get_multi_ptr<sycl::access::decorated::no>().get(), ES16);
                 });
             });
         }
@@ -5513,6 +5699,9 @@ int serve_main(int argc, char** argv) {
     // INK_USERS=N (2..8): up to N requests decode together in one verify pass a step; INK_CTX is each user's context
     // (the memory plan counts N contexts; users 2..N are taken here, before the warm-up records graphs)
     const int users = std::getenv("INK_USERS") ? std::max(1, std::min(8, std::atoi(std::getenv("INK_USERS")))) : 1;
+    // INK_USER_ROWS (2..8, default 8): verify rows a user when several step together (the drafts deeper than that are
+    // not verified: fewer experts read a step); one user alone keeps its 8
+    const int urows = std::getenv("INK_USER_ROWS") ? std::max(1, std::min(8, std::atoi(std::getenv("INK_USER_ROWS")))) : 8;
     plan_memory(eng, cards, devs, ctx_max, ctx, users);   // sets ctx; loads the experts and the context buffers
     if (users > 1) on_ranks([&](int r) { eng[r]->add_users(users); });
     if (cards > 1) for (int r = 0; r < 2; ++r) eng[r]->use_graph = false;
@@ -5913,7 +6102,7 @@ int serve_main(int argc, char** argv) {
             std::vector<Engine::Samp> sps;
             std::vector<std::mt19937_64*> rgs;
             for (int u : plan.us) { sps.push_back(mu[size_t(u)].sp); rgs.push_back(&mu[size_t(u)].rng); }
-            return E.mtp_step_multi(plan.us, plan.ts, 8, &sps, &rgs);
+            return E.mtp_step_multi(plan.us, plan.ts, plan.us.size() > 1 ? urows : 8, &sps, &rgs);
         }
         if (plan.kind == 3) {
             MUser& U = mu[size_t(plan.u)];
@@ -5948,7 +6137,7 @@ int serve_main(int argc, char** argv) {
             for (int k = 2; k <= users; ++k) {
                 std::vector<int> us, ts;
                 for (int u = 0; u < k; ++u) { E.use_user(u); E.reset(); us.push_back(u); ts.push_back(E.prefill(p)); g_tp_progress = now_ms(); }
-                E.mtp_step_multi(us, ts, 8);
+                E.mtp_step_multi(us, ts, urows);
                 g_tp_progress = now_ms();
             }
             for (int u = users - 1; u >= 0; --u) { E.use_user(u); E.reset(); }

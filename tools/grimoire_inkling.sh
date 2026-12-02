@@ -101,8 +101,9 @@ for S in ${SOCKS//,/ }; do
   [ -s "$S.ctx" ] && c=$(cat "$S.ctx")
   if [ -z "$CTX" ] || [ "$c" -lt "$CTX" ]; then CTX=$c; fi
 done
-MUX=""   # INK_USERS > 1: one engine serves up to that many requests at once (the front end sends them all on one connection)
-if [ "${INK_USERS:-1}" -gt 1 ] && [ "${INK_REPLICA:-0}" != 1 ]; then MUX=--mux; fi
+MUX=""   # INK_USERS > 1: each engine serves up to that many requests at once (the front end sends them all on one connection;
+         # with INK_REPLICA a request goes to the engine with the fewest)
+if [ "${INK_USERS:-1}" -gt 1 ]; then MUX="--mux --mux-users ${INK_USERS}"; fi
 python3 -u "$D/inkling2_server.py" --model-dir "$MODEL" --sock "$SOCKS" --ctx "$CTX" --port "$PORT" --host "$HOST" --name "$NAME" $MUX &
 FPID=$!
 wait -n $EPIDS "$FPID"
