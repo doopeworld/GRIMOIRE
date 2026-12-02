@@ -62,7 +62,7 @@ void Engine::gemvm(const uint16_t* W, int rows, int K, const float* x, size_t ld
 // weights read once for all its rows (same per-weight arithmetic as experts_decode).
 void Engine::experts_small(const Layer& Ly, int M) {
     const int h = h_, I = c_.inter, TK = c_.top_k, E = c_.experts, e0 = e0_, en = en_;
-    const bool tp = world_ > 1;
+    const bool tp = world_ > 1 || ep_moe_;   // partial sums (unrounded): the peer's half is added later
     const float gcap = c_.gate_cap, ucap = c_.up_cap;
     const int* sel = sel_;
     int* gi = g_info_;  // [0] nd, [1..128] eid, [129..257] start, [258..385] prow, [386..513] ppos
@@ -182,7 +182,8 @@ void Engine::experts_small(const Layer& Ly, int M) {
                                    (std::getenv("INK_SM_ILV") ? 32 : 0) | (std::getenv("INK_SM_PF2") ? 64 : 0);
         // INK_EXP_PARITY=1 (test): two cards split the experts by expert id (a row's expert sums then do not depend on
         // the other rows in the pass); default: alternate entries of the step's used-expert list (balanced)
-        static const int epar = std::getenv("INK_EXP_PARITY") && std::atoi(std::getenv("INK_EXP_PARITY")) == 1 ? 128 : 0;
+        static const int epar0 = std::getenv("INK_EXP_PARITY") && std::atoi(std::getenv("INK_EXP_PARITY")) == 1 ? 128 : 0;
+        const int epar = ep_moe_ ? 128 : epar0;   // EP pair: experts split by id parity
         const int sm_alu = sm_alu0 | (xperm ? 4 : 0) | (sm_perm && Ly.fdn == PackedFormat::NVFP4 ? 8 : 0) | epar;
         const int sm_alu_dn = sm_alu0 | (sm_perm && Ly.fdn == PackedFormat::NVFP4 ? 4 : 0) | epar;
         static const bool sm_stat = std::getenv("INK_SM_STAT") != nullptr;   // debug: distinct experts per verify visit
@@ -371,7 +372,7 @@ void Engine::experts_small(const Layer& Ly, int M) {
     }
     {   // YB[m] = bf(sum_s w_s d_s) in slot (= ascending expert) order
         static const bool epc_env = std::getenv("INK_EXP_PARITY") && std::atoi(std::getenv("INK_EXP_PARITY")) == 1;
-        const bool epc = epc_env;
+        const bool epc = epc_env || ep_moe_;
         const float* w = wts_;
         float* yb = row(YB);
         const int own = own_;
@@ -1351,12 +1352,18 @@ std::vector<std::vector<int>> Engine::mtp_step_multi(const std::vector<int>& us,
         row += M;
     }
     const int R = row;
+    if (ep_) {   // EP pair: rows out / in; both cards' rows in one exchange pass when they fit (else each card alone)
+        const int Rp = ep_handshake(R);
+        ep_step_ = R + Rp <= int(kMaxRows);
+        ep_mp_ = Rp;
+    }
     mark(0);
     set_blocks(bl);
     last_rows_ = R;
     verify_ = all_logits_ = true;
     run_seg(R);
     verify_ = all_logits_ = false;
+    ep_step_ = false;
     int nx[kMaxRows];
     final_tokens(R, nx);
     bool any_s = false;

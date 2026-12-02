@@ -60,7 +60,7 @@ template <int> class InkMixNormPT; template <int> class InkMixT; template <int> 
 template <int M> class InkGemvM;
 template <int M> class InkGemvT;
 template <int M> class InkGemvTM;
-class InkAgAsm; class InkAgTo16; class InkAgFrom16; class InkCombineR; class InkDAttS; class InkDAttM; class InkTopK1; class InkTopK2; class InkDXB; class InkNormRoute; class InkCopyOut; class InkResidV; class InkMlpConvV; class InkSplitP; class InkAddRoundS; class InkFoldQ; class InkFinB; class InkPosV2; class InkRouteGrp; class InkArgC1; class InkArgC2; class InkGroupP; class InkGateBlend2; class InkRowQ; class InkGatherS; class InkGroup; class InkGuS; class InkDownS; class InkCombS; class InkCommit; class InkCommitU; class InkTopkG; class InkDenseXb; class InkF2CatM; class InkF2HNM; class InkF2KVM; class InkF2EdgeM; class InkCopy; class InkMixNorm; class InkKVCtx;
+class InkAgAsm; class InkAgTo16; class InkAgFrom16; class InkCombineR; class InkDAttS; class InkDAttM; class InkTopK1; class InkTopK2; class InkDXB; class InkNormRoute; class InkCopyOut; class InkResidV; class InkMlpConvV; class InkSplitP; class InkAddRoundS; class InkFoldQ; class InkFinB; class InkPosV2; class InkRouteGrp; class InkArgC1; class InkArgC2; class InkGroupP; class InkGateBlend2; class InkRowQ; class InkGatherS; class InkGroup; class InkGuS; class InkDownS; class InkCombS; class InkCommit; class InkCommitU; class InkTopkG; class InkDenseXb; class InkEpEpoch; class InkEpEpochA; class InkEpPack; class InkEpUnpack; class InkF2CatM; class InkF2HNM; class InkF2KVM; class InkF2EdgeM; class InkCopy; class InkMixNorm; class InkKVCtx;
 class InkKvWiden; class InkRoutePlan; class InkGatherD; class InkActPD; class InkDEmbed; class InkDNorm; class InkAddRes; class InkQKRope; class InkDAtt; class InkSilu; class InkRnnIn; class InkRnn; class InkFold; class InkArgM1; class InkArgMV; class InkHistV; class InkPosV;
 
 struct InkAttnArgs {
@@ -391,6 +391,8 @@ struct TPX {
     float cv[2][64 * 32] = {};   // sampling: each card's top-32 (value, global id) per verify row (64: several users)
     int ci[2][64 * 32] = {};
     int counter[2] = {0, 0};
+    int epR[2] = {0, 0};   // EP pair: each card's verify rows this step (the handshake before the pass)
+    float* epin[2][4] = {};   // EP pair: card r's IN slots (pinned in r's context), 64 x (h + 64) floats each
 };
 
 enum Row { HID, RES, X0, X1, X2, XM, N0, N1, N2, NM, M0, M1, M2, M3, PRE, PREV, G0, G1, G2, GM, Z, YB, TAP0, TAP1, TAP2, TAP3, BANK0, NROWS = BANK0 + kMaxBankRows };
@@ -843,6 +845,22 @@ private:
     double dconf_[7] = {};                             // the last walk's running confidence after each draft
     int ucut_[8] = {};
     uint16_t* dxb_ = nullptr; size_t dxbn_ = 0;   // dense(): bf16 rows of 9..31-row GEMM inputs
+    // ---- EP pair (INK_EP): two one-card engines (every weight on each card) in one process, each verifying its own
+    // users with every head; at each visit's MoE the cards swap their rows' MoE inputs (+ choices), each runs the
+    // experts of one expert-id parity for both cards' rows, and they swap the partial sums back (row = bf(p0 + p1), the
+    // two-card arithmetic).  Pinned host slots + device-side waits (no host in the step).  A card without rows this step
+    // runs the expert half for the other card's rows (ep_assist).
+    bool ep_ = false, ep_step_ = false, ep_moe_ = false;
+    int ep_mp_ = 0, ep_j_ = 0;
+    float* epk_ = nullptr;   // this card's packed rows: [64][h + 64] (MoE input, 8 choices, 8 weights)
+public:
+    void ep_attach(int rank, TPX* x);
+    int ep_handshake(int R);         // both cards: this step's rows out, the peer's rows back
+    void ep_assist(int Mp);          // a card without rows: its expert half for the peer's Mp rows, every visit
+    void ep_idle() { const int Rp = ep_handshake(0); if (Rp > 0 && Rp <= int(kMaxRows)) ep_assist(Rp); }   // a step without users
+    bool ep() const { return ep_; }
+private:
+    void experts_ep(const Layer& Ly, int M);
     // INK_SMALL_PROMPT_MOE=1 (opt-in): prompt chunks of 9..64 rows through the small-row expert kernels (experts_small,
     // the verify arithmetic) and the unfused glue (its fp32 MoE input).  MEASURED 12-02 one B70: a 27-token pass 89 ->
     // 70 ms; the short prompts' greedy texts change (prompt rows in the decode arithmetic), so not default
@@ -3574,12 +3592,119 @@ int Engine::final_token(int m) {
     return (v1 > v0 || (v1 == v0 && i1 < i0)) ? i1 : i0;
 }
 
+// ---- EP pair
+void Engine::ep_attach(int rank, TPX* x) {
+    if (world_ != 1) throw std::runtime_error("ep_attach: one-card engines");
+    ep_ = true; rank_ = rank; tpx_ = x;
+    const size_t RSX = size_t(h_) + 64;
+    for (int k = 0; k < 4; ++k) {
+        x->epin[rank][k] = sycl::malloc_host<float>(size_t(64) * RSX, q_.get_context());
+        if (!x->epin[rank][k]) throw std::runtime_error("EP: pinned slots");
+        std::memset(x->epin[rank][k], 0, size_t(64) * RSX * sizeof(float));
+    }
+    x->flg[rank] = sycl::malloc_host<uint32_t>(size_t(256) * 16, q_.get_context());
+    x->ferr[rank] = sycl::malloc_host<uint32_t>(16, q_.get_context());
+    if (!x->flg[rank] || !x->ferr[rank]) throw std::runtime_error("EP: pinned flags");
+    std::memset(x->flg[rank], 0, size_t(256) * 16 * sizeof(uint32_t));
+    std::memset(x->ferr[rank], 0, 16 * sizeof(uint32_t));
+    if (!epoch_d_) epoch_d_ = dev_.zeros<uint32_t>(16);
+    epk_ = dev_.zeros<float>(size_t(64) * RSX);
+    q_.wait();
+}
+
+int Engine::ep_handshake(int R) {
+    TPX& x = *tpx_;
+    if (x.ferr[rank_][0]) {
+        std::printf("WARNING: EP exchange wait TIMED OUT on card %d (flag %u, wanted %u): output is not valid\n", rank_, x.ferr[rank_][1], x.ferr[rank_][2]);
+        std::fflush(stdout);
+    }
+    x.epR[rank_] = R;
+    x.sbar.arrive_and_wait();
+    const int Rp = x.epR[1 - rank_];
+    x.sbar.arrive_and_wait();
+    return Rp;
+}
+
+// One visit's MoE, both cards' rows: [this card's M | the peer's Mp] (each card its own rows first: a row's sums do not
+// depend on its place -- per-row expert arithmetic, slots summed by ascending expert id, experts split by id parity)
+void Engine::experts_ep(const Layer& Ly, int M) {
+    TPX& x = *tpx_;
+    const int me = rank_, peer = 1 - rank_, h = h_, TK = c_.top_k;
+    const int Mp = ep_mp_, Mg = M + Mp;
+    if (Mg > int(kMaxRows) || TK != 8) throw std::runtime_error("EP: more than 64 rows or top-k != 8");
+    const int RSX = h + 64;
+    // 1. dispatch: this card's rows (fp32 MoE input, choices, weights) into the peer's slot, then the epoch into its flag
+    {
+        const int k = ep_j_ & 3;
+        float* pk = epk_;
+        const float* nm = row(NM);
+        const int* sel = sel_;
+        const float* wts = wts_;
+        if (M > 0)
+            q_.parallel_for<InkEpPack>(sycl::range<1>(size_t(M) * RSX), [=](sycl::id<1> id) {
+                const size_t m = id[0] / RSX, c = id[0] % RSX;
+                float v = 0.f;
+                if (c < size_t(h)) v = nm[m * h + c];
+                else if (c < size_t(h) + 8) v = sycl::bit_cast<float>(sel[m * 8 + (c - h)]);
+                else if (c < size_t(h) + 16) v = wts[m * 8 + (c - h - 8)];
+                pk[id[0]] = v;
+            });
+        ink_seg_send(q_, epk_, x.epin[peer][k], M * RSX, epoch_d_, x.flg[peer] + size_t(ep_j_) * 16);
+        ink_seg_wait(q_, x.flg[me] + size_t(ep_j_) * 16, epoch_d_, x.ferr[me]);
+        // the peer's rows after this card's: MoE input rows M.., choices, weights
+        const float* in = x.epin[me][k];
+        float* nmw = row(NM);
+        int* selw = sel_;
+        float* wtsw = wts_;
+        if (Mp > 0)
+            q_.parallel_for<InkEpUnpack>(sycl::range<1>(size_t(Mp) * (h + 16)), [=](sycl::id<1> id) {
+                const size_t r = id[0] / (h + 16), c = id[0] % (h + 16);
+                const float v = in[r * RSX + c];
+                if (c < size_t(h)) nmw[(size_t(M) + r) * h + c] = v;
+                else if (c < size_t(h) + 8) selw[(size_t(M) + r) * 8 + (c - h)] = sycl::bit_cast<int>(v);
+                else wtsw[(size_t(M) + r) * 8 + (c - h - 8)] = v;
+            });
+        ++ep_j_;
+    }
+    // 2. this card's expert half (id parity = rank) for all Mg rows: unrounded partial sums in YB rows 0..Mg
+    if (Mg > 0) {
+        topk_grouped_ = false;   // the tables over Mg rows (InkGroupP)
+        const int own0 = own_;
+        own_ = me;
+        ep_moe_ = true;
+        experts_small(Ly, Mg);
+        ep_moe_ = false;
+        own_ = own0;
+    }
+    // 3. combine: the peer's rows' partials to the peer; this card's from the peer (added by the next kernel)
+    {
+        const int k = ep_j_ & 3;
+        ink_seg_send(q_, row(YB) + size_t(M) * h, x.epin[peer][k], Mp * h, epoch_d_, x.flg[peer] + size_t(ep_j_) * 16);
+        ink_seg_wait(q_, x.flg[me] + size_t(ep_j_) * 16, epoch_d_, x.ferr[me]);
+        peer_in_ = M > 0 ? x.epin[me][k] : nullptr;
+        ++ep_j_;
+    }
+}
+
+void Engine::ep_assist(int Mp) {
+    if (Mp <= 0) return;
+    uint32_t* ep = epoch_d_;
+    q_.single_task<InkEpEpochA>([=]() { ep[0] += 1u; });
+    ep_j_ = 0;
+    ep_mp_ = Mp;
+    for (int vi = 0; vi < n_visits(); ++vi) {
+        experts_ep(L_[visits_[size_t(vi)].physical], 0);
+        peer_in_ = nullptr;
+    }
+    ep_mp_ = 0;
+}
+
 void Engine::run_seg(int M) {
     if (world_ == 1) {
         // one card: a verify pass of M rows recorded once as one graph and replayed (every per-user value is read on
         // the device: blk_ / seqtab_ / pos_d_), so ~1,300 launches a step do not wait on the host.  INK_GRAPH1=0: off
         static const bool g1 = !(std::getenv("INK_GRAPH1") && std::atoi(std::getenv("INK_GRAPH1")) == 0);
-        if (!g1 || !seg_on_ || !use_graph || !verify_ || M < 2 || M > int(kMaxRows)) { run(M); return; }
+        if (!g1 || !seg_on_ || !use_graph || !verify_ || ep_step_ || M < 2 || M > int(kMaxRows)) { run(M); return; }
         SegStep& S = seg_[M];
         if (S.g.empty()) {
             q_.wait();
@@ -3767,6 +3892,11 @@ void Engine::run(int M) {
         sect_t = now;
     };
     mark(7);
+    if (ep_step_ && verify_) {   // EP pass: a new step epoch, exchange flags from 0
+        uint32_t* ep = epoch_d_;
+        q_.single_task<InkEpEpoch>([=]() { ep[0] += 1u; });
+        ep_j_ = 0;
+    }
     for (const auto& v : visits_) {
         ++vi;
         if (vi < vbeg_ || (vend_ >= 0 && vi >= vend_)) continue;
@@ -5257,6 +5387,7 @@ void Engine::run(int M) {
         static const int ag_moe_min = std::getenv("INK_AG_MOE_MIN") ? std::atoi(std::getenv("INK_AG_MOE_MIN")) : 384;
         const bool ag_moe = W > 1 && M > 8 && M >= ag_moe_min && tp_ag_ && rep_;
         if (M == 1) experts_decode(Ly);
+        else if (ep_step_ && verify_) experts_ep(Ly, M);   // EP pair: both cards' rows, this card's expert half
         else if (M <= vmax || (small_prompt_moe() && M <= 64)) experts_small(Ly, M);   // verify rows of several users: up to 64; short prompts
         else {
             if (ag_moe) { xrow_ = true; xr0_ = rank_ == 0 ? 0 : M / 2; xr1_ = rank_ == 0 ? M / 2 : M; }
@@ -5684,6 +5815,258 @@ static void plan_memory(std::unique_ptr<Engine>* eng, int cards, const std::vect
     for (int r = 0; r < cards; ++r) eng[r]->print_loaded();
 }
 
+// ---- serve, EP pair (INK_EP=1 with two cards): one one-card engine a card (every weight on each card), the users
+// spread over the cards (a new request goes to the card with fewer); a step = each card verifies its users while the
+// experts of both cards' rows are split between the cards (Engine::experts_ep).  A card without users that step runs
+// its expert half for the other's rows.  INK_USERS = users in all (up to 8 a card).
+static int serve_ep(const std::string& model, const std::string& sock, bool ctx_max, int ctx, int chunk, const std::vector<sycl::device>& devs) {
+    std::vector<sycl::queue> qs;
+    std::vector<sycl::context> cx;
+    for (int r = 0; r < 2; ++r) cx.emplace_back(devs[size_t(r)]);
+    for (int r = 0; r < 2; ++r) qs.emplace_back(cx[size_t(r)], devs[size_t(r)], sycl::property_list{sycl::property::queue::in_order()});
+    TPX tpx;
+    std::unique_ptr<Engine> eng[2];
+    auto on_ranks = [&](const std::function<void(int)>& f) {
+        std::exception_ptr ep;
+        std::thread t1([&] { try { f(1); } catch (...) { ep = std::current_exception(); } });
+        f(0);
+        t1.join();
+        if (ep) std::rethrow_exception(ep);
+    };
+    const int users = std::getenv("INK_USERS") ? std::max(2, std::min(16, std::atoi(std::getenv("INK_USERS")))) : 8;
+    const int upc = std::max(1, std::min(8, (users + 1) / 2));   // users a card
+    const int urows = std::getenv("INK_USER_ROWS") ? std::max(1, std::min(8, std::atoi(std::getenv("INK_USER_ROWS")))) : 8;
+    on_ranks([&](int r) { eng[r] = std::make_unique<Engine>(qs[size_t(r)], model, ctx, chunk, 0, 1, nullptr, true); eng[r]->load_drafter(model); });
+    int ctxr[2] = {ctx, ctx};
+    for (int r = 0; r < 2; ++r) {
+        std::vector<sycl::device> d1{devs[size_t(r)]};
+        plan_memory(&eng[r], 1, d1, ctx_max, ctxr[r], upc);
+    }
+    ctx = std::min(ctxr[0], ctxr[1]);
+    on_ranks([&](int r) { eng[r]->add_users(upc); });
+    // warm-up, each card alone (before the pair is attached): the one-card graphs, the rows buckets
+    on_ranks([&](int r) {
+        Engine& E = *eng[r];
+        std::vector<int> p;
+        for (int i = 0; i < 64; ++i) p.push_back(1000 + (i * 7919) % 50000);
+        for (int k = 1; k <= upc; ++k) {
+            std::vector<int> us, ts;
+            for (int u = 0; u < k; ++u) { E.use_user(u); E.reset(); us.push_back(u); ts.push_back(E.prefill(p)); g_tp_progress = now_ms(); }
+            for (int st = 0; st < 3; ++st) {
+                const auto o = E.mtp_step_multi(us, ts, k > 1 ? urows : 8);
+                for (size_t i = 0; i < us.size(); ++i) ts[i] = o[i].back();
+                g_tp_progress = now_ms();
+            }
+        }
+        for (int u = upc - 1; u >= 0; --u) { E.use_user(u); E.reset(); }
+        E.sync_all();
+    });
+    on_ranks([&](int r) { eng[r]->ep_attach(r, &tpx); });
+    {
+        std::ofstream f(sock + ".ctx");
+        f << ctx << "\n";
+    }
+    const int ls = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (ls < 0) throw std::runtime_error("socket");
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    if (sock.size() >= sizeof(a.sun_path)) throw std::runtime_error("socket path too long");
+    std::strcpy(a.sun_path, sock.c_str());
+    ::unlink(sock.c_str());
+    if (::bind(ls, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 || ::listen(ls, 4) != 0) throw std::runtime_error("bind/listen");
+    ::chmod(sock.c_str(), 0666);
+    std::printf("READY serve %s ctx %d chunk %d cards 2 users %d (EP pair: %d a card)\n", sock.c_str(), ctx, chunk, 2 * upc, upc);
+    std::fflush(stdout);
+    struct EUser {
+        bool on = false, sampled = false;
+        ServeReq R;
+        int card = -1, lu = -1, t = 0, ngen = 0, steps = 0;
+        Engine::Samp sp{};
+        std::mt19937_64 rng;
+        double pms = 0;
+        std::chrono::steady_clock::time_point t1;
+    };
+    std::vector<EUser> mu(static_cast<size_t>(2 * upc));
+    struct EPl { int kind = 0; int u = -1; std::vector<int> cu[2]; std::vector<std::vector<int>> out[2]; };   // 0 quit, 1 admit u, 2 step
+    EPl plan;
+    std::barrier<> go(2);
+    int cur_fd = -1;
+    auto exec = [&](int r) {
+        Engine& E = *eng[r];
+        if (plan.kind == 1) {
+            EUser& U = mu[size_t(plan.u)];
+            if (U.card != r) return;
+            E.use_user(U.lu);
+            const auto t0 = std::chrono::steady_clock::now();
+            E.reset();
+            int t = E.prefill(U.R.ids);
+            if (U.sampled) t = E.sample_last(U.sp, U.rng);
+            U.t = t;
+            write_all(cur_fd, "TOK " + U.R.id + " 1 " + std::to_string(t) + "\n");
+            U.pms = ms_since(t0);
+            U.t1 = std::chrono::steady_clock::now();
+            U.ngen = 1;
+            g_tp_progress = now_ms();
+            return;
+        }
+        if (plan.kind == 2) {
+            std::vector<int> us, ts;
+            std::vector<Engine::Samp> sps;
+            std::vector<std::mt19937_64*> rgs;
+            for (int u : plan.cu[r]) { EUser& U = mu[size_t(u)]; us.push_back(U.lu); ts.push_back(U.t); sps.push_back(U.sp); rgs.push_back(&U.rng); }
+            if (us.empty()) { E.ep_idle(); plan.out[r].clear(); }
+            else plan.out[r] = E.mtp_step_multi(us, ts, us.size() > 1 ? urows : 8, &sps, &rgs);
+            g_tp_progress = now_ms();
+        }
+    };
+    std::thread rank1([&] {
+        try {
+            for (;;) {
+                go.arrive_and_wait();
+                if (plan.kind == 0) break;
+                exec(1);
+                go.arrive_and_wait();
+            }
+        } catch (const std::exception& e) { std::printf("card 1: %s\n", e.what()); std::fflush(stdout); std::_Exit(4); }
+    });
+    auto run_plan = [&] {
+        go.arrive_and_wait();
+        exec(0);
+        go.arrive_and_wait();
+        g_tp_progress = now_ms();
+    };
+    auto finish = [&](EUser& U, const char* reason, int fd) {
+        char b[256];
+        std::snprintf(b, sizeof(b), " %s %zu %d %.1f %.1f %d\n", reason, U.R.ids.size(), U.ngen, U.pms, ms_since(U.t1), U.steps);
+        write_all(fd, "END " + U.R.id + b);
+        U.on = false;
+    };
+    auto take = [&](EUser& U, const std::vector<int>& got, int fd) {
+        ++U.steps;
+        std::string m;
+        int n = 0;
+        bool stop = false;
+        for (int v : got) {
+            if (U.ngen >= U.R.max_new) break;
+            m += " " + std::to_string(v); ++n; ++U.ngen;
+            if (is_stop_tok(v)) { stop = true; break; }
+        }
+        if (n) write_all(fd, "TOK " + U.R.id + " " + std::to_string(n) + m + "\n");
+        if (!got.empty()) U.t = got.back();
+        if (stop) finish(U, "stop", fd);
+        else if (U.ngen >= U.R.max_new) finish(U, "length", fd);
+    };
+    bool quit = false;
+    while (!quit) {
+        if (g_term) break;
+        const int fd = ::accept(ls, nullptr, nullptr);
+        if (fd < 0) continue;
+        cur_fd = fd;
+        std::mutex qm;
+        std::deque<ServeReq> pend;
+        std::atomic<bool> closed{false}, want_quit{false};
+        std::thread rd([&] {
+            std::string buf;
+            char tmp[65536];
+            for (;;) {
+                size_t nl;
+                while ((nl = buf.find('\n')) == std::string::npos) {
+                    const ssize_t n = ::read(fd, tmp, sizeof(tmp));
+                    if (n <= 0) { closed = true; return; }
+                    buf.append(tmp, size_t(n));
+                }
+                const std::string line = buf.substr(0, nl);
+                buf.erase(0, nl + 1);
+                std::istringstream ss(line);
+                std::string cmd;
+                ss >> cmd;
+                if (cmd == "QUIT") { want_quit = true; closed = true; return; }
+                if (cmd != "GEN") continue;
+                ServeReq R;
+                int n = 0;
+                ss >> R.id >> R.max_new >> R.temp >> R.top_p >> R.top_k >> R.seed >> n;
+                R.ids.resize(size_t(std::max(0, n)));
+                for (int i = 0; i < n; ++i) ss >> R.ids[size_t(i)];
+                bool bad = !ss || n <= 0;
+                for (int v : R.ids) if (v < 0 || v >= eng[0]->config().vocab) bad = true;
+                if (bad) { write_all(fd, "ERR " + R.id + " bad request\n"); continue; }
+                if (n + 8 + 1 > ctx) {
+                    write_all(fd, "ERR " + R.id + " This model's maximum context length is " + std::to_string(ctx) + " tokens; the prompt has " + std::to_string(n) + "\n");
+                    continue;
+                }
+                R.max_new = std::max(1, std::min(R.max_new, ctx - n - 8));
+                std::lock_guard<std::mutex> lk(qm);
+                pend.push_back(std::move(R));
+            }
+        });
+        for (;;) {
+            if (g_term) { quit = true; break; }
+            if (closed) break;
+            int live[2] = {0, 0}, fu = -1;
+            bool anyon = false;
+            for (int u = 0; u < 2 * upc; ++u) {
+                if (mu[size_t(u)].on) { ++live[mu[size_t(u)].card]; anyon = true; }
+                else if (fu < 0) fu = u;
+            }
+            ServeReq R;
+            bool got_req = false;
+            if (fu >= 0) {
+                std::lock_guard<std::mutex> lk(qm);
+                if (!pend.empty()) { R = std::move(pend.front()); pend.pop_front(); got_req = true; }
+            }
+            if (got_req) {   // the card with fewer users, the first free slot there
+                const int c = live[1] < live[0] ? 1 : 0;
+                bool used[8] = {};
+                for (auto& U : mu) if (U.on && U.card == c) used[U.lu] = true;
+                int lu = 0;
+                while (lu < upc && used[lu]) ++lu;
+                if (lu >= upc) { std::lock_guard<std::mutex> lk(qm); pend.push_front(std::move(R)); continue; }
+                EUser& U = mu[size_t(fu)];
+                U = EUser{};
+                U.on = true; U.R = R; U.card = c; U.lu = lu; U.sampled = R.temp > 0.f;
+                U.sp = Engine::Samp{R.temp, R.top_p, R.top_k};
+                U.rng.seed(R.seed);
+                g_serve_busy = true;
+                plan.kind = 1; plan.u = fu;
+                run_plan();
+                if (is_stop_tok(U.t)) finish(U, "stop", fd);
+                else if (U.ngen >= U.R.max_new) finish(U, "length", fd);
+                continue;
+            }
+            if (!anyon) {
+                g_serve_busy = false;
+                std::this_thread::sleep_for(std::chrono::microseconds(500));
+                continue;
+            }
+            plan.kind = 2;
+            plan.cu[0].clear(); plan.cu[1].clear();
+            for (int u = 0; u < 2 * upc; ++u) {
+                EUser& U = mu[size_t(u)];
+                if (!U.on) continue;
+                if (eng[U.card]->user_pos(U.lu) + 8 > eng[U.card]->limit()) { finish(U, "length", fd); continue; }
+                plan.cu[U.card].push_back(u);
+            }
+            if (plan.cu[0].empty() && plan.cu[1].empty()) continue;
+            run_plan();
+            for (int c = 0; c < 2; ++c)
+                for (size_t i = 0; i < plan.cu[c].size(); ++i) take(mu[size_t(plan.cu[c][i])], plan.out[c][i], fd);
+        }
+        ::shutdown(fd, SHUT_RDWR);
+        rd.join();
+        ::close(fd);
+        cur_fd = -1;
+        for (auto& U : mu) U.on = false;
+        if (want_quit) quit = true;
+    }
+    plan.kind = 0;
+    go.arrive_and_wait();
+    rank1.join();
+    ::close(ls);
+    ::unlink(sock.c_str());
+    std::printf("serve: quit\n");
+    return 0;
+}
+
 int serve_main(int argc, char** argv) {
     if (argc < 5) { std::fprintf(stderr, "usage: inkling2_gpu MODEL serve SOCKET CTX|max [CHUNK] [CARDS]\n"); return 2; }
     const std::string model = argv[1], sock = argv[3];
@@ -5704,6 +6087,7 @@ int serve_main(int argc, char** argv) {
     const auto devs = sycl::device::get_devices(sycl::info::device_type::gpu);
     if (int(devs.size()) != cards) throw std::runtime_error("serve: visible GPUs != CARDS");
     for (const auto& d : devs) std::printf("%s\n", d.get_info<sycl::info::device::name>().c_str());
+    if (cards == 2 && std::getenv("INK_EP") && std::atoi(std::getenv("INK_EP")) == 1) return serve_ep(model, sock, ctx_max, ctx, chunk, devs);
     // engines
     std::vector<sycl::queue> qs;
     std::vector<sycl::context> cx;
@@ -6420,7 +6804,7 @@ int main(int argc, char** argv) try {
     const auto ids = read_ids(argv[3]);
     const int ctx = std::atoi(argv[4]);
     const auto devs = sycl::device::get_devices(sycl::info::device_type::gpu);
-    if (devs.size() != 1 && mode != "tp" && mode != "tpmtp" && mode != "tpmulti" && mode != "pp") throw std::runtime_error("expected exactly one visible GPU (set ONEAPI_DEVICE_SELECTOR)");
+    if (devs.size() != 1 && mode != "tp" && mode != "tpmtp" && mode != "tpmulti" && mode != "pp" && mode != "epmulti") throw std::runtime_error("expected exactly one visible GPU (set ONEAPI_DEVICE_SELECTOR)");
     sycl::queue q(devs[0], sycl::property_list{sycl::property::queue::in_order()});
     std::printf("%s\n", devs[0].get_info<sycl::info::device::name>().c_str());
     if (mode == "check") {
@@ -6564,6 +6948,103 @@ int main(int argc, char** argv) try {
             if (same < n) ok = false;
         }
         std::printf(ok ? "MULTI_OK\n" : "MULTI_DIFFERENT\n");
+        return ok ? 0 : 2;
+    }
+    if (mode == "epmulti") {
+        // inkling2_gpu MODEL epmulti IDS CTX PP N [USERS]: the EP pair on two cards (every weight on each), USERS (4)
+        // users, user u on card u % 2; prompts as umulti; greedy DFlash2.  Each user alone (the other card running its
+        // expert half), then all users together -- the token sequences must match (expert-id parity split)
+        if (devs.size() < 2) throw std::runtime_error("epmulti: two GPUs");
+        const int pp = std::atoi(argv[5]);
+        const int n = argc > 6 ? std::atoi(argv[6]) : 128;
+        const int nus = argc > 7 ? std::atoi(argv[7]) : 4;
+        sycl::queue q1(devs[1], sycl::property_list{sycl::property::queue::in_order()});
+        TPX tpx;
+        std::unique_ptr<Engine> eng[2];
+        eng[0] = std::make_unique<Engine>(q, argv[1], ctx, 2048);
+        eng[1] = std::make_unique<Engine>(q1, argv[1], ctx, 2048);
+        for (int r = 0; r < 2; ++r) {
+            eng[r]->load_drafter(argv[1]);
+            const int nu_r = (nus + 1 - r) / 2;
+            eng[r]->add_users(std::max(1, nu_r));
+            eng[r]->ep_attach(r, &tpx);
+        }
+        std::vector<std::vector<int>> prm(static_cast<size_t>(nus));
+        for (int u = 0; u < nus; ++u) {
+            const int len = std::max(16, pp * (3 - (u % 3)) / 3);
+            prm[size_t(u)].assign(ids.begin(), ids.begin() + std::min<size_t>(ids.size(), size_t(len)));
+        }
+        struct EPlan { std::vector<int> us[2], ts[2]; bool quit = false; };
+        EPlan plan;
+        std::vector<std::vector<int>> outs[2];
+        std::barrier<> go(3);
+        auto worker = [&](int r) {
+            try {
+                for (;;) {
+                    go.arrive_and_wait();
+                    if (plan.quit) return;
+                    if (plan.us[r].empty()) { eng[r]->ep_idle(); outs[r].clear(); }
+                    else outs[r] = eng[r]->mtp_step_multi(plan.us[r], plan.ts[r], 8);
+                    go.arrive_and_wait();
+                }
+            } catch (const std::exception& e) { std::printf("card %d: %s\n", r, e.what()); std::fflush(stdout); std::_Exit(4); }
+        };
+        std::thread w0(worker, 0), w1(worker, 1);
+        auto run = [&](bool together) {
+            std::vector<std::vector<int>> got(static_cast<size_t>(nus));
+            for (int u = 0; u < nus; ++u) {
+                Engine& E = *eng[u % 2];
+                E.use_user(u / 2); E.reset();
+                got[size_t(u)] = {E.prefill(prm[size_t(u)])};
+            }
+            for (auto& e : eng) e->sync_all();
+            int steps = 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            auto step = [&](const std::vector<int>& users) {
+                for (int c = 0; c < 2; ++c) { plan.us[c].clear(); plan.ts[c].clear(); }
+                for (int u : users) { plan.us[u % 2].push_back(u / 2); plan.ts[u % 2].push_back(got[size_t(u)].back()); }
+                go.arrive_and_wait();   // the plan out
+                go.arrive_and_wait();   // both cards done
+                for (int c = 0; c < 2; ++c) {
+                    size_t i = 0;
+                    for (int u : users) if (u % 2 == c) { auto& o = outs[c][i++]; got[size_t(u)].insert(got[size_t(u)].end(), o.begin(), o.end()); }
+                }
+                ++steps;
+            };
+            if (together) {
+                for (;;) {
+                    std::vector<int> us;
+                    for (int u = 0; u < nus; ++u) if (int(got[size_t(u)].size()) < n) us.push_back(u);
+                    if (us.empty()) break;
+                    step(us);
+                }
+            } else {
+                for (int u = 0; u < nus; ++u)
+                    while (int(got[size_t(u)].size()) < n) step({u});
+            }
+            for (auto& e : eng) e->sync_all();
+            const double ms = ms_since(t0);
+            long toks = 0;
+            for (auto& g : got) { g.resize(size_t(n)); toks += long(g.size()) - 1; }
+            std::printf("%s: %d users, %d steps, %.1f ms -> %.1f tok/s in all\n", together ? "together" : "alone   ", nus, steps, ms, 1000.0 * double(toks) / ms);
+            std::fflush(stdout);
+            return got;
+        };
+        run(true);   // warm-up
+        const auto solo = run(false);
+        const auto tog = run(true);
+        plan.quit = true;
+        go.arrive_and_wait();
+        w0.join(); w1.join();
+        bool ok = true;
+        for (int u = 0; u < nus; ++u) {
+            int same = 0;
+            while (same < n && solo[size_t(u)][size_t(same)] == tog[size_t(u)][size_t(same)]) ++same;
+            std::printf("user %d (card %d, prompt %zu): %d of %d tokens the same alone and together\n", u, u % 2, prm[size_t(u)].size(), same, n);
+            if (same < n) ok = false;
+        }
+        for (int r = 0; r < 2; ++r) if (tpx.ferr[r] && tpx.ferr[r][0]) { std::printf("EP wait timeouts on card %d\n", r); ok = false; }
+        std::printf(ok ? "EP_OK\n" : "EP_DIFFERENT\n");
         return ok ? 0 : 2;
     }
     if (mode == "mtp") {
