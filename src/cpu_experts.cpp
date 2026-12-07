@@ -31,6 +31,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -60,41 +61,54 @@ inline float hsum8(__m256 v) {
     return _mm_cvtss_f32(s);
 }
 
-} // namespace
-
 // 64 elements per step: 32 payload bytes -> low/high nibbles -> int8 via
 // pshufb -> interleaved back into element order by unpack (per 128-bit
 // lane: unpacklo gives elements 0..15 / 32..47, unpackhi 16..31 / 48..63),
 // four 16-element blocks, each scaled once by its E4M3 scale.
+// Reuse that unpack when a verifier routes two rows to the same expert.
+template <size_t Rows>
 __attribute__((target("avx2,fma")))
-float cpu_nvfp4_dot(const uint8_t* pay, const uint8_t* scl, const float* x, int K) {
+std::array<float, Rows> nvfp4_dots(const uint8_t* pay, const uint8_t* scl,
+                                  const std::array<const float*, Rows>& rows, int K) {
     const __m256i lut = _mm256_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
                                          0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
     const __m256i m4 = _mm256_set1_epi8(0x0F);
     const float* sc = e4m3_half();
-    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    __m256 acc0[Rows]{}, acc1[Rows]{};
     for (int k = 0; k < K; k += 64) {
         const __m256i v  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pay + k / 2));
         const __m256i wl = _mm256_shuffle_epi8(lut, _mm256_and_si256(v, m4));
         const __m256i wh = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(v, 4), m4));
         const __m256i e0 = _mm256_unpacklo_epi8(wl, wh);
         const __m256i e1 = _mm256_unpackhi_epi8(wl, wh);
-        const float* xk = x + k;
         const uint8_t* s = scl + k / 16;
 #define B70_NV_BLOCK(b128, off, sidx, acc) {                                            \
             const __m128i bb = (b128);                                                 \
             const __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bb));            \
             const __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(bb, 8))); \
-            const __m256 p  = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xk + (off) + 8),     \
-                                              _mm256_mul_ps(f0, _mm256_loadu_ps(xk + (off)))); \
-            acc = _mm256_fmadd_ps(p, _mm256_set1_ps(sc[s[sidx]]), acc); }
+            const __m256 scale = _mm256_set1_ps(sc[s[sidx]]);                           \
+            for (size_t r = 0; r < Rows; ++r) {                                        \
+                const float* xk = rows[r] + k + (off);                                  \
+                const __m256 p = _mm256_fmadd_ps(f1, _mm256_loadu_ps(xk + 8),          \
+                                                 _mm256_mul_ps(f0, _mm256_loadu_ps(xk))); \
+                acc[r] = _mm256_fmadd_ps(p, scale, acc[r]);                             \
+            } }
         B70_NV_BLOCK(_mm256_castsi256_si128(e0), 0, 0, acc0)
         B70_NV_BLOCK(_mm256_castsi256_si128(e1), 16, 1, acc1)
         B70_NV_BLOCK(_mm256_extracti128_si256(e0, 1), 32, 2, acc0)
         B70_NV_BLOCK(_mm256_extracti128_si256(e1, 1), 48, 3, acc1)
 #undef B70_NV_BLOCK
     }
-    return hsum8(_mm256_add_ps(acc0, acc1));
+    std::array<float, Rows> out{};
+    for (size_t r = 0; r < Rows; ++r) out[r] = hsum8(_mm256_add_ps(acc0[r], acc1[r]));
+    return out;
+}
+
+} // namespace
+
+__attribute__((target("avx2,fma")))
+float cpu_nvfp4_dot(const uint8_t* pay, const uint8_t* scl, const float* x, int K) {
+    return nvfp4_dots<1>(pay, scl, {x}, K)[0];
 }
 
 namespace {
@@ -323,14 +337,34 @@ void CpuExperts::ffn_rows(const NvExpertLayout& L, int rows, const uint8_t* cons
     const uint8_t* const* ub = ub_.data();
     constexpr int P1 = 16, P2 = 32;
     const int per_e = I / P1, n1 = nu * per_e, n2 = (H + P2 - 1) / P2;
+    static const bool pair_rows = [] {
+        const char* e = std::getenv("GRIMOIRE_CPU_EXPERT_PAIR_ROWS");
+        return e && *e == '1';
+    }();
     std::atomic<int> next{0};
     run([&](int) {
         for (int c; (c = next.fetch_add(1, std::memory_order_relaxed)) < n1;) {
             const int u = c / per_e, i0 = (c % per_e) * P1;
             const uint8_t* b = ub[u];
             const float* g3 = reinterpret_cast<const float*>(b + L.gsc);
-            for (int i = i0; i < i0 + P1; ++i)
-                for (int s = uo[u]; s < uo[u + 1]; ++s) {
+            for (int i = i0; i < i0 + P1; ++i) {
+                const size_t gate = size_t(i);
+                const size_t up = size_t(I + i);
+                int s = uo[u];
+                const int end = uo[u + 1];
+                if (pair_rows) for (; s + 1 < end; s += 2) {
+                    const int f0 = ul[s], f1 = ul[s + 1];
+                    const std::array<const float*, 2> xr{x + size_t(fr[f0]) * H, x + size_t(fr[f1]) * H};
+                    const auto g = nvfp4_dots<2>(b + L.gu_p + gate * (H / 2),
+                                                 b + L.gu_s + gate * (H / 16), xr, H);
+                    const auto v = nvfp4_dots<2>(b + L.gu_p + up * (H / 2),
+                                                 b + L.gu_s + up * (H / 16), xr, H);
+                    for (int r = 0; r < 2; ++r) {
+                        const float gv = g3[0] * g[size_t(r)], uv = g3[1] * v[size_t(r)];
+                        hb[size_t(ul[s + r]) * I + i] = gv / (1.0f + std::exp(-gv)) * uv;
+                    }
+                }
+                for (; s < end; ++s) {
                     const int f = ul[s];
                     const float* xr = x + size_t(fr[f]) * H;
                     const float gv = g3[0] * cpu_nvfp4_dot(b + L.gu_p + size_t(i) * (H / 2),
@@ -339,6 +373,7 @@ void CpuExperts::ffn_rows(const NvExpertLayout& L, int rows, const uint8_t* cons
                                                            b + L.gu_s + size_t(I + i) * (H / 16), xr, H);
                     hb[size_t(f) * I + i] = gv / (1.0f + std::exp(-gv)) * uv;
                 }
+            }
         }
     });
     next.store(0, std::memory_order_relaxed);

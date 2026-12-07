@@ -308,7 +308,10 @@ int generate_tokens(Engine& e, const std::vector<int32_t>& prompt,
         // The verified anchor is immediately available, including at TTFT.
         if(!emit(tok))break;
         const int k=std::min({o.draft_depth,e.max_seq-e.pos-1,o.max_tokens-int(out.size())});
-        if((o.dflash||o.mtp)&&k>0) {
+        // The DFlash proposal forward writes a full block even when the
+        // verifier will only use part of it. Decode one token near the limit.
+        const bool room_for_draft = !o.dflash || e.max_seq - e.pos > o.draft_depth;
+        if((o.dflash||o.mtp)&&k>0&&room_for_draft) {
             const int saved=e.pos;
             bool degraded=false;   // draft discarded unjudged, see below
             const bool timed=o.stats&&o.stats->fence;

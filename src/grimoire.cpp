@@ -106,6 +106,7 @@ namespace sycl_ext = sycl::ext::oneapi::experimental;
 #include <sys/mman.h>
 #include <sys/file.h>
 #include "b70/peer_copy.hpp"
+#include "b70/peer_mailbox.hpp"
 #include "b70/host_history_budget.hpp"
 #include <dirent.h>
 
@@ -2500,6 +2501,9 @@ struct Grimoire {
     int pp_prev_fd = -1, pp_next_fd = -1;
     std::vector<int> tp_peer_fd;
     PeerCopy tp_peer_copy, pp_prev_copy, pp_next_copy;
+    // Megatron TP on two cards: the small all-reduces as one kernel each, card to card (GRIMOIRE_TP_MAILBOX)
+    PeerMailbox tp_mbx;
+    static constexpr uint64_t kMbxTag = ~uint64_t(0);   // tp_small_ar_send: nothing sent, the mailbox folds
     bool peer_copy_setup(std::string& err);
     std::string pp_socket;
     bool pp_enabled() const { return pp_rank >= 0; }
@@ -3010,6 +3014,17 @@ struct Grimoire {
     double    tm_heat_ms = 0;                       // host time in tm_heat_step
     std::vector<uint8_t*> tm_fill_pools;            // tm_fill: VRAM slots past the load's budget
     long      tm_fill_n = 0;
+    // GRIMOIRE_EXPERT_LEND=1 (12-07): between prompt calls, the VRAM a prompt call needs holds more of the RAM
+    // tier's experts (copies; their pinned homes stay).  Handed back before every prompt call of more than 64 rows.
+    struct LendSlot { int l, e; uint8_t* v; const uint8_t* home; };
+    std::vector<LendSlot> tm_lend;                  // planned or live
+    std::vector<uint8_t*> tm_lend_pools;
+    std::unique_ptr<sycl::queue> tm_lend_q;         // the copies, beside the compute queue
+    sycl::event tm_lend_last;                       // the round's last copy (in-order: all done when it is)
+    bool      tm_lend_live = false;                 // the round's tables are in force
+    int       tm_lend_wait = 2;                     // step boundaries to wait before lending (lazy allocations)
+    uint64_t  tm_lend_rounds = 0, tm_lend_total = 0;
+    std::vector<std::vector<uint64_t>> tm_lend_fhits;   // GRIMOIRE_EXPERT_HITS per tiered layer (read once)
     // Decode: RAM-resident experts computed on the host CPU (b70/cpu_experts.hpp)
     // while the GPU runs the VRAM-resident ones.  Pinned staging for the
     // route, the block input and the CPU's partial sum.
@@ -3843,7 +3858,7 @@ struct Grimoire {
     // after the last combine (the next round's first draft reads the accepted one)
     float* spec_ple_rows = nullptr;
     float* spec_multi = nullptr;
-    bool   spec_multi_valid = false;
+    bool   q4_verify_state_valid = false;
     float* spec_hidden_steps = nullptr;
     // Whether spec_hidden_steps actually HOLDS this round's hidden states.
     // Only the BATCHED verify writes it.  The pointer is allocated as soon
@@ -3880,6 +3895,12 @@ struct Grimoire {
     static bool mtp_enabled() {
         const char* e = std::getenv("GRIMOIRE_MTP");
         return e && *e && std::atoi(e) != 0;
+    }
+
+    static const char* dflash_model_path() {
+        const char* path = std::getenv("GRIMOIRE_DFLASH_MODEL");
+        if (!path || !*path) path = std::getenv("GRIMOIRE_DFLASH2_MODEL");
+        return path && *path ? path : nullptr;
     }
 
     Scratch s{};
@@ -4384,6 +4405,8 @@ struct Grimoire {
     void tm_heat_issue(int n);
     void tm_heat_step();
     void tm_heat_release();
+    void tm_lend_step();                        // GRIMOIRE_EXPERT_LEND: a step boundary (decode or verify)
+    void tm_lend_return(bool teardown);         // before a prompt call: the lent VRAM back
     int  layer_index(const LayerDev& d) const {
         const auto a = reinterpret_cast<uintptr_t>(&d), b = reinterpret_cast<uintptr_t>(L.data());
         return a >= b && a < b + L.size() * sizeof(LayerDev) ? int((a - b) / sizeof(LayerDev)) : -1;
@@ -4539,6 +4562,8 @@ struct Grimoire {
     bool dflash_draft(int bonus_token, int position,
                       std::vector<int32_t>& draft_tokens,
                       bool context_only = false);
+    void capture_q4_dflash_features(int layer, int first, int rows, const float* hyper,
+                                    const float* injection, const float* pending);
     // Rows in the DFlash query block, anchor included, so M-1 tokens are
     // drafted per step.  The caller reports it: an A/B of two block widths
     // is read as accepted-per-step, and labelling every run "depth 15"
@@ -6612,6 +6637,7 @@ bool Grimoire::kwait(uint64_t tag, const char* what) {
 // instead of a host->device copy, a device add and the copy out, all after the CPU.  0 = this
 // all-reduce does not go that way (GRIMOIRE_CX_FOLD=0, no BAR sum, more than one piece).
 uint64_t Grimoire::tp_small_ar_send(float* dev, size_t elems) {
+    if (tp_mbx.fits(elems, false)) return kMbxTag;    // the partial stays on the card; the kernel adds the CPU's
     if(tp_peer_copy.active()) return 1;
     static const bool on = [] { const char* e = std::getenv("GRIMOIRE_CX_FOLD"); return !(e && *e == '0'); }();
     if (!on || !tp_mega || tp_world != 2 || !tshm.base || !tshm.sb_cpu || elems > tshm.small_max) return 0;
@@ -6621,6 +6647,27 @@ uint64_t Grimoire::tp_small_ar_send(float* dev, size_t elems) {
 }
 
 bool Grimoire::tp_small_allreduce(float* dev,size_t elems,uint64_t pre_tag,const float* host_add){
+    // card to card (GRIMOIRE_TP_MAILBOX): one kernel, no host step.  The same operands as the BAR path below:
+    // bf16 partials when it sends bf16, fp32 (own + CPU experts' partial) when it folds or sends fp32.
+    if(tp_mbx.active()){
+        const bool f32=pre_tag||host_add||!tshm.small_bf16||!ksend_on();
+        if(tp_mbx.fits(elems,!f32)){
+            // TP async (12-07, Xenithium's CPU-expert link): the CPU experts' partial comes from a helper job queued
+            // before this call; a signal-only job behind it raises an event the card waits on in its command stream,
+            // so the host never stops here.  A job with no RAM expert left zeros in its partial (tpa_main).
+            tpa.next_add_if_cx=false;
+            if(host_add&&tpa.scope&&tpa.used<int(tpa.ev.size())){
+                TpaJob j; j.kind=3;
+                const int ev=tpa_post(j,true);
+                if(tpa.append_wait(tpa.cl,1,&tpa.ev[size_t(ev)])!=ZE_RESULT_SUCCESS) tpa_drain();
+            }else if(host_add&&tpa.scope) tpa_drain();
+            return tp_mbx.exchange(q,dev,elems,!f32,f32?host_add:nullptr);
+        }
+    }
+    if(pre_tag==kMbxTag){      // nothing was sent (tp_small_ar_send) and the mailbox cannot take it: out of step
+        std::fprintf(stderr,"TP rank %d: mailbox all-reduce of %zu values unavailable\n",tp_rank,elems);
+        return false;
+    }
     if(tp_peer_copy.active()) return tp_peer_copy.allreduce(q,dev,elems,tp_rank,false,host_add);
     // TP async (11-19): queue the copy out, a wait on the job's event and the copy in; the helper thread does
     // the host part below (tp_small_host) in job order and signals the event.  Same operations, same bits.
@@ -6920,8 +6967,12 @@ void Grimoire::tpa_main() {
                 if (j.kind == 0) ok = tp_small_host(j);
                 else if (j.kind == 1) {
                     if (tpa_wait_tag(j.rtag, "TP async: small-M rows' routes")) { cx_rows_host(j.d, j.M, false); ok = true; }
+                } else if (j.kind == 3) {
+                    ok = true;                // signal only: every job before it is done
                 } else if (tpa_wait_tag(j.rtag, "TP async: CPU experts route")) {
                     tpa.last_cx_n = cx_decode_host(const_cast<void*>(j.d));
+                    // the mailbox adds the partial unconditionally: no RAM expert = zeros
+                    if (tpa.last_cx_n == 0 && tp_mbx.active() && cx_y) std::memset(cx_y, 0, size_t(cfg.hidden) * sizeof(float));
                     ok = true;
                 }
             } catch (...) { ok = false; }
@@ -7174,23 +7225,14 @@ std::string Grimoire::unsupported_reason() const {
                        "convolution is part of the layer's output, not an "
                        "optional extra.";
         }
-        // mtp_enabled(), NOT mtp.ok: this runs before a single byte is
-        // uploaded, which is the whole point of asking here, and the MTP
-        // head is loaded hundreds of lines later.  Reading mtp.ok would
-        // be a refusal that can never fire -- a claim that decays the
-        // moment anyone relies on it (rule 13).
-        // GRIMOIRE_MTP (10-28): the Qwen4-Exp MTP head (MtpHead4) reads exactly that state --
-        // q4_hyper after the tail mixer's combine, kept in mtp4.back -- so only a DFlash
-        // drafter is still refused here.
-        if (std::getenv("GRIMOIRE_DFLASH_MODEL"))
-            return "qwen4_exp with speculation requested (a "
-                   "DFlash drafter).  A drafter here has to be fed the "
-                   "PRE-mixer multi-stream hidden state -- the reference "
-                   "keeps a separate _mtp_hidden_buffer for exactly that -- "
-                   "and not the single stream the output head reads.  Handing "
-                   "it the mixed row drafts from the wrong tensor and shows up "
-                   "only as poor acceptance, never as an error.  Unset it and "
-                   "the model runs.";
+        if (dflash_model_path()) {
+            if (mtp_enabled()) return "Flash-Next DFlash 2 requires GRIMOIRE_MTP=0";
+            if (pp_enabled()) return "Flash-Next DFlash 2 does not support pipeline parallelism";
+            if (std::getenv("GRIMOIRE_QWEN4EXP_SEQUENTIAL_PREFILL"))
+                return "Flash-Next DFlash 2 requires batched verification";
+            if (!device_can_matrix(q))
+                return "Flash-Next DFlash 2 requires matrix hardware for recurrent verification";
+        }
     }
 
     // head_dim per lane.  Every flash kernel in attention.cpp and
@@ -7510,6 +7552,23 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
     size_t bytes = 0;
     bool ok = true;
     auto acct = [&](size_t b) { bytes += b; };
+    // GRIMOIRE_VRAM_TRACE=1 (12-07): the card's live used memory at each load stage, beside the accounted bytes --
+    // finds what holds VRAM that no acct() names
+    static const bool vtrace = [] { const char* e = std::getenv("GRIMOIRE_VRAM_TRACE"); return e && *e == '1'; }();
+    auto vmark = [&](const char* what) {
+        if (!vtrace) return;
+        q.wait();
+        const auto dv = q.get_device();
+        double fr = -1;
+        if (dv.has(sycl::aspect::ext_intel_free_memory)) {
+            try { fr = double(dv.get_info<sycl::ext::intel::info::device::free_memory>()); } catch (...) {}
+        }
+        const double cd = double(dv.get_info<sycl::info::device::global_mem_size>());
+        std::printf("\n  VRAM trace %-22s used %.3f GiB, accounted %.3f GiB\n", what,
+                    fr >= 0 ? (cd - fr) / 1073741824.0 : -1.0, double(bytes) / 1073741824.0);
+        std::fflush(stdout);
+    };
+    vmark("start");
     auto shard = [&](DevQuant& d,sycl::queue& owner) {
         if(ok&&!tp_shard_rows(d,owner,err))ok=false;
     };
@@ -7574,8 +7633,14 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
     // whenever a drafter is CONFIGURED.  That can be one unnecessary copy
     // on one card for a drafter that turns out to have its own; the other
     // way round is a crash, so pay the copy.
-    const char* dflash_env = std::getenv("GRIMOIRE_DFLASH_MODEL");
-    if (!dflash_env || !*dflash_env) dflash_env = std::getenv("GRIMOIRE_DFLASH2_MODEL");
+    const char* dflash_env = dflash_model_path();
+    if (cfg.is_qwen4_exp && dflash_env) {
+        if (tp_ranked() && (!tp_mega || tp_world != 2)) {
+            err = "Flash-Next DFlash 2 requires one GPU or Megatron TP2";
+            return false;
+        }
+        n_seq_slots = 1;
+    }
     const bool last_stage_drafts =
         (mtp_enabled() || (dflash_env && *dflash_env)) && pp_rank == pp_world - 1;
     // A tied model has no lm_head tensor: its output projection IS the
@@ -7623,8 +7688,24 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
         q.memcpy(local,embed+size_t(embed_begin)*H,size_t(embed_count)*H*sizeof(bf16_t)).wait();
         sycl::free(embed,q);embed=local;
     }
+    // GRIMOIRE_EMBED_HOST=1 (12-07): the table in pinned host memory.  Every reader is a row gather (a token
+    // reads one row over PCIe, 5 KB on Flash-Next), so the card keeps the table's VRAM (1.18 GiB on Flash-Next)
+    // for experts or the prompt workspace.  Not for a tied head (the head reads the whole table every token).
+    bool embed_on_host=false;
+    if(embed && !tied_head){
+        static const bool eh=[]{ const char* e=std::getenv("GRIMOIRE_EMBED_HOST"); return e && *e=='1'; }();
+        if(eh){
+            bf16_t* h=sycl::malloc_host<bf16_t>(size_t(embed_count)*H,q);
+            if(h){
+                q.memcpy(h,embed,size_t(embed_count)*H*sizeof(bf16_t)).wait();
+                sycl::free(embed,q); embed=h; embed_on_host=true;
+                std::printf("in pinned host memory (GRIMOIRE_EMBED_HOST=1); ");
+            }
+        }
+    }
     std::printf("ok\n");
-    if(embed)acct(size_t(embed_count)*H*sizeof(bf16_t));
+    if(embed && !embed_on_host)acct(size_t(embed_count)*H*sizeof(bf16_t));
+    vmark("embed");
 
     std::printf("  final_norm    ... ");
     std::fflush(stdout);
@@ -7689,12 +7770,12 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
         if(!ok){if(err.empty())err="lm_head TP sharding failed";return false;}
         // Megatron TP, Qwen4-Exp (10-28): each rank keeps its share of the vocabulary rows
         // (tp_head_split): 0.64 GB less per card and half the head read every token (2.4 ms
-        // of a 23 ms Flash-Next token on two cards).  Qwen4-Exp has no MTP / DFlash path,
-        // which would need the whole head.  GRIMOIRE_TP_HEAD_SPLIT=0 keeps it whole.
+        // of a 23 ms Flash-Next token on two cards). DFlash 2 selects candidates
+        // from the whole vocabulary and uses a replicated head on TP2.
         static const bool head_split_env = [] { const char* e = std::getenv("GRIMOIRE_TP_HEAD_SPLIT");
             return !(e && *e == '0'); }();
         // (the ranks' sockets connect after the load; tp_head_pick needs them only in decode)
-        if (tp_mega && cfg.is_qwen4_exp && head_split_env && tp_world > 1 &&
+        if (tp_mega && cfg.is_qwen4_exp && !dflash_env && head_split_env && tp_world > 1 &&
             !lm_head.has_i4() && !lm_head.fp16 && !lm_head.tp_sharded()) {
             const int V = lm_head.w.N;
             const int b = int(int64_t(V) * tp_rank / tp_world), e = int(int64_t(V) * (tp_rank + 1) / tp_world);
@@ -8644,6 +8725,7 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
         std::fflush(stdout);
     }
     std::printf("\n");
+    vmark("layers");
 
     // Fix the norm convention for this model once, before any forward
     // pass.  Two independent choices: how many groups a row is split into,
@@ -8703,6 +8785,7 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
         bytes -= std::min(bytes, freed);
     }
 
+    vmark("MoVA scratch");
     // ---- MTP head -----------------------------------------------------
     // TP: the MTP head is small and is loaded REPLICATED on every rank --
     // no shard() call below -- so each rank drafts identically with no
@@ -9121,9 +9204,9 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
     };
     if (!dflash_configured) release_last_stage_embed();
 
+    vmark("MTP heads");
     // ---- DFlash sidecar weights -------------------------------------
-    const char* dpath=std::getenv("GRIMOIRE_DFLASH_MODEL");
-    if(!dpath||!*dpath)dpath=std::getenv("GRIMOIRE_DFLASH2_MODEL");
+    const char* dpath = dflash_env;
     // TENSOR parallel is fine: the drafter is small and is loaded WHOLE on
     // every rank (nothing in this block calls the `shard` lambda), so each
     // rank drafts identically with no extra collective -- the same argument
@@ -9239,6 +9322,17 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
         if(!cfg.is_muse){
             if(!dcfg.error.empty()){
                 err="DFlash draft config: "+dcfg.error; return false;
+            }
+            if (cfg.is_qwen4_exp &&
+                (!dflash2.v2 || dcfg.block_size != 8 || dcfg.target_layers.empty())) {
+                err = "Flash-Next requires an eight-row DFlash 2 checkpoint with explicit layer taps";
+                return false;
+            }
+            if (cfg.is_qwen4_exp &&
+                std::set<int>(dcfg.target_layers.begin(), dcfg.target_layers.end()).size() !=
+                    dcfg.target_layers.size()) {
+                err = "Flash-Next DFlash 2 layer taps must be distinct";
+                return false;
             }
             // A draft whose hidden width differs from the target's is a
             // feature (target_hidden_size), not a number to plug in: fc,
@@ -9367,6 +9461,10 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
             const int v=std::atoi(bs);
             if(v>0)dflash2.block_size=v;
         }
+        if (cfg.is_qwen4_exp && dflash2.block_size != 8) {
+            err = "Flash-Next DFlash 2 requires an eight-row draft block";
+            return false;
+        }
         if(dflash2.q_heads<=0||dflash2.kv_heads<=0||dflash2.inter<=0)dok=false;
         // The Muse assistant checkpoint is BF16 and vLLM casts it to FP16 at
         // load.  Quantizing these weights to MXFP4 is not an equivalent
@@ -9392,14 +9490,18 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
         // precision rather than against a requantized copy of it.
         static const bool draft_keep_bf16 =
             std::getenv("GRIMOIRE_DFLASH_DRAFT_BF16") != nullptr;
+        const char* draft_int4 = std::getenv("GRIMOIRE_DFLASH_DRAFT_INT4");
+        const bool flash_draft_int4 = cfg.is_qwen4_exp && !draft_keep_bf16 &&
+                                      draft_int4 && *draft_int4 == '1';
         const Fmt dflash_fmt=muse_draft_q?Fmt::MXFP4
             :(cfg.is_muse?Fmt::BF16
-              :(dflash2.v2&&!draft_keep_bf16?PF:Fmt::BF16));
+              :(flash_draft_int4?Fmt::INT4
+                :(dflash2.v2&&!draft_keep_bf16?PF:Fmt::BF16)));
         std::printf("\n  dflash2 draft format: %s%s\n",
             dflash_fmt==Fmt::BF16?"bf16":
             dflash_fmt==Fmt::MXFP4?"mxfp4":
             dflash_fmt==Fmt::INT4?"int4":"other",
-            (dflash2.v2&&!draft_keep_bf16&&dflash_fmt!=Fmt::BF16)
+            (dflash2.v2&&!draft_keep_bf16&&!flash_draft_int4&&dflash_fmt!=Fmt::BF16)
                 ? " (inherited from the target; GRIMOIRE_DFLASH_DRAFT_BF16=1 to keep bf16)"
                 : "");
         auto qload=[&](const std::string& n,const char* what){
@@ -9999,6 +10101,10 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
         }
         dflash2.ok=dok;
         if(!dok){err="DFlash weight upload failed";return false;}
+        if (cfg.is_qwen4_exp && !dflash2.selector_ok) {
+            err = "Flash-Next DFlash 2 requires a complete top-16 candidate selector";
+            return false;
+        }
         // The last stage receives taps from every stage before it, so it
         // must expect the same block width they send.  Every stage derived
         // this from the SAME draft config; pp_connect checks that they
@@ -10068,18 +10174,20 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
     // pp_connect, which publishes the pipeline's answer, has not run yet.
     // If the last stage then fails to load a head, these go unused.
     if (mtp.ok || dflash2.ok || mtp4.ok || (pp_enabled() && mtp_enabled())) {
-        if (mtp4.ok) {
+        if (mtp4.ok || (cfg.is_qwen4_exp && dflash2.ok)) {
             const int slen = (cfg.ple_conv_kernel - 1) * cfg.ngram_size;
             const size_t wide = size_t(cfg.hc_count) * cfg.hidden;
             size_t npl = 0;
             for (const auto& d : L) if (d.ple) ++npl;
             if (npl && slen > 0)
                 spec_ple_rows = sycl::malloc_device<float>(npl * size_t(slen + kSpecBatch) * wide, q);
-            spec_multi = sycl::malloc_device<float>(size_t(kSpecBatch) * wide, q);
-            if ((npl && slen > 0 && !spec_ple_rows) || !spec_multi) {
-                err = "MTP4 rollback-state allocation failed"; return false;
+            if (mtp4.ok)
+                spec_multi = sycl::malloc_device<float>(size_t(kSpecBatch) * wide, q);
+            if ((npl && slen > 0 && !spec_ple_rows) || (mtp4.ok && !spec_multi)) {
+                err = "Flash-Next rollback-state allocation failed"; return false;
             }
-            acct((npl * size_t(std::max(0, slen) + kSpecBatch) + kSpecBatch) * wide * sizeof(float));
+            acct((npl * size_t(std::max(0, slen) + kSpecBatch) +
+                  (mtp4.ok ? kSpecBatch : 0)) * wide * sizeof(float));
         }
         // One exact rollback image for the hybrid recurrent state. This is
         // about 157 MiB on Qwen3.8-27B and is copied device-to-device.
@@ -10106,6 +10214,10 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
             dp.n_k_heads = cfg.lin_k_heads;
             dn_verify_fused = fused_env && spec_dn_elems && deltanet_verify_ok(dp);
             spec_dn_row_floats = size_t(deltanet_saved_row_floats(dp));
+        }
+        if (cfg.is_qwen4_exp && dflash2.ok && !dn_verify_fused) {
+            err = "Flash-Next DFlash 2 requires fused DeltaNet verification for rollback";
+            return false;
         }
         const size_t dn_n_one = size_t(cfg.lin_v_heads) * cfg.lin_v_dim * cfg.lin_k_dim;
         const size_t dn_layers = dn_n_one ? spec_dn_elems / dn_n_one : 0;
@@ -10149,6 +10261,7 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
     if (dflash_configured && (!dflash2.ok || dflash2.draft_embed))
         release_last_stage_embed();
 
+    vmark("drafter");
     std::printf("\n  scratch buffers ... ");
     std::fflush(stdout);
 
@@ -10253,6 +10366,7 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
     s.pm      = sycl::malloc_device<float>(size_t(kVerifyPartRows) * cfg.n_heads * MAX_SPLITS, q);
     s.pl      = sycl::malloc_device<float>(size_t(kVerifyPartRows) * cfg.n_heads * MAX_SPLITS, q);
 
+    vmark("scratch");
     // ---- Qwen4-Exp scratch -------------------------------------------
     // Everything here is sized for ONE row; the batched prefill allocates
     // its own wider copies.  q4_pend / q4_pinj are the DEFERRED combine
@@ -10317,8 +10431,24 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
         if (!pp_connect(err)) return false;
         if (!peer_copy_setup(err)) return false;
         if (!tp_peer_copy.active() && !tp_shm_setup(err)) return false;
+        if (tp_mega && tp_world == 2) {
+            // GRIMOIRE_TP_MAILBOX=1: decode / verify all-reduces as one kernel each (both ranks run this hello)
+            static const char* async_env = std::getenv("GRIMOIRE_TP_ASYNC");
+            // 12-07: with TP async the mailbox carries the sums and the helper only runs the CPU experts
+            const bool allowed = true; (void)async_env;
+            int rows = 64;
+            if (const char* e = std::getenv("GRIMOIRE_TP_MAILBOX_ROWS")) rows = std::clamp(std::atoi(e), 1, 512);
+            std::string why;
+            if (!tp_mbx.setup(q, tp_peer_fd[tp_rank == 0 ? 1 : 0], tp_rank == 0, size_t(rows) * size_t(cfg.hidden), why, allowed)) {
+                err = "TP mailbox: " + why; return false;
+            }
+            if (PeerMailbox::requested_mode())
+                std::printf("  TP mailbox: %s%s (%zu values a slot%s)\n", tp_mbx.active() ? "on -- " : "off -- ",
+                            why.c_str(), tp_mbx.capacity(), allowed ? "" : "; GRIMOIRE_TP_ASYNC is set");
+        }
     }
 
+    vmark("Qwen4 scratch + TP");
     // ---- KV caches, fitted to the card ----------------------------------
     // Allocated HERE, after every weight, the drafter and the scratch, not in the
     // layer loop: only now is it known how much of the card is left, so the number
@@ -10381,6 +10511,7 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
             draft_slot_bytes += (dl.k_cache ? dk : 0) + (dl.v_cache ? dk : 0) +
                                 (dl.k_cache_f16 ? dh : 0) + (dl.v_cache_f16 ? dh : 0);
         }
+        vmark("before KV");
         const auto dev = q.get_device();
         const double card = double(dev.get_info<sycl::info::device::global_mem_size>());
         double used = double(bytes) + 1.0 * gib;   // + kernels, runtime, scratch not counted
@@ -10539,8 +10670,10 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
                         n_seq_slots, n_seq_slots == 1 ? "" : "s", max_seq, double(kv_total) / gib);
     }
 
+    vmark("KV");
     power_gov_init();
     acct(tm_heat_init());                 // GRIMOIRE_EXPERT_HEAT: spare expert slots
+    vmark("heat");
     {
         // Set the shared-library flags before the first K write.
         kv_kmajor_flag() = km;
@@ -10574,6 +10707,7 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
     reset();
     std::printf("ok\n");
     vram_gb = double(bytes) / 1073741824.0;
+    vmark("recurrent state");
     if (tp_mega) {
         tp_budget_live = true;
         int cap = prefill_token_budget();
@@ -13142,7 +13276,7 @@ void Grimoire::snapshot_recurrent() {
     // capture is invalidated: whatever the last round left in the buffer
     // does not describe this one, and only a batched verify will refill it.
     spec_hidden_valid = false;
-    spec_multi_valid = false;
+    q4_verify_state_valid = false;
     const size_t dn_n = size_t(cfg.lin_v_heads) * cfg.lin_v_dim * cfg.lin_k_dim;
     const size_t cv_n = size_t(2 * cfg.lin_k_heads * cfg.lin_k_dim +
                                cfg.lin_v_heads * cfg.lin_v_dim) *
@@ -13236,10 +13370,9 @@ void Grimoire::commit_spec_prefix(int saved_pos, int accepted) {
     if (spec_hidden_steps && spec_hidden_valid)
         q.memcpy(s.h, spec_hidden_steps + size_t(step) * cfg.hidden,
                  size_t(cfg.hidden) * sizeof(float));
-    // Qwen4-Exp MTP (mtp4): each PLE layer's history = the window after the accepted rows of
-    // the verify's [history | rows] (prefill_qwen4_exp, the same walk over L), and the head's
-    // next backbone input = the last accepted row's multi-stream state
-    if (cfg.is_qwen4_exp && mtp4.ok && spec_multi_valid) {
+    // Each PLE layer retains the window after the accepted rows. MTP also
+    // needs the last accepted row's multi-stream state for its next draft.
+    if (q4_verify_state_valid) {
         const int slen = (cfg.ple_conv_kernel - 1) * cfg.ngram_size;
         const size_t wide = size_t(cfg.hc_count) * cfg.hidden;
         size_t poff = 0;
@@ -13250,8 +13383,9 @@ void Grimoire::commit_spec_prefix(int saved_pos, int accepted) {
                          size_t(slen) * wide * sizeof(float));
             poff += size_t(std::max(0, slen) + kSpecBatch) * wide;
         }
-        q.memcpy(mtp4.back, spec_multi + size_t(step) * wide, wide * sizeof(float));
-        spec_multi_valid = false;
+        if (mtp4.ok)
+            q.memcpy(mtp4.back, spec_multi + size_t(step) * wide, wide * sizeof(float));
+        q4_verify_state_valid = false;
     }
     pos = saved_pos + accepted;
     set_cursor(pos);
@@ -13385,6 +13519,7 @@ void Grimoire::release() {
         }
     }
     tm_heat_release();      // copies in flight land before the pools they read or write are freed
+    tm_lend_return(true);
     if (kv_pool) {
         gexec.reset();
         kv_pool.reset();
@@ -15120,6 +15255,30 @@ void Grimoire::route_trace(const LayerDev& d, int kind, const int32_t* ids, int 
     if (kind != 2 || li == int(L.size()) - 1) std::fflush(f);
 }
 
+void Grimoire::capture_q4_dflash_features(int layer, int first, int rows, const float* hyper,
+                                        const float* injection, const float* pending) {
+    const auto& layers = dflash2.target_layers;
+    const auto found = std::find(layers.begin(), layers.end(), layer);
+    if (found == layers.end()) return;
+    const size_t tap = size_t(found - layers.begin());
+    const size_t taps = layers.size();
+    const int hidden = cfg.hidden, streams = cfg.hc_count;
+    float* features = dflash2.target_aux + (size_t(first) * taps + tap) * hidden;
+    // The sidecar reads the mean of all streams after the MoE contribution.
+    // Keep the live residual available to the next layer's deferred combine.
+    q.parallel_for(sycl::range<1>(size_t(rows) * hidden), [=](sycl::id<1> id) {
+        const size_t row = id[0] / hidden;
+        const size_t column = id[0] % hidden;
+        float mean = 0.0f;
+        for (int stream = 0; stream < streams; ++stream) {
+            const size_t index = row * streams + stream;
+            const float gate = 2.0f / (1.0f + sycl::exp(-injection[index] / float(streams)));
+            mean += hyper[index * hidden + column] + pending[id[0]] * gate;
+        }
+        features[row * taps * hidden + column] = mean / float(streams);
+    });
+}
+
 const float* Grimoire::forward_qwen4_exp(int token) {
     // TP async for decode too (GRIMOIRE_TP_ASYNC=2): the token is queued ahead, the helper thread does the small
     // all-reduces' host part and the CPU experts
@@ -15129,6 +15288,7 @@ const float* Grimoire::forward_qwen4_exp(int token) {
     const b70::ScopedCpuPin cx_pin(cx_caller_cpu);      // see the CPU experts' start (TP async: it queues the step)
     power_gov_tick();
     tm_heat_step();                                     // GRIMOIRE_EXPERT_HEAT: a step boundary
+    tm_lend_step();                                     // GRIMOIRE_EXPERT_LEND: a step boundary
     // MTP head (mtp4): its caches at the previous position -- that token's backbone state
     // (kept at the end of the step that produced it) and this token
     if (mtp4.ok && pos > 0 && !pp_enabled()) {
@@ -15712,6 +15872,8 @@ const float* Grimoire::forward_qwen4_exp(int token) {
             std::fprintf(stderr, "TP: MoE all-reduce failed\n");
             return nullptr;
         }
+        if (dflash2.ok)
+            capture_q4_dflash_features(i, pos, 1, q4_hyper, q4_pinj, q4_pend);
         pending = true;    // (q4_pend, q4_pinj) travel to the next layer
         q4lap(4);
         tlm(i, "moe");
@@ -17284,6 +17446,8 @@ int Grimoire::dflash_block_rows() const {
     constexpr int MMAX=16;
     static const int m_env=[]{const char* v=std::getenv("GRIMOIRE_DFLASH_M");
         return v&&*v?std::atoi(v):0;}();
+    if (cfg.is_qwen4_exp)
+        return std::clamp(m_env ? m_env : 4, 2, dflash2.block_size);
     // 8 rows by default, not the drafter's full 16-token block.  MEASURED
     // 2026-09-30, Ornith + DFlash2, 160 tokens (math / story prompt):
     //   M=16 1.504 / 2.879 s   M=12 1.279 / 2.601   M=8 1.265 / 2.066
@@ -17372,7 +17536,8 @@ bool Grimoire::dflash_draft(int bonus_token, int position,
     } reply{this, pp_enabled() && pp_rank == pp_world - 1 && pp_world > 1,
             context_only, pp_dflash - 1};
     auto refuse=[&]()->bool{ return false; };   // ~Owed does the notifying
-    if(!dflash2.ok||position<0||position+M>max_seq){
+    if (!dflash2.ok || position < 0 || position > max_seq ||
+        (!context_only && M > max_seq - position)) {
         static bool once2=false;
         if(!once2){once2=true;std::fprintf(stderr,
             "  DFlash2: entry guard ok=%d pos=%d M=%d max_seq=%d\n",
@@ -18071,6 +18236,10 @@ bool Grimoire::dflash_draft(int bonus_token, int position,
         std::fprintf(stderr,"\n");
     }
     checkpoint("draft logits");
+    if (cfg.is_qwen4_exp && tp_mega && !tp_sync_tokens(draft_tokens)) {
+        std::fprintf(stderr, "TP: Flash-Next DFlash 2 candidate exchange failed\n");
+        return false;
+    }
     // Push the block backward so every earlier stage speculates on the
     // SAME candidates.  Sizes already agree: pp_dflash carries this M.
     if(pp_enabled()){
@@ -19704,7 +19873,10 @@ bool Grimoire::tiered_moe_cpu_rows(const LayerDev& d, const float* x, const int3
     // GRIMOIRE_VERIFY_CX_FOLD=0 = the copy and add as before.
     static const bool vfold = [] { const char* e = std::getenv("GRIMOIRE_VERIFY_CX_FOLD"); return !(e && *e == '0'); }();
     uint64_t ftag = 0;
-    if (fold_tag && fold_add && vfold && tm_heat_moves == 0) ftag = tp_small_ar_send(out, size_t(M) * H);
+    // DFlash2 (12-03 prototype) left the fold off; GRIMOIRE_DFLASH_VERIFY_FOLD=1 (12-07) tries it
+    static const bool dfold = [] { const char* e = std::getenv("GRIMOIRE_DFLASH_VERIFY_FOLD"); return e && *e == '1'; }();
+    if (fold_tag && fold_add && vfold && (!dflash2.ok || dfold) && tm_heat_moves == 0)
+        ftag = tp_small_ar_send(out, size_t(M) * H);
     if (fold_tag) *fold_tag = ftag;
     if (fold_add) *fold_add = nullptr;
     rx_lap(1);
@@ -20069,6 +20241,151 @@ void Grimoire::tm_heat_release() {
     tm_heat_moves = 0;
 }
 
+// GRIMOIRE_EXPERT_LEND=1 (12-07; Qwen4-Exp, tiered experts, one card or Megatron TP).  A prompt call needs GBs of
+// workspace that sit free while tokens are generated.  At a step boundary (decode step or verify), the VRAM free
+// beyond GRIMOIRE_EXPERT_LEND_KEEP_GB (default 0.75, + the prompt ring if not made yet) takes copies of the RAM tier's
+// most-routed experts (GRIMOIRE_EXPERT_HITS + this run's routes); the copies run on their own queue and the tables
+// flip at a later boundary, once every copy landed.  Every layer keeps at least one RAM expert, so its CPU split --
+// and under TP its all-reduce form -- stays what it was at load.  Before a prompt call of more than 64 rows the tables
+// flip back to the pinned homes and the VRAM is freed; the next boundaries lend again.  Off with the heat engine or
+// GRIMOIRE_EXPERT_FILL (they own the same slots).
+void Grimoire::tm_lend_step() {
+    static const bool on = [] { const char* e = std::getenv("GRIMOIRE_EXPERT_LEND"); return e && *e == '1'; }();
+    if (!on || !tm_any || !cfg.is_qwen4_exp || tm_heat_moves > 0 || tm_fill_n > 0 || pp_enabled()) return;
+    const double gib = 1073741824.0, B = double(tm_lay.bytes);
+    if (!tm_lend.empty()) {
+        if (tm_lend_live) return;
+        if (tm_lend_last.get_info<sycl::info::event::command_execution_status>() !=
+            sycl::info::event_command_status::complete) return;
+        // every copy landed: the tables point at them from this step on
+        q.wait();
+        std::vector<char> touched(L.size(), 0);
+        for (const auto& c : tm_lend) {
+            LayerDev& d = L[size_t(c.l)];
+            d.tm_hptr[size_t(c.e)] = c.v;
+            d.tm_tier_h[size_t(c.e)] = 0;
+            ++d.tm_nvram; --d.tm_nhost;
+            touched[size_t(c.l)] = 1;
+        }
+        for (size_t l = 0; l < L.size(); ++l) {
+            if (!touched[l]) continue;
+            LayerDev& d = L[l];
+            q.memcpy(d.tm_eptr, d.tm_hptr.data(), d.tm_hptr.size() * sizeof(const uint8_t*));
+            q.memcpy(d.tm_tier_d, d.tm_tier_h.data(), d.tm_tier_h.size());
+        }
+        q.wait();
+        tm_lend_live = true;
+        ++tm_lend_rounds; tm_lend_total += tm_lend.size();
+        if (tm_lend_rounds <= 2 || tm_lend_rounds % 64 == 0)
+            std::printf("  expert lending: %zu more experts in VRAM (%.2f GB, %.1f a layer) until the next prompt call "
+                        "(round %llu)\n", tm_lend.size(), double(tm_lend.size()) * B / 1e9,
+                        double(tm_lend.size()) / double(std::max<size_t>(1, L.size())),
+                        (unsigned long long)tm_lend_rounds);
+        return;
+    }
+    if (tm_lend_wait > 0) { --tm_lend_wait; return; }
+    tm_lend_wait = 1 << 30;                 // one round until the next prompt call re-arms
+    const auto dev = q.get_device();
+    if (!dev.has(sycl::aspect::ext_intel_free_memory)) return;
+    q.wait();
+    double free_b = 0;
+    try { free_b = double(dev.get_info<sycl::ext::intel::info::device::free_memory>()); } catch (...) { return; }
+    const char* kv = std::getenv("GRIMOIRE_EXPERT_LEND_KEEP_GB");
+    const double keep = (kv && *kv ? std::max(0.0, std::atof(kv)) : 0.75) * gib + (tm_ring ? 0.0 : double(tm_ring_want()) * B);
+    long want = free_b > keep ? long((free_b - keep) / B) : 0;
+    if (want <= 0) return;
+    if (tm_lend_fhits.empty()) {
+        tm_lend_fhits.resize(L.size());
+        const char* hf = std::getenv("GRIMOIRE_EXPERT_HITS");
+        FILE* f = hf ? std::fopen(hf, "rb") : nullptr;
+        for (size_t l = 0; l < L.size(); ++l) {
+            const LayerDev& d = L[l];
+            if (!d.tiered) continue;
+            const size_t E = d.tm_tier_h.size();
+            auto& h = tm_lend_fhits[l];
+            h.assign(E, 0);
+            if (f && d.tm_moe_idx >= 0 &&
+                (std::fseek(f, long(size_t(d.tm_moe_idx) * E * sizeof(uint64_t)), SEEK_SET) != 0 ||
+                 std::fread(h.data(), sizeof(uint64_t), E, f) != E))
+                std::fill(h.begin(), h.end(), uint64_t(0));
+        }
+        if (f) std::fclose(f);
+    }
+    struct Cand { uint64_t score; int l, e; };
+    std::vector<Cand> cand;
+    std::vector<int> room(L.size(), 0);
+    for (size_t l = 0; l < L.size(); ++l) {
+        const LayerDev& d = L[l];
+        if (!d.tiered || d.tm_nhost <= 1) continue;
+        room[l] = d.tm_nhost - 1;                       // one RAM expert stays: the layer's CPU split is unchanged
+        for (size_t e = 0; e < d.tm_tier_h.size(); ++e)
+            if (d.tm_tier_h[e] == 1 && d.tm_hhome[e])
+                cand.push_back({tm_lend_fhits[l][e] + (e < d.tm_hits.size() ? d.tm_hits[e] : 0), int(l), int(e)});
+    }
+    std::sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) {
+        if (a.score != b.score) return a.score > b.score;
+        return a.l != b.l ? a.l < b.l : a.e < b.e; });
+    std::vector<Cand> pick;
+    for (const auto& c : cand) {
+        if (long(pick.size()) >= want) break;
+        if (room[size_t(c.l)] <= 0) continue;
+        --room[size_t(c.l)];
+        pick.push_back(c);
+    }
+    if (pick.empty()) return;
+    if (!tm_lend_q)
+        tm_lend_q = std::make_unique<sycl::queue>(q.get_context(), q.get_device(), sycl::property::queue::in_order{});
+    std::vector<uint8_t*> slots;
+    for (size_t got = 0; got < pick.size();) {
+        const size_t n = std::min<size_t>(256, pick.size() - got);
+        uint8_t* p = sycl::malloc_device<uint8_t>(n * tm_lay.bytes, q);
+        if (!p) break;
+        tm_lend_pools.push_back(p);
+        for (size_t i = 0; i < n; ++i) slots.push_back(p + i * tm_lay.bytes);
+        got += n;
+    }
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const Cand& c = pick[i];
+        const LayerDev& d = L[size_t(c.l)];
+        const uint8_t* home = d.tm_hptr[size_t(c.e)];
+        tm_lend.push_back({c.l, c.e, slots[i], home});
+        tm_lend_last = tm_lend_q->memcpy(slots[i], home, tm_lay.bytes);
+    }
+    tm_lend_live = false;
+    if (tm_lend_rounds < 2)
+        std::printf("  expert lending: copying %zu experts up (%.2f GiB free, %.2f GiB kept)\n", slots.size(),
+                    free_b / gib, keep / gib);
+}
+
+void Grimoire::tm_lend_return(bool teardown) {
+    tm_lend_wait = 2;
+    if (tm_lend.empty() && tm_lend_pools.empty()) return;
+    if (tm_lend_q) tm_lend_q->wait();
+    q.wait();
+    if (tm_lend_live && !teardown) {
+        std::vector<char> touched(L.size(), 0);
+        for (const auto& c : tm_lend) {
+            LayerDev& d = L[size_t(c.l)];
+            d.tm_hptr[size_t(c.e)] = c.home;
+            d.tm_tier_h[size_t(c.e)] = 1;
+            --d.tm_nvram; ++d.tm_nhost;
+            touched[size_t(c.l)] = 1;
+        }
+        for (size_t l = 0; l < L.size(); ++l) {
+            if (!touched[l]) continue;
+            LayerDev& d = L[l];
+            q.memcpy(d.tm_eptr, d.tm_hptr.data(), d.tm_hptr.size() * sizeof(const uint8_t*));
+            q.memcpy(d.tm_tier_d, d.tm_tier_h.data(), d.tm_tier_h.size());
+        }
+        q.wait();
+    }
+    for (uint8_t* p : tm_lend_pools) sycl::free(p, q);
+    tm_lend_pools.clear();
+    tm_lend.clear();
+    tm_lend_live = false;
+    if (teardown) tm_lend_q.reset();
+}
+
 bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
                                  std::vector<int32_t>* next_tokens, const SeqBatch* seqb) {
     const int M = int(tokens.size());
@@ -20078,8 +20395,9 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
     // commit_spec_prefix (which replays the accepted rows and rebuilds conv ring and PLE
     // history).  Declines -- before any work -- when that state was not allocated.
     const bool verify = next_tokens && !seqb;
-    if (verify && !(mtp4.ok && dn_verify_fused && spec_dn_inputs && spec_conv_inputs &&
-                    spec_multi && M <= kSpecBatch && !pp_enabled()))
+    if (verify && !((dflash2.ok || (mtp4.ok && spec_multi)) &&
+                    dn_verify_fused && spec_dn_inputs && spec_conv_inputs &&
+                    M <= kSpecBatch && !pp_enabled()))
         return false;
     // Pipeline: prompts are batched across stages (the multi-stream residual
     // crosses each boundary, every pending combine landed first); batched
@@ -20088,6 +20406,8 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
     // shared expert; two all-reduces per layer (as the decode step).
     if ((tp_ranked() && (!tp_mega || seqb)) || (pp_enabled() && seqb)) return false;
     tm_heat_step();                      // GRIMOIRE_EXPERT_HEAT: a step boundary (prompt, verify, batch step)
+    if (!verify && M > 64) tm_lend_return(false);   // GRIMOIRE_EXPERT_LEND: a prompt call needs its VRAM
+    else tm_lend_step();
     const bool pp_later = pp_enabled() && pp_rank > 0;
     const bool pp_last  = !pp_enabled() || pp_rank == pp_world - 1;
     const int start_pos = pos;
@@ -20256,7 +20576,12 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
     static const bool vsm_dnnl = [] { const char* e = std::getenv("GRIMOIRE_SMALLM_ONEDNN");
         return !(e && *e == '0'); }();
     const bool vsm = verify && vsm_env && !noxmx && M <= 16;
-    const bool vexact = vsm && std::getenv("GRIMOIRE_MTP_EXACT_VERIFY") != nullptr;
+    static const bool fast_dflash_verify = [] {
+        const char* v = std::getenv("GRIMOIRE_Q4_DFLASH_FAST_VERIFY");
+        return v && *v == '1';
+    }();
+    const bool vexact = vsm && ((dflash2.ok && !fast_dflash_verify) ||
+                              std::getenv("GRIMOIRE_MTP_EXACT_VERIFY") != nullptr);
     // TP async (GRIMOIRE_TP_ASYNC=1): this verify is queued ahead; every exit drains the helper
     const bool tpa_on = vsm && tp_mega && tpa_begin();
     struct TpaScopeEnd { Grimoire* g; bool on; ~TpaScopeEnd() { if (on) g->tpa_end(); } } tpa_scope_end{this, tpa_on};
@@ -20674,6 +20999,22 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
                     kc,vc,count,position,KVH,HD,max_seq,none);
             }
 
+            auto verify_dense_rows = [&](const float* query, const auto* keys, const auto* values,
+                                         float* output, int rows, int position) {
+                for (int row = 0; row < rows; ++row) {
+                    AttnParams ap{};
+                    const size_t offset = size_t(row) * QH * HD;
+                    ap.q = query + offset; ap.k_cache = keys; ap.v_cache = values;
+                    ap.out = output + offset;
+                    ap.seq_len = position + row + 1; ap.seq_cap = max_seq;
+                    ap.head_dim = HD; ap.num_heads = QH; ap.num_kv_heads = KVH;
+                    ap.softmax_scale = cfg.attn_softmax_scale(HD);
+                    ap.partials = s.part; ap.part_m = s.pm; ap.part_l = s.pl;
+                    ap.splits = GRAPH_SPLITS;
+                    launch_flash_decode(q, ap, none);
+                    launch_flash_merge(q, ap, none);
+                }
+            };
             if (d.qsa) {
                 if (q4t) { q.wait(); qsaclk = std::chrono::steady_clock::now(); }
                 mm(d.ix_qk, ain, ixqk);
@@ -20720,10 +21061,17 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
                     const int dense=seqb?0:std::max(0,std::min(count,
                         BTK*RAT+RAT-1-position));
                     qsalap(0);
-                    if(dense>0)
-                        launch_flash_prefill(q,qv+int64_t(r)*QH*HD,kc,vc,
-                            attn+int64_t(r)*QH*HD,dense,position,QH,KVH,HD,max_seq,
-                            cfg.attn_softmax_scale(HD),none);
+                    if (dense > 0) {
+                        const size_t offset = size_t(r) * QH * HD;
+                        // The XMX prefill reduction can round differently
+                        // from the target's dense single-token attention.
+                        if (vexact)
+                            verify_dense_rows(qv + offset, kc, vc, attn + offset, dense, position);
+                        else
+                            launch_flash_prefill(q, qv + offset, kc, vc, attn + offset,
+                                dense, position, QH, KVH, HD, max_seq,
+                                cfg.attn_softmax_scale(HD), none);
+                    }
                     qsalap(1);
                     const int sc=count-dense, sp=position+dense;
                     if(sc>0){
@@ -20811,7 +21159,10 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
                     const auto* keys=d.k_base+size_t(slot)*d.kv_slot;
                     const auto* values=d.v_base+size_t(slot)*d.kv_slot;
                     const int rows=seqb?1:MR, start=seqb?seqb->pos[r]:P0;
-                    if (kv_kmajor_flag())
+                    if (vexact)
+                        verify_dense_rows(qv + int64_t(r) * QH * HD, keys, values,
+                                          attn + int64_t(r) * QH * HD, rows, start);
+                    else if (kv_kmajor_flag())
                         launch_flash_prefill(q,qv+int64_t(r)*QH*HD,keys,values,
                             attn+int64_t(r)*QH*HD,rows,start,QH,KVH,HD,max_seq,
                             cfg.attn_softmax_scale(HD),none);
@@ -20903,6 +21254,8 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
         q4xstart();
         if (tp_mega && !(fold_tag ? tp_small_allreduce(pend, size_t(M) * H, fold_tag, fold_add)
                                   : tp_block_reduce(pend, size_t(M) * H))) { ok = false; break; }
+        if (dflash2.ok)
+            capture_q4_dflash_features(i, start_pos, M, hyper, pinj, pend);
         fold_tag = 0; fold_add = nullptr;
         q4xlap(1);
         // the next layer's first RAM experts cross PCIe while its mixer runs
@@ -20966,9 +21319,8 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
         if(!ok) { q.wait(); cleanup(); return false; }
         // verify: every row's multi-stream state after its last combine (hc_mix combines in
         // place) -- the next round's first draft starts from the accepted one
-        if(verify) {
+        if (verify && mtp4.ok) {
             q.memcpy(spec_multi,hyper,size_t(M)*WIDE*sizeof(float));
-            spec_multi_valid=true;
         }
         next_tokens->resize(size_t(M));
         std::vector<float> hv(tp_head_split?size_t(M):0);   // the split head's row values
@@ -21028,10 +21380,12 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
             }
             // the head's caches for the candidate rows, each with the candidate after it; a
             // rejected row's entries are rewritten when that position is decoded for real
-            for(int r=0;r+1<M;++r)
-                mtp4_warm_row(spec_multi+int64_t(r)*WIDE,tokens[size_t(r+1)],start_pos+r);
+            if (mtp4.ok)
+                for (int r = 0; r + 1 < M; ++r)
+                    mtp4_warm_row(spec_multi + int64_t(r) * WIDE, tokens[size_t(r + 1)], start_pos + r);
             set_cursor(start_pos);
             q.wait_and_throw();
+            q4_verify_state_valid = true;
             cleanup();
             return true;
         }
@@ -21257,7 +21611,10 @@ bool Grimoire::prefill(const std::vector<int32_t>& tokens,
     // still emit fluent text.  prefill_qwen4_exp() is that graph batched.
     if (cfg.is_qwen4_exp) {
         if (std::getenv("GRIMOIRE_QWEN4EXP_SEQUENTIAL_PREFILL")) return false;
-        return prefill_qwen4_exp(tokens, next_tokens, seqb);
+        const bool completed = prefill_qwen4_exp(tokens, next_tokens, seqb);
+        if (!completed && dflash2.ok && next_tokens && !seqb)
+            throw std::runtime_error("Flash-Next DFlash 2 verification failed");
+        return completed;
     }
     const int M = int(tokens.size());
     if (M <= 0) return false;
