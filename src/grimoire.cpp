@@ -20820,6 +20820,29 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
     if (q4t) { q.wait(); q4clk = std::chrono::steady_clock::now(); }
     uint64_t fold_tag = 0;              // verify, Megatron TP: the MoE all-reduce's copy out, queued
     const float* fold_add = nullptr;    // and the CPU experts' partial it adds (tiered_moe_cpu_rows)
+    // GRIMOIRE_Q4_TP_WAVE=1 (12-07, Megatron TP prompt calls): the block all-reduces stream (tp_stream_push /
+    // tp_stream_wait, the TP wavefront prompt's machinery) instead of blocking.  A sub-chunk's mixer all-reduce
+    // crosses while the next sub-chunk's mixer runs (every sub-chunk's MLP side moves to a second pass), and the
+    // MoE all-reduce goes a sub-chunk of rows at a time, waited for only where the next layer reads those rows.
+    // The same pieces, adds and order as the blocking path.  MEASURED 12-07 before it (two B70s, pp32768, 8192-row
+    // calls): the mixer + MoE all-reduces 1.25-1.3 s of a ~4.9 s call, all of it exposed.
+    static const bool q4wave_env = [] { const char* e = std::getenv("GRIMOIRE_Q4_TP_WAVE"); return e && *e == '1'; }();
+    bool q4wave = false;
+    std::vector<uint64_t> q4mix_end, q4moe_end;     // per sub-chunk: the last piece of its mixer / MoE all-reduce
+    const size_t q4P = tshm.pipe_piece;
+    auto q4push = [&](float* y, int r0, int rows, int region) {
+        const uint64_t g0 = tp_stream_push(y, size_t(rows) * H, region, size_t(r0));
+        tp_stream_pump();
+        return g0 + (size_t(rows) * H + q4P - 1) / q4P;
+    };
+    if (tp_mega && q4wave_env && !verify && !seqb) {
+        int w = (M >= 256 && tshm.base && q4P && !tp_peer_copy.active() && !tpa.scope &&
+                 tp_stream_reserve(size_t(M))) ? 1 : 0;
+        if (!tp_agree_min(w)) ok = false;         // both ranks stream, or neither
+        q4wave = ok && w == 1;
+        q4mix_end.assign(size_t((M + SUB - 1) / SUB), 0);
+        q4moe_end.assign(size_t((M + SUB - 1) / SUB), 0);
+    }
     for (int i = pp_enabled() ? pp_begin : 0; i < (pp_enabled() ? pp_end : cfg.n_layers) && ok; ++i) {
         power_gov_tick();
         LayerDev& d = L[i];
@@ -20839,6 +20862,68 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
                               device_can_matrix(q);
         const bool comb_in = pending;      // the previous layer's output, not yet combined
         pending = false;
+        // a sub-chunk's MLP side: the hyper-connection mix after the mixer's all-reduce, the router and
+        // whatever experts run per sub-chunk (GRIMOIRE_Q4_TP_WAVE runs it in a second pass, below)
+        auto q4post = [&](float* const PE, float* const BI, float* const IJ, float* const PIJ,
+                          int32_t* const RX, float* const RW) -> bool {
+            q4lap(d.kind == LayerKind::LINEAR_ATTN ? 2 : 3);
+            hc_mix(d.hc_mlp, PE, IJ, PIJ, BI);
+            if (!ok) return false;
+            q4lap(1);
+
+            if (d.moe_layer) {
+                q4xstart();
+                mm(d.router, BI, rlog);
+                if (!ok) return false;
+                launch_router_topk_batched(q, rlog, MR, cfg.n_experts, cfg.top_k,
+                                           RX, RW, true, none);
+                q4xlap(2);
+                bool sh_done = false;           // the shared expert already added (verify, below)
+                if (moe_full) {
+                    // the routed experts run below, once over every row
+                } else if (moe_cpu) {           // M <= cpu_rows_max: one sub-chunk
+                    // verify: the shared expert is queued before the host blocks on the RAM experts, so
+                    // the GPU runs it meanwhile, and lands before their partial -- a decode step's order
+                    sh_done = vsm && d.sh_gu.w.N;
+                    // verify under Megatron TP: the CPU experts' partial is added inside the MoE all-reduce
+                    // (fold_tag / fold_add, used below) when the whole call is this one sub-chunk
+                    const bool fold = verify && tp_mega && R0 == 0 && MR == M;
+                    if (!tiered_moe_cpu_rows(d, BI, RX, RW, mh, PE, MR,
+                                             sh_done ? std::function<void()>([&] { shared_add(d, BI, PE); })
+                                                     : std::function<void()>(),
+                                             fold ? &fold_tag : nullptr, fold ? &fold_add : nullptr))
+                        { ok = false; return false; }
+                } else if (d.tiered) {
+                    if (d.tm_ep) {
+                        // Megatron TP: the other rank's experts drop out (-1 is skipped)
+                        const uint8_t* tier = d.tm_tier_d; int32_t* re = RX;
+                        q.parallel_for(sycl::range<1>(size_t(MR) * cfg.top_k), [=](sycl::id<1> i) {
+                            const int e = re[i];
+                            if (e >= 0 && tier[e] == 2) re[i] = -1;
+                        });
+                    }
+                    launch_tmoe_gate_up(q, tm_view(d), RX, BI, mh, MR, none);
+                    launch_tmoe_down(q, tm_view(d), RX, RW, mh, PE, MR, none);
+                } else {
+                launch_moe_gate_up_batched(q, d.moe, RX, BI, mh, MR);
+                launch_moe_down_batched(q, d.moe, RX, RW, mh, PE, MR);
+                }
+                if (d.sh_gu.w.N && !moe_full && !sh_done) {
+                    shared_add(d, BI, PE);
+                    if (!ok) return false;
+                }
+                if (!ok) return false;
+            } else {
+                const int FI = d.sh_gu.output_rows() / 2;
+                mm(d.sh_gu, BI, t0);
+                if (!ok) return false;
+                launch_swiglu_batched(q, t0, t1, MR, FI);
+                mm(d.sh_down, t1, PE);
+            }
+            if (!ok) return false;
+            q4lap(4);
+            return ok;
+        };
         for (R0 = 0; R0 < M && ok; R0 += SUB) {
         // (sub-chunk body, left at the layer's indentation)
         MR = std::min(SUB, M - R0);
@@ -20850,6 +20935,8 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
         float* const PIJ  = pinj + size_t(R0) * HC;
         int32_t* const RX = rex + size_t(R0) * TK;
         float* const RW   = rwt + size_t(R0) * TK;
+        // wave: the previous layer's MoE all-reduce of these rows (read as PE by the combine below)
+        if (q4wave && comb_in && !tp_stream_wait(q4moe_end[size_t(R0 / SUB)])) { ok = false; break; }
 
         if (d.ple) {
             if (comb_in)
@@ -20875,7 +20962,8 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
             launch_ple_embed_gather(q, d.ple_table, d.ple_fp8, d.ple_scale,
                                     pids, pemb, MR, NH, PHD, d.ple_rows, none);
             }
-            if (tp_mega && !tp_block_reduce(pemb, size_t(MR) * NH * PHD)) { ok = false; break; }
+            if (tp_mega && ((q4wave && !tp_stream_drain()) || !tp_block_reduce(pemb, size_t(MR) * NH * PHD)))
+                { ok = false; break; }
             mm(d.ple_key,   pemb, pkey);
             mm(d.ple_value, pemb, pval);
             if (!ok) break;
@@ -21180,66 +21268,24 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
         if (!ok) break;
         // Megatron TP: this rank's heads -> the block output
         q4xstart();
+        if (q4wave) {                   // streamed; the MLP side waits for it in the second pass
+            q4mix_end[size_t(R0 / SUB)] = q4push(PE, R0, MR, 0);
+            q4xlap(0);
+            continue;
+        }
         if (tp_mega && !tp_block_reduce(PE, size_t(MR) * H)) { ok = false; break; }
         q4xlap(0);
 
-        q4lap(d.kind == LayerKind::LINEAR_ATTN ? 2 : 3);
-        hc_mix(d.hc_mlp, PE, IJ, PIJ, BI);
-        if (!ok) break;
-        q4lap(1);
-
-        if (d.moe_layer) {
-            q4xstart();
-            mm(d.router, BI, rlog);
-            if (!ok) break;
-            launch_router_topk_batched(q, rlog, MR, cfg.n_experts, cfg.top_k,
-                                       RX, RW, true, none);
-            q4xlap(2);
-            bool sh_done = false;           // the shared expert already added (verify, below)
-            if (moe_full) {
-                // the routed experts run below, once over every row
-            } else if (moe_cpu) {           // M <= cpu_rows_max: one sub-chunk
-                // verify: the shared expert is queued before the host blocks on the RAM experts, so
-                // the GPU runs it meanwhile, and lands before their partial -- a decode step's order
-                sh_done = vsm && d.sh_gu.w.N;
-                // verify under Megatron TP: the CPU experts' partial is added inside the MoE all-reduce
-                // (fold_tag / fold_add, used below) when the whole call is this one sub-chunk
-                const bool fold = verify && tp_mega && R0 == 0 && MR == M;
-                if (!tiered_moe_cpu_rows(d, BI, RX, RW, mh, PE, MR,
-                                         sh_done ? std::function<void()>([&] { shared_add(d, BI, PE); })
-                                                 : std::function<void()>(),
-                                         fold ? &fold_tag : nullptr, fold ? &fold_add : nullptr))
-                    { ok = false; break; }
-            } else if (d.tiered) {
-                if (d.tm_ep) {
-                    // Megatron TP: the other rank's experts drop out (-1 is skipped)
-                    const uint8_t* tier = d.tm_tier_d; int32_t* re = RX;
-                    q.parallel_for(sycl::range<1>(size_t(MR) * cfg.top_k), [=](sycl::id<1> i) {
-                        const int e = re[i];
-                        if (e >= 0 && tier[e] == 2) re[i] = -1;
-                    });
-                }
-                launch_tmoe_gate_up(q, tm_view(d), RX, BI, mh, MR, none);
-                launch_tmoe_down(q, tm_view(d), RX, RW, mh, PE, MR, none);
-            } else {
-            launch_moe_gate_up_batched(q, d.moe, RX, BI, mh, MR);
-            launch_moe_down_batched(q, d.moe, RX, RW, mh, PE, MR);
-            }
-            if (d.sh_gu.w.N && !moe_full && !sh_done) {
-                shared_add(d, BI, PE);
-                if (!ok) break;
-            }
-            if (!ok) break;
-        } else {
-            const int FI = d.sh_gu.output_rows() / 2;
-            mm(d.sh_gu, BI, t0);
-            if (!ok) break;
-            launch_swiglu_batched(q, t0, t1, MR, FI);
-            mm(d.sh_down, t1, PE);
-        }
-        if (!ok) break;
-        q4lap(4);
+        if (!q4post(PE, BI, IJ, PIJ, RX, RW)) { ok = false; break; }
         }                                   // sub-chunks
+        if (q4wave)                         // the second pass: each sub-chunk's MLP side once its rows are summed
+            for (R0 = 0; R0 < M && ok; R0 += SUB) {
+                MR = std::min(SUB, M - R0);
+                HY = hyper + size_t(R0) * WIDE;
+                if (!tp_stream_wait(q4mix_end[size_t(R0 / SUB)])) { ok = false; break; }
+                if (!q4post(pend + size_t(R0) * H, blk_in + size_t(R0) * H, inj + size_t(R0) * HC,
+                            pinj + size_t(R0) * HC, rex + size_t(R0) * TK, rwt + size_t(R0) * TK)) { ok = false; break; }
+            }
         if (!ok) break;
         if (moe_full) {
             if (!tiered_moe_prefill(d, blk_in, rex, rwt, pend, M)) { ok = false; break; }
@@ -21252,6 +21298,12 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
         }
         // Megatron TP: this rank's experts and half of the shared expert (+ the CPU experts' partial when folded)
         q4xstart();
+        if (q4wave) {
+            // a sub-chunk of rows at a time; the next layer's sub-chunk waits for its own
+            for (int r = 0; r < M; r += SUB)
+                q4moe_end[size_t(r / SUB)] = q4push(pend + size_t(r) * H, r, std::min(SUB, M - r), 1);
+            if (dflash2.ok && !tp_stream_wait(q4moe_end.back())) { ok = false; break; }   // the capture reads them
+        } else
         if (tp_mega && !(fold_tag ? tp_small_allreduce(pend, size_t(M) * H, fold_tag, fold_add)
                                   : tp_block_reduce(pend, size_t(M) * H))) { ok = false; break; }
         if (dflash2.ok)
@@ -21264,6 +21316,7 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
         pending = true;
         q4lap(4);
     }
+    if (q4wave && ok && !tp_stream_drain()) ok = false;   // the last layer's MoE rows, before anything reads them
     R0 = 0; MR = M; HY = hyper;             // the whole call again (seqb tail)
     if (q4t) {
         std::fprintf(stderr, "  qwen4_exp prefill M=%d (sub-chunks of %d): PLE %.1f  HC %.1f  DeltaNet %.1f  "
