@@ -2539,6 +2539,14 @@ inline float sg_dot_bf16(const sycl::sub_group& sg, const bf16_t* row, const flo
 }
 } // namespace
 
+namespace {
+template <int RO, int MRX>
+sycl::event hc_down_tiled_t(sycl::queue& q, const bf16_t* down, const bf16_t* inj_w, const float* normed,
+                            float* lora, float* inj, int rows, int lowrank, int hc_count, int wide,
+                            const std::vector<sycl::event>& deps);
+bool hc_down_tile_on();
+}
+
 // B: lora[r] = silu(down[r] . normed / hc) for r < lowrank, and (when inj_w)
 // inj[c] = inject[c] . normed.  One work-group per output row, its K split
 // between the work-group's sub-groups, two 16-byte loads in flight per lane
@@ -2552,6 +2560,9 @@ sycl::event launch_hc_down_inject1(sycl::queue& q, const bf16_t* down, const bf1
     if (sgrow)
         return launch_hc_down_inject1_sg(q, down, inj_w, normed, lora, inj, lowrank,
                                          hc_count, wide, deps);
+    // 12-08: two output rows a work-group (hc_down_tiled_t), the same sums bit for bit
+    if (hc_down_tile_on())
+        return hc_down_tiled_t<2, 1>(q, down, inj_w, normed, lora, inj, 1, lowrank, hc_count, wide, deps);
     const int rows = lowrank + (inj_w ? hc_count : 0);
     constexpr int WG = WG_SUBGROUPS * SG_SIZE, STEP = WG * 8;
     return q.submit([&](sycl::handler& h) {
@@ -2724,6 +2735,118 @@ sycl::event launch_hc_up_mean1_sg(sycl::queue& q, const bf16_t* up, const float*
 // ---------------------------------------------------------------------
 namespace {
 constexpr int kHcRowsMax = 8;
+
+// B tiled (12-08): RO output rows a work-group instead of one.  Every work-group of B reads ALL the rows'
+// normed vectors (40 KB each, fp32) to dot them with its weight row: at 8 rows and 324 output rows that is
+// ~104 MB of cache reads a mix against 6.6 MB of weights -- the HC's growth with the verify's row count
+// (4.8 ms at 2 rows -> 8.4 at 8, two B70s TP, g7-vtime).  RO rows share each normed load.  Each output's
+// arithmetic is unchanged: the same lane walks the same k in the same order into its own a0 / a1, the same
+// group reduction -- bit for bit what the one-row-a-group kernels give.  GRIMOIRE_HC_DOWN_TILE=0 = those.
+template <int RO, int MRX>
+sycl::event hc_down_tiled_t(sycl::queue& q, const bf16_t* down, const bf16_t* inj_w, const float* normed,
+                            float* lora, float* inj, int rows, int lowrank, int hc_count, int wide,
+                            const std::vector<sycl::event>& deps) {
+    const int nout = lowrank + (inj_w ? hc_count : 0);
+    const int ngr = (nout + RO - 1) / RO;
+    constexpr int WG = WG_SUBGROUPS * SG_SIZE, STEP = WG * 8;
+    return q.submit([&](sycl::handler& h) {
+        h.depends_on(deps);
+        h.parallel_for(sycl::nd_range<1>(size_t(ngr) * WG, WG),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+                const int r0 = int(it.get_group(0)) * RO, lid = int(it.get_local_id(0));
+                const bf16_t* wr[RO];
+                bool onr[RO];
+                #pragma unroll
+                for (int o = 0; o < RO; ++o) {
+                    const int r = r0 + o;
+                    onr[o] = r < nout;
+                    const int rr = onr[o] ? r : r0;               // a valid row to read; its sums are dropped
+                    wr[o] = rr >= lowrank ? inj_w + int64_t(rr - lowrank) * wide : down + int64_t(rr) * wide;
+                }
+                auto dot8 = [&](const sycl::uint4 v, const float* xv, float acc) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t u = v[j];
+                        acc = sycl::fma(sycl::bit_cast<float>(u << 16), xv[2 * j], acc);
+                        acc = sycl::fma(sycl::bit_cast<float>(u & 0xFFFF0000u), xv[2 * j + 1], acc);
+                    }
+                    return acc;
+                };
+                auto ld8 = [&](const float* p, float* xv) {
+                    const sycl::float4 x0 = *reinterpret_cast<const sycl::float4*>(p);
+                    const sycl::float4 x1 = *reinterpret_cast<const sycl::float4*>(p + 4);
+                    xv[0] = x0[0]; xv[1] = x0[1]; xv[2] = x0[2]; xv[3] = x0[3];
+                    xv[4] = x1[0]; xv[5] = x1[1]; xv[6] = x1[2]; xv[7] = x1[3];
+                };
+                float a0[RO][MRX], a1[RO][MRX];
+                #pragma unroll
+                for (int o = 0; o < RO; ++o) {
+                    #pragma unroll
+                    for (int m = 0; m < MRX; ++m) { a0[o][m] = 0.0f; a1[o][m] = 0.0f; }
+                }
+                int k = lid * 8;
+                for (; k + STEP < wide; k += 2 * STEP) {
+                    sycl::uint4 v0[RO], v1[RO];
+                    #pragma unroll
+                    for (int o = 0; o < RO; ++o) {
+                        v0[o] = *reinterpret_cast<const sycl::uint4*>(wr[o] + k);
+                        v1[o] = *reinterpret_cast<const sycl::uint4*>(wr[o] + k + STEP);
+                    }
+                    #pragma unroll
+                    for (int m = 0; m < MRX; ++m) {
+                        if (m < rows) {
+                            const float* nm = normed + int64_t(m) * wide;
+                            float x0[8], x1[8];
+                            ld8(nm + k, x0);
+                            ld8(nm + k + STEP, x1);
+                            #pragma unroll
+                            for (int o = 0; o < RO; ++o) {
+                                a0[o][m] = dot8(v0[o], x0, a0[o][m]);
+                                a1[o][m] = dot8(v1[o], x1, a1[o][m]);
+                            }
+                        }
+                    }
+                }
+                if (k < wide) {
+                    sycl::uint4 v0[RO];
+                    #pragma unroll
+                    for (int o = 0; o < RO; ++o) v0[o] = *reinterpret_cast<const sycl::uint4*>(wr[o] + k);
+                    #pragma unroll
+                    for (int m = 0; m < MRX; ++m) {
+                        if (m < rows) {
+                            float x0[8];
+                            ld8(normed + int64_t(m) * wide + k, x0);
+                            #pragma unroll
+                            for (int o = 0; o < RO; ++o) a0[o][m] = dot8(v0[o], x0, a0[o][m]);
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int o = 0; o < RO; ++o) {
+                    if (!onr[o]) continue;                        // uniform over the group
+                    const int r = r0 + o;
+                    const bool is_inj = r >= lowrank;
+                    #pragma unroll
+                    for (int m = 0; m < MRX; ++m) {
+                        if (m < rows) {
+                            const float d = sycl::reduce_over_group(it.get_group(), a0[o][m] + a1[o][m], sycl::plus<float>());
+                            if (lid == 0) {
+                                if (is_inj) inj[int64_t(m) * hc_count + (r - lowrank)] = d;
+                                else {
+                                    const float v = d / float(hc_count);
+                                    lora[int64_t(m) * lowrank + r] = v / (1.0f + sycl::exp(-v));
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+    });
+}
+bool hc_down_tile_on() {
+    static const bool on = [] { const char* e = std::getenv("GRIMOIRE_HC_DOWN_TILE"); return !(e && *e == '0'); }();
+    return on;
+}
 }
 
 // A over rows: one work-group per (row, stream).
@@ -2812,6 +2935,8 @@ sycl::event launch_hc_down_inject_rows(sycl::queue& q, const bf16_t* down, const
                                        m == 0 ? deps : std::vector<sycl::event>{});
         return e;
     }
+    if (hc_down_tile_on())
+        return hc_down_tiled_t<2, kHcRowsMax>(q, down, inj_w, normed, lora, inj, rows, lowrank, hc_count, wide, deps);
     const int nout = lowrank + (inj_w ? hc_count : 0);
     constexpr int WG = WG_SUBGROUPS * SG_SIZE, STEP = WG * 8;
     return q.submit([&](sycl::handler& h) {
