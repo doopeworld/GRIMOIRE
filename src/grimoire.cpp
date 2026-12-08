@@ -54,6 +54,7 @@
 #include "b70/qwen4_exp.hpp"
 #include "b70/nvfp4.hpp"
 #include "b70/tiered_moe.hpp"
+#include "b70/fn_moe_nv.hpp"
 #include "b70/cpu_experts.hpp"
 #include "b70/expert_heat.hpp"
 #include "b70/tensor_layout.hpp"
@@ -2973,6 +2974,8 @@ struct Grimoire {
     size_t    tm_vram_bytes = 0, tm_host_bytes = 0;
     uint8_t*  tm_stage = nullptr;       // pinned staging for VRAM-bound blocks
     sycl_bf16* tm_scratch = nullptr;    // prefill: one expert's bf16 VNNI weight
+    uint8_t* tm_fn_tab = nullptr; size_t tm_fn_cap = 0;   // GRIMOIRE_TMOE_GROUPED launch tables (device)
+    std::vector<uint8_t> tm_fn_host;
     // prefill scratch, grown on demand: tm_cap permuted rows (one route group),
     // tm_icap route-table entries (M * top_k)
     size_t    tm_cap = 0, tm_icap = 0;
@@ -19717,6 +19720,143 @@ bool Grimoire::tiered_moe_prefill(const LayerDev& d, const float* x, const int32
             copy(d, hl[size_t(j + S)], G + size_t(j + S), copied[size_t(j + S)]);
     };
     int hj = 0;             // next ring position, in hl order
+    // GRIMOIRE_TMOE_GROUPED=1 (12-07): every expert of a launch in ONE grouped ESIMD GEMM per projection
+    // (src/fn_moe_nv.cpp, Inkling's prompt-expert kernel) instead of four launches an expert: the VRAM experts of a
+    // route group in one launch pair, the RAM experts in ring batches of half the ring (the other half copies).
+    static const bool grouped_env = [] { const char* e = std::getenv("GRIMOIRE_TMOE_GROUPED"); return e && *e == '1'; }();
+    if (grouped_env && b70::fn_moe_nv_supported(2 * I, H) && b70::fn_moe_nv_supported(H, I)) {
+        const int Bt = std::max(1, S / 2);
+        // pass 1: the launch plan (the same walk as pass 2, positions counted without copying)
+        struct Ln { size_t gi; int u0, U, t0, T; bool ram; };
+        std::vector<Ln> plan;
+        std::vector<uint64_t> tb64;            // [upay_gu | uscl_gu | upay_dn | uscl_dn] per unit, filled below
+        std::vector<uint64_t> pgu, sgu, pdn, sdn;
+        std::vector<float> ogu, o2gu, odn;
+        std::vector<int> uinfo, tiles;
+        auto unit = [&](int e, const uint8_t* blk, size_t rel) {
+            pgu.push_back(uint64_t(reinterpret_cast<uintptr_t>(blk + tm_lay.gu_p)));
+            sgu.push_back(uint64_t(reinterpret_cast<uintptr_t>(blk + tm_lay.gu_s)));
+            pdn.push_back(uint64_t(reinterpret_cast<uintptr_t>(blk + tm_lay.dn_p)));
+            sdn.push_back(uint64_t(reinterpret_cast<uintptr_t>(blk + tm_lay.dn_s)));
+            ogu.push_back(d.tm_gs[size_t(3) * e]); o2gu.push_back(d.tm_gs[size_t(3) * e + 1]);
+            odn.push_back(d.tm_gs[size_t(3) * e + 2]);
+            const int u = int(ogu.size()) - 1;
+            uinfo.push_back(0); uinfo.push_back(int(rel)); uinfo.push_back(count[size_t(e)]);
+            for (int mb = 0; mb * 512 < count[size_t(e)]; ++mb) { tiles.push_back(u); tiles.push_back(mb); }
+        };
+        {
+            int pj = 0, rfirst = 0;
+            for (size_t gi = 0; gi < grp.size(); ++gi) {
+                const Group& g = grp[gi];
+                Ln v{gi, int(ogu.size()), 0, int(tiles.size() / 2), 0, false};
+                for (size_t j = g.j0; j < g.j1; ++j) {
+                    const int e = ord[j];
+                    if (d.tm_tier_h[size_t(e)] == 0) unit(e, d.tm_hptr[size_t(e)], size_t(off[size_t(e)]) - g.p0);
+                }
+                v.U = int(ogu.size()) - v.u0; v.T = int(tiles.size() / 2) - v.t0;
+                if (v.U) plan.push_back(v);
+                Ln r{gi, int(ogu.size()), 0, int(tiles.size() / 2), 0, true};
+                for (size_t j = g.j0; j < g.j1; ++j) {
+                    const int e = ord[j];
+                    if (d.tm_tier_h[size_t(e)] != 1) continue;
+                    while (pj < nh && hl[size_t(pj)] != e) ++pj;
+                    if (pj >= nh) { std::fprintf(stderr, "tiered MoE: RAM expert %d not in the ring order\n", e); return false; }
+                    // a position S past the batch's first shares its slot / is copied after it: next batch
+                    if (int(ogu.size()) > r.u0 && pj >= rfirst + S) {
+                        r.U = int(ogu.size()) - r.u0; r.T = int(tiles.size() / 2) - r.t0; plan.push_back(r);
+                        r = Ln{gi, int(ogu.size()), 0, int(tiles.size() / 2), 0, true};
+                    }
+                    if (int(ogu.size()) == r.u0) rfirst = pj;
+                    unit(e, slot(G + size_t(pj)), size_t(off[size_t(e)]) - g.p0);
+                    ++pj;
+                    if (int(ogu.size()) - r.u0 == Bt) {
+                        r.U = Bt; r.T = int(tiles.size() / 2) - r.t0; plan.push_back(r);
+                        r = Ln{gi, int(ogu.size()), 0, int(tiles.size() / 2), 0, true};
+                    }
+                }
+                r.U = int(ogu.size()) - r.u0; r.T = int(tiles.size() / 2) - r.t0;
+                if (r.U) plan.push_back(r);
+            }
+        }
+        // one upload: [pgu | sgu | pdn | sdn] (uint64), [ogu | o2gu | odn] (float), [uinfo | tiles] (int)
+        const size_t NU = ogu.size(), NT = tiles.size() / 2;
+        const size_t bytes = NU * 4 * 8 + NU * 3 * 4 + (NU * 3 + NT * 2) * 4 + 64;
+        if (bytes > tm_fn_cap) {
+            q.wait();
+            if (tm_fn_tab) sycl::free(tm_fn_tab, q);
+            tm_fn_cap = std::max(bytes, size_t(1) << 20);
+            tm_fn_tab = sycl::malloc_device<uint8_t>(tm_fn_cap, q);
+            if (!tm_fn_tab) { tm_fn_cap = 0; std::fprintf(stderr, "tiered MoE: grouped table allocation failed\n"); return false; }
+        }
+        tm_fn_host.resize(bytes);
+        uint8_t* hb = tm_fn_host.data();
+        size_t o = 0;
+        auto put = [&](const void* p, size_t n) { std::memcpy(hb + o, p, n); o += n; };
+        put(pgu.data(), NU * 8); put(sgu.data(), NU * 8); put(pdn.data(), NU * 8); put(sdn.data(), NU * 8);
+        put(ogu.data(), NU * 4); put(o2gu.data(), NU * 4); put(odn.data(), NU * 4);
+        put(uinfo.data(), NU * 12); put(tiles.data(), NT * 8);
+        q.memcpy(tm_fn_tab, hb, o).wait();
+        const uint64_t* dpgu = reinterpret_cast<const uint64_t*>(tm_fn_tab);
+        const uint64_t* dsgu = dpgu + NU; const uint64_t* dpdn = dsgu + NU; const uint64_t* dsdn = dpdn + NU;
+        const float* dogu = reinterpret_cast<const float*>(dsdn + NU);
+        const float* do2gu = dogu + NU; const float* dodn = do2gu + NU;
+        const int* duinfo = reinterpret_cast<const int*>(dodn + NU);
+        const int* dtiles = duinfo + NU * 3;
+        const uint32_t* lut = b70::fn_e2m1_pair_lut(q);
+        auto launch = [&](const Ln& l, const std::vector<sycl::event>& deps) -> sycl::event {
+            b70::FnNvArgs gu;
+            gu.Ne = 2 * I; gu.K = H; gu.rows_total = 2 * I;
+            gu.A = reinterpret_cast<const uint16_t*>(tm_xperm);
+            gu.tiles = dtiles + size_t(l.t0) * 2; gu.T = l.T;
+            // unit indices are global: tiles hold them; the tables start at unit 0
+            gu.uinfo = duinfo; gu.outer = dogu; gu.outer2 = do2gu; gu.lut = lut;
+            gu.upay = dpgu; gu.uscl = dsgu; gu.fnact = true;
+            gu.act = reinterpret_cast<uint16_t*>(tm_hbf);
+            sycl::event e = b70::fn_moe_nv_grouped(q, gu, deps);
+            b70::FnNvArgs dn;
+            dn.Ne = H; dn.K = I; dn.rows_total = H;
+            dn.A = reinterpret_cast<const uint16_t*>(tm_hbf); dn.out = tm_yperm;
+            dn.tiles = gu.tiles; dn.T = l.T; dn.uinfo = duinfo; dn.outer = dodn; dn.lut = lut;
+            dn.upay = dpdn; dn.uscl = dsdn;
+            return b70::fn_moe_nv_grouped(q, dn, {e});
+        };
+        // pass 2: issue (ring copies, permute / unpermute at group boundaries)
+        size_t li = 0;
+        for (size_t gi = 0; gi < grp.size(); ++gi) {
+            const Group& g = grp[gi];
+            launch_permute_rows_bf16(q, x, tm_ptoken + g.p0, tm_xperm, int(g.p1 - g.p0), H);
+            if (li < plan.size() && plan[li].gi == gi && !plan[li].ram) launch(plan[li++], {});
+            std::vector<int> bp;
+            auto flush = [&]() -> bool {
+                if (bp.empty()) return true;
+                if (li >= plan.size() || plan[li].gi != gi || !plan[li].ram || plan[li].U != int(bp.size())) {
+                    std::fprintf(stderr, "tiered MoE: grouped plan out of step\n"); return false;
+                }
+                std::vector<sycl::event> deps;
+                for (const int p : bp) deps.push_back(copied[size_t(p)]);
+                const sycl::event fin = launch(plan[li++], deps);
+                for (const int p : bp) {
+                    const size_t s = (G + size_t(p)) % size_t(S);
+                    tm_slot_ev[s] = fin; tm_slot_has[s] = 1;
+                }
+                for (const int p : bp) advance(p);
+                bp.clear();
+                return true;
+            };
+            for (size_t j = g.j0; j < g.j1; ++j) {
+                const int e = ord[j];
+                if (d.tm_tier_h[size_t(e)] != 1) continue;
+                while (hj < nh && hl[size_t(hj)] != e) advance(hj++);
+                if (!bp.empty() && hj >= bp.front() + S && !flush()) return false;
+                bp.push_back(hj++);
+                if (int(bp.size()) == Bt && !flush()) return false;
+            }
+            if (!flush()) return false;
+            launch_moe_unpermute_range(q, tm_yperm, tm_pinv, rwt, out, M, K, H,
+                                       int(g.p0), int(g.p1), gi > 0);
+        }
+        return true;
+    }
     for (size_t gi = 0; gi < grp.size(); ++gi) {
         const Group& g = grp[gi];
         launch_permute_rows_bf16(q, x, tm_ptoken + g.p0, tm_xperm, int(g.p1 - g.p0), H);
@@ -21172,6 +21312,7 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
                     launch_qsa_topk_blocks(q,lgt,bsel,sc,nb,BTK,vis,none);
                     qsalap(3);
                     static const bool qsa_gather=std::getenv("GRIMOIRE_QSA_GATHER")!=nullptr;
+                    static const bool qsa_sparse_env=[]{ const char* e=std::getenv("GRIMOIRE_QSA_SPARSE"); return e&&*e=='1'; }();
                     const int qwords=(nb+31)/32;
                     // 2026-11-18: prompt rows (not a verify) over their selected block lists (attention.cpp
                     // launch_qsa_prefill_list) -- OPT-IN, GRIMOIRE_QSA_PLIST=1.  MEASURED SLOWER (Flash-Next two B70s,
@@ -21220,6 +21361,12 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
                                 launch_flash_decode_qsa(q,ap,bsel+size_t(j)*BTK,BTK,none);
                                 launch_flash_merge(q,ap,none);
                             }
+                        } else if(qsa_sparse_env&&!vsm&&!seqb&&!kv_kmajor_flag()&&
+                                  b70::fn_qsa_prompt_ok(HD,QH,KVH,RAT,max_seq,BTK)) {
+                            // 12-07 GRIMOIRE_QSA_SPARSE=1: each row over its own selected blocks + tail on the
+                            // matrix units (src/fn_moe_nv.cpp), not the masked dense walk
+                            b70::fn_qsa_prompt(q,qv+rr*QH*HD,kc,vc,attn+rr*QH*HD,sc,sp,QH,KVH,max_seq,
+                                cfg.attn_softmax_scale(HD),bsel,BTK,none);
                         } else
                         launch_flash_prefill_qsa(q,qv+rr*QH*HD,kc,vc,attn+rr*QH*HD,
                             sc,sp,QH,KVH,HD,max_seq,cfg.attn_softmax_scale(HD),
