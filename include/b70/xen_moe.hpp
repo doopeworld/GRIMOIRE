@@ -24,6 +24,10 @@ struct MoeSpec {
     std::string prefix = "model.language_model.";
     std::string hits;              // optional GRIMOIRE_EXPERT_HITS file ([moe layer][expert] uint64): the hot set
     int threads = 8;               // host threads packing the experts
+    // the expert exchange (Xenithium's defaults: 32 spares, a round every 4 decode steps, 16 a layer, decay 0.98)
+    bool exchange = true;
+    int exchange_spares = 32, exchange_period = 4, exchange_budget = 16;
+    double exchange_decay = 0.98;
 };
 
 class Moe {
@@ -43,6 +47,9 @@ public:
     virtual void print_summary() const = 0;
     virtual size_t vram_bytes() const = 0;
     virtual uint32_t error_word(sycl::queue& q) = 0;   // != 0: a mailbox wait timed out
+    // Xenithium's expert exchange (arch/qwen38 model.cpp exchange_tick): call once per decode / verify step
+    virtual void tick(sycl::queue& q) = 0;
+    virtual void print_exchange() const = 0;
 };
 
 // nullptr + err on failure

@@ -15384,6 +15384,7 @@ const float* Grimoire::forward_qwen4_exp(int token) {
     power_gov_tick();
     tm_heat_step();                                     // GRIMOIRE_EXPERT_HEAT: a step boundary
     tm_lend_step();                                     // GRIMOIRE_EXPERT_LEND: a step boundary
+    if (xen_moe) xen_moe->tick(q);                      // Xenithium's expert exchange: a decode step
     // MTP head (mtp4): its caches at the previous position -- that token's backbone state
     // (kept at the end of the step that produced it) and this token
     if (mtp4.ok && pos > 0 && !pp_enabled()) {
@@ -20764,6 +20765,7 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
     // shared expert; two all-reduces per layer (as the decode step).
     if ((tp_ranked() && (!tp_mega || seqb)) || (pp_enabled() && seqb)) return false;
     tm_heat_step();                      // GRIMOIRE_EXPERT_HEAT: a step boundary (prompt, verify, batch step)
+    if (xen_moe && verify) xen_moe->tick(q);   // Xenithium's expert exchange: a verify step (prompt calls skip it)
     if (!verify && M > 64) tm_lend_return(false);   // GRIMOIRE_EXPERT_LEND: a prompt call needs its VRAM
     else tm_lend_step();
     const bool pp_later = pp_enabled() && pp_rank > 0;

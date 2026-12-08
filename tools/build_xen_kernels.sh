@@ -46,6 +46,7 @@ run k_xen_stubs icpx $FL -c "$R/src/xen/xen_stubs.cpp" -o "$O/k_xen_stubs.o"
 run k_xen_moe icpx $FL -c "$R/src/xen/xen_moe.cpp" -o "$O/k_xen_moe.o"
 run h_model_checkpoint $HOST -c "$T/src/model/checkpoint.cpp" -o "$O/h_model_checkpoint.o"
 run h_util_json $HOST -c "$T/src/util/json.cpp" -o "$O/h_util_json.o"
+run h_model_placement $HOST -c "$T/src/model/placement.cpp" -o "$O/h_model_placement.o"
 for f in "$T"/src/rt/*.cpp; do n=r_$(basename "${f%.cpp}"); run $n icpx $FL -c "$f" -o "$O/$n.o"; done
 wait
 if ls "$O"/*.failed >/dev/null 2>&1; then
