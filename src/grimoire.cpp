@@ -19988,7 +19988,7 @@ bool Grimoire::tiered_moe_cpu_rows(const LayerDev& d, const float* x, const int3
         px_x     = sycl::malloc_host<float>(size_t(M) * H, q);
         px_y     = sycl::malloc_host<float>(size_t(M) * H, q);
         px_dy    = sycl::malloc_device<float>(size_t(M) * H, q);
-        px_vexp  = sycl::malloc_device<int32_t>(R, q);
+        px_vexp  = sycl::malloc_device<int32_t>(2 * R, q);   // [R] VRAM routes, [R] their order by expert
         px_cap = (px_route && px_wt && px_x && px_y && px_dy && px_vexp) ? size_t(M) : 0;
         if (!px_cap) return false;
     }
@@ -20018,15 +20018,32 @@ bool Grimoire::tiered_moe_cpu_rows(const LayerDev& d, const float* x, const int3
         q.memcpy(px_wt, rwt, R * sizeof(float));
         ready = q.memcpy(px_x, x, size_t(M) * H * sizeof(float));
     }
+    // GRIMOIRE_VERIFY_SORT (12-08, default on; 0 = off): the routes ordered by expert and the expert kernels
+    // launched tile-major, so the rows that share an expert read it once from VRAM and again from cache
+    // (Xenithium's verify reads each unique expert once).  Same work-groups, same arithmetic -- bit for bit.
+    static const bool vsort = [] { const char* e = std::getenv("GRIMOIRE_VERIFY_SORT"); return !(e && *e == '0'); }();
+    const bool srt = vsort && M > 1;
     {
-        const uint8_t* tier = d.tm_tier_d; int32_t* ve = px_vexp;
-        q.parallel_for(sycl::range<1>(R), [=](sycl::id<1> i) {
-            const int e = rex[i];
-            ve[i] = (e >= 0 && tier[e] == 0) ? e : -1;
-        });
+        const uint8_t* tier = d.tm_tier_d; int32_t* ve = px_vexp; int32_t* pm = px_vexp + R;
+        const int Ri = int(R);
+        if (srt)
+            q.parallel_for(sycl::range<1>(R), [=](sycl::id<1> i) {
+                const int ii = int(i);
+                auto key = [=](int j) { const int e = rex[j]; return (e >= 0 && tier[e] == 0) ? e : 0x7fffffff; };
+                const int ki = key(ii);
+                ve[ii] = ki == 0x7fffffff ? -1 : ki;
+                int rk = 0;
+                for (int j = 0; j < Ri; ++j) { const int kj = key(j); rk += (kj < ki || (kj == ki && j < ii)) ? 1 : 0; }
+                pm[rk] = ii;
+            });
+        else
+            q.parallel_for(sycl::range<1>(R), [=](sycl::id<1> i) {
+                const int e = rex[i];
+                ve[i] = (e >= 0 && tier[e] == 0) ? e : -1;
+            });
     }
-    launch_tmoe_gate_up(q, tm_view(d), px_vexp, x, mh, M, {});
-    launch_tmoe_down(q, tm_view(d), px_vexp, rwt, mh, out, M, {});
+    launch_tmoe_gate_up(q, tm_view(d), px_vexp, x, mh, M, {}, srt ? px_vexp + R : nullptr);
+    launch_tmoe_down(q, tm_view(d), px_vexp, rwt, mh, out, M, {}, srt);
     rx_lap(0);
     // more GPU work for the time the host spends on the RAM experts (the verify's shared expert,
     // queued here as a decode step queues it), landing in `out` before their partial

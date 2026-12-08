@@ -80,11 +80,13 @@ struct TieredMoeView {
 //   y[M][H]    = sum_slot weight[slot] * (h[slot] W_down^T)
 sycl::event launch_tmoe_gate_up(sycl::queue& q, const TieredMoeView& v,
                                 const int32_t* d_expert, const float* x, float* h,
-                                int M, const std::vector<sycl::event>& deps);
+                                int M, const std::vector<sycl::event>& deps,
+                                const int32_t* perm = nullptr);   // routes sorted by expert: tile-major order
 sycl::event launch_tmoe_down(sycl::queue& q, const TieredMoeView& v,
                              const int32_t* d_expert, const float* d_weight,
                              const float* h, float* y, int M,
-                             const std::vector<sycl::event>& deps);
+                             const std::vector<sycl::event>& deps,
+                             bool tile_major = false);           // the rows of one output tile side by side
 
 // Prefill path, one expert: out[M][N] fp32 = A[M][K] (bf16 rows) x W^T,
 // W = the expert's gate_up (N = 2I, K = H; columns [0,I) scaled by s0 and

@@ -87,7 +87,8 @@ inline void load_x32(const float* g, float* xr) {
 template <int R, bool LEAN, bool GX = false>
 sycl::event tmoe_gate_up_r(sycl::queue& q, const TieredMoeView& v,
                            const int32_t* d_expert, const float* x, float* h,
-                           int M, const std::vector<sycl::event>& deps) {
+                           int M, const std::vector<sycl::event>& deps,
+                           const int32_t* perm = nullptr) {
     const NvExpertLayout L = v.lay;
     const int H = L.H, I = L.I, K = v.top_k;
     const int rows_per_wg = WG_SUBGROUPS * R;
@@ -95,6 +96,11 @@ sycl::event tmoe_gate_up_r(sycl::queue& q, const TieredMoeView& v,
     const size_t n_groups = size_t(M) * gpt;
     const uint8_t* const* eptr = v.eptr;
     const bool one_slot = LEAN && I % rows_per_wg == 0;
+    // perm (12-08, verify rows): the routes sorted by expert, launched tile-major -- every route of one expert
+    // reads the same weight rows in adjacent work-groups, so the repeats come from cache, not VRAM.  The same
+    // work-groups, the same arithmetic, only their order.
+    const bool srt = perm && one_slot;
+    const int ntile = one_slot ? I / rows_per_wg : 1, MK = M * K;
     return q.submit([&](sycl::handler& hc) {
         hc.depends_on(deps);
         sycl::local_accessor<float, 1> slmx(GX ? size_t(1) : size_t(H), hc);
@@ -105,8 +111,10 @@ sycl::event tmoe_gate_up_r(sycl::queue& q, const TieredMoeView& v,
             [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
                 const int lid = int(it.get_local_id(0));
                 const int lsz = WG_SUBGROUPS * SG_SIZE;
-                const int token = int(it.get_group(0)) / gpt;
-                const int lg    = int(it.get_group(0)) % gpt;
+                const int g0 = int(it.get_group(0));
+                const int pr = srt ? perm[g0 % MK] : 0;
+                const int token = srt ? pr / K : g0 / gpt;
+                const int lg    = srt ? (pr % K) * ntile + g0 / MK : g0 % gpt;
                 if (one_slot) {
                     const int wrow = lg * rows_per_wg;
                     if (wrow < K * I && d_expert[int64_t(token) * K + wrow / I] < 0) {
@@ -187,11 +195,13 @@ template <int R, bool LEAN, bool GX = false>
 sycl::event tmoe_down_r(sycl::queue& q, const TieredMoeView& v,
                         const int32_t* d_expert, const float* d_weight,
                         const float* h, float* y, int M,
-                        const std::vector<sycl::event>& deps) {
+                        const std::vector<sycl::event>& deps, bool tile_major = false) {
     const NvExpertLayout L = v.lay;
     const int H = L.H, I = L.I, K = v.top_k;
     const int rows_per_wg = WG_SUBGROUPS * R;
     const int gpt = (H + rows_per_wg - 1) / rows_per_wg;
+    // tile_major (12-08, verify rows): every row's work-group for one output tile side by side, so the rows
+    // that share an expert read its weight rows from cache.  The same work, only the order.
     const size_t n_groups = size_t(M) * gpt;
     const uint8_t* const* eptr = v.eptr;
     return q.submit([&](sycl::handler& hc) {
@@ -204,8 +214,8 @@ sycl::event tmoe_down_r(sycl::queue& q, const TieredMoeView& v,
             [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
                 const int lid = int(it.get_local_id(0));
                 const int lsz = WG_SUBGROUPS * SG_SIZE;
-                const int token = int(it.get_group(0)) / gpt;
-                const int lg    = int(it.get_group(0)) % gpt;
+                const int token = tile_major ? int(it.get_group(0)) % M : int(it.get_group(0)) / gpt;
+                const int lg    = tile_major ? int(it.get_group(0)) / M : int(it.get_group(0)) % gpt;
                 const float* ht = h + int64_t(token) * K * I;
                 uint32_t act = 0;                  // LEAN: the slots the loop below reads
                 if (LEAN) {
@@ -290,21 +300,21 @@ static bool tmoe_gx() {
 
 sycl::event launch_tmoe_gate_up(sycl::queue& q, const TieredMoeView& v,
                                 const int32_t* d_expert, const float* x, float* h,
-                                int M, const std::vector<sycl::event>& deps) {
+                                int M, const std::vector<sycl::event>& deps, const int32_t* perm) {
     if (tmoe_lean() && tmoe_gx() && v.lay.H % 32 == 0)
-        return tmoe_gate_up_r<2, true, true>(q, v, d_expert, x, h, M, deps);
-    if (tmoe_lean()) return tmoe_gate_up_r<2, true>(q, v, d_expert, x, h, M, deps);
+        return tmoe_gate_up_r<2, true, true>(q, v, d_expert, x, h, M, deps, perm);
+    if (tmoe_lean()) return tmoe_gate_up_r<2, true>(q, v, d_expert, x, h, M, deps, perm);
     return tmoe_gate_up_r<2, false>(q, v, d_expert, x, h, M, deps);
 }
 
 sycl::event launch_tmoe_down(sycl::queue& q, const TieredMoeView& v,
                              const int32_t* d_expert, const float* d_weight,
                              const float* h, float* y, int M,
-                             const std::vector<sycl::event>& deps) {
+                             const std::vector<sycl::event>& deps, bool tile_major) {
     if (tmoe_lean() && tmoe_gx() && v.top_k <= 32 && v.lay.I % 32 == 0)
-        return tmoe_down_r<4, true, true>(q, v, d_expert, d_weight, h, y, M, deps);
-    if (tmoe_lean() && v.top_k <= 32) return tmoe_down_r<4, true>(q, v, d_expert, d_weight, h, y, M, deps);
-    return tmoe_down_r<2, false>(q, v, d_expert, d_weight, h, y, M, deps);
+        return tmoe_down_r<4, true, true>(q, v, d_expert, d_weight, h, y, M, deps, tile_major);
+    if (tmoe_lean() && v.top_k <= 32) return tmoe_down_r<4, true>(q, v, d_expert, d_weight, h, y, M, deps, tile_major);
+    return tmoe_down_r<2, false>(q, v, d_expert, d_weight, h, y, M, deps, tile_major);
 }
 
 } // namespace b70
