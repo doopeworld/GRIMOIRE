@@ -15860,12 +15860,25 @@ const float* Grimoire::forward_qwen4_exp(int token) {
                 tld(i, ".sh-swiglu");
                 ffn_gemv(d, false, s.sh_g, s.sh_out, none);
                 tld(i, ".sh-dn");
+                // 12-08: the gate's scale and the add in one launch (GRIMOIRE_SH_FUSE=0 = two), the same roundings
+                static const bool sh_fuse = [] { const char* e = std::getenv("GRIMOIRE_SH_FUSE"); return !(e && *e == '0'); }();
                 if (d.has_sh_gate) {
                     gemv_any(d.sh_gate_q, s.h2, s.sh_gate_val, none);
                     tld(i, ".sh-gate");
-                    launch_scale_by_sigmoid(q, s.sh_out, s.sh_gate_val, H, none);
-                    tld(i, ".sh-scale");
-                }
+                    if (sh_fuse) {
+                        float* dst = q4_pend; float* xs = s.sh_out; const float* g = s.sh_gate_val;
+                        q.parallel_for(sycl::range<1>(size_t(H)), [=](sycl::id<1> id) {
+                            #pragma clang fp contract(off)
+                            const float v = xs[id[0]] * (1.0f / (1.0f + sycl::exp(-g[0])));
+                            xs[id[0]] = v;
+                            dst[id[0]] = dst[id[0]] + v;
+                        });
+                    } else {
+                        launch_scale_by_sigmoid(q, s.sh_out, s.sh_gate_val, H, none);
+                        tld(i, ".sh-scale");
+                        launch_add(q, q4_pend, s.sh_out, H, none);
+                    }
+                } else
                 launch_add(q, q4_pend, s.sh_out, H, none);
                 tld(i, ".sh-add");
             }
