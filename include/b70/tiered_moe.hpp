@@ -73,6 +73,10 @@ struct TieredMoeView {
     NvExpertLayout lay;
     const uint8_t* const* eptr = nullptr;   // device array [E] of block pointers
     int E = 0, top_k = 0;
+    // 12-08: the route filter inside the kernels (was its own launch a layer): tier_mode 1 = only experts with
+    // tier[e] == 0 (VRAM; the CPU computes the RAM ones), 2 = all but tier 2 (another rank's); 0 = none
+    const uint8_t* tier = nullptr;
+    int tier_mode = 0;
 };
 
 // Decode (and small-M) path: two launches per layer, like launch_moe_*.

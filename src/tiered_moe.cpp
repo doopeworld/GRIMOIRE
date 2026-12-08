@@ -84,6 +84,13 @@ inline void load_x32(const float* g, float* xr) {
 // one the CPU computes) writes its zeros and leaves before it stages the activation and builds
 // the decode tables -- ~55% of the work-groups in a two-card decode step.  Same arithmetic for
 // every row that is computed.
+// the route filter of TieredMoeView::tier_mode (1: VRAM experts only, 2: this rank's experts only)
+static inline int tmoe_eff(int e, const uint8_t* tr, int tmode) {
+    if (e < 0 || tmode == 0) return e;
+    const uint8_t t = tr[e];
+    return (tmode == 1 ? t == 0 : t != 2) ? e : -1;
+}
+
 template <int R, bool LEAN, bool GX = false>
 sycl::event tmoe_gate_up_r(sycl::queue& q, const TieredMoeView& v,
                            const int32_t* d_expert, const float* x, float* h,
@@ -95,6 +102,7 @@ sycl::event tmoe_gate_up_r(sycl::queue& q, const TieredMoeView& v,
     const int gpt = (K * I + rows_per_wg - 1) / rows_per_wg;
     const size_t n_groups = size_t(M) * gpt;
     const uint8_t* const* eptr = v.eptr;
+    const uint8_t* const tr = v.tier; const int tmode = tr ? v.tier_mode : 0;
     const bool one_slot = LEAN && I % rows_per_wg == 0;
     // perm (12-08, verify rows): the routes sorted by expert, launched tile-major -- every route of one expert
     // reads the same weight rows in adjacent work-groups, so the repeats come from cache, not VRAM.  The same
@@ -117,7 +125,7 @@ sycl::event tmoe_gate_up_r(sycl::queue& q, const TieredMoeView& v,
                 const int lg    = srt ? (pr % K) * ntile + g0 / MK : g0 % gpt;
                 if (one_slot) {
                     const int wrow = lg * rows_per_wg;
-                    if (wrow < K * I && d_expert[int64_t(token) * K + wrow / I] < 0) {
+                    if (wrow < K * I && tmoe_eff(d_expert[int64_t(token) * K + wrow / I], tr, tmode) < 0) {
                         if (lid < rows_per_wg && wrow + lid < K * I)
                             h[int64_t(token) * K * I + wrow + lid] = 0.0f;
                         return;
@@ -148,7 +156,7 @@ sycl::event tmoe_gate_up_r(sycl::queue& q, const TieredMoeView& v,
                     gp[r] = up[r] = gs[r] = us[r] = nullptr;
                     if (!on[r]) continue;
                     const int slot = sr / I, i = sr % I;
-                    const int e = d_expert[int64_t(token) * K + slot];
+                    const int e = tmoe_eff(d_expert[int64_t(token) * K + slot], tr, tmode);
                     if (e < 0) { on[r] = false; continue; }
                     const uint8_t* blk = eptr[e];
                     gp[r] = blk + L.gu_p + size_t(i) * (H / 2);
@@ -204,6 +212,7 @@ sycl::event tmoe_down_r(sycl::queue& q, const TieredMoeView& v,
     // that share an expert read its weight rows from cache.  The same work, only the order.
     const size_t n_groups = size_t(M) * gpt;
     const uint8_t* const* eptr = v.eptr;
+    const uint8_t* const tr = v.tier; const int tmode = tr ? v.tier_mode : 0;
     return q.submit([&](sycl::handler& hc) {
         hc.depends_on(deps);
         sycl::local_accessor<float, 1> slmh(GX ? size_t(1) : size_t(K) * I, hc);
@@ -221,7 +230,7 @@ sycl::event tmoe_down_r(sycl::queue& q, const TieredMoeView& v,
                 if (LEAN) {
                     for (int s = 0; s < K; ++s) {
                         const int64_t rt = int64_t(token) * K + s;
-                        if (d_expert[rt] >= 0 && d_weight[rt] != 0.0f) act |= 1u << s;
+                        if (tmoe_eff(d_expert[rt], tr, tmode) >= 0 && d_weight[rt] != 0.0f) act |= 1u << s;
                     }
                     if (!act) {
                         const int o = lg * rows_per_wg + lid;
@@ -250,7 +259,7 @@ sycl::event tmoe_down_r(sycl::queue& q, const TieredMoeView& v,
                 for (int r = 0; r < R; ++r) total[r] = 0.0f;
                 for (int slot = 0; slot < K; ++slot) {
                     const int64_t route = int64_t(token) * K + slot;
-                    const int   e  = d_expert[route];
+                    const int   e  = tmoe_eff(d_expert[route], tr, tmode);
                     const float rw = d_weight[route];
                     if (e < 0 || rw == 0.0f) continue;
                     const uint8_t* blk = eptr[e];

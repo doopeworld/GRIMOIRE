@@ -4432,6 +4432,15 @@ struct Grimoire {
     TieredMoeView tm_view(const LayerDev& d) const {
         return TieredMoeView{tm_lay, d.tm_eptr, cfg.n_experts, cfg.top_k};
     }
+    // 12-08: the experts' kernels filter the routes by tier themselves (1 = VRAM only, 2 = this rank's) -- one
+    // launch a MoE layer fewer than a filter kernel into cx_vexp / px_vexp.  GRIMOIRE_TMOE_FILTER=0 = the kernel.
+    static bool tmoe_filter_on() {
+        static const bool on = [] { const char* e = std::getenv("GRIMOIRE_TMOE_FILTER"); return !(e && *e == '0'); }();
+        return on;
+    }
+    TieredMoeView tm_view_f(const LayerDev& d, int mode) const {
+        TieredMoeView v = tm_view(d); v.tier = d.tm_tier_d; v.tier_mode = mode; return v;
+    }
     bf16_t* muse_zero = nullptr;           // zeroed weight -> scaleless (1+0) norm
     // gemma-4's v_norm is Gemma4RMSNorm(head_dim, eps, with_scale=False):
     // a norm with NO weight parameter, i.e. scale 1.  gemma-4 runs on the
@@ -15798,6 +15807,11 @@ const float* Grimoire::forward_qwen4_exp(int token) {
                     cx_ready = q.memcpy(cx_x, s.h2, size_t(H) * sizeof(float));
                 }
                 tld(i, ".ksend");
+                if (tmoe_filter_on()) {
+                    launch_tmoe_gate_up(q, tm_view_f(d, 1), s.d_expert, s.h2, s.moe_h, 1, none);
+                    tld(i, ".gu");
+                    launch_tmoe_down(q, tm_view_f(d, 1), s.d_expert, s.d_weight, s.moe_h, q4_pend, 1, none);
+                } else {
                 const int32_t* re = s.d_expert; const uint8_t* tier = d.tm_tier_d;
                 int32_t* ve = cx_vexp;
                 q.parallel_for(sycl::range<1>(size_t(K)), [=](sycl::id<1> k) {
@@ -15809,10 +15823,15 @@ const float* Grimoire::forward_qwen4_exp(int token) {
                 tld(i, ".gu");
                 launch_tmoe_down(q, tm_view(d), cx_vexp, s.d_weight, s.moe_h,
                                  q4_pend, 1, none);
+                }
                 tld(i, ".dn");
             } else if (d.tiered && d.tm_ep) {
                 // this rank's experts only (VRAM, or RAM read over PCIe)
                 const int K = cfg.top_k;
+                if (tmoe_filter_on()) {
+                    launch_tmoe_gate_up(q, tm_view_f(d, 2), s.d_expert, s.h2, s.moe_h, 1, none);
+                    launch_tmoe_down(q, tm_view_f(d, 2), s.d_expert, s.d_weight, s.moe_h, q4_pend, 1, none);
+                } else {
                 const int32_t* re = s.d_expert; const uint8_t* tier = d.tm_tier_d;
                 int32_t* ve = cx_vexp;
                 q.parallel_for(sycl::range<1>(size_t(K)), [=](sycl::id<1> k) {
@@ -15822,6 +15841,7 @@ const float* Grimoire::forward_qwen4_exp(int token) {
                 launch_tmoe_gate_up(q, tm_view(d), cx_vexp, s.h2, s.moe_h, 1, none);
                 launch_tmoe_down(q, tm_view(d), cx_vexp, s.d_weight, s.moe_h,
                                  q4_pend, 1, none);
+                }
             } else if (d.tiered) {
                 launch_tmoe_gate_up(q, tm_view(d), s.d_expert, s.h2, s.moe_h, 1, none);
                 launch_tmoe_down(q, tm_view(d), s.d_expert, s.d_weight, s.moe_h,
@@ -20031,6 +20051,10 @@ bool Grimoire::tiered_moe_cpu_rows(const LayerDev& d, const float* x, const int3
     // MEASURED 12-08 two B70s TP, Flash-Next DFlash2 served bench, same texts: on code 93.8 / prose 62.2, off 99.1 / 62.6.
     static const bool vsort = [] { const char* e = std::getenv("GRIMOIRE_VERIFY_SORT"); return e && *e == '1'; }();
     const bool srt = vsort && M > 1;
+    if (!srt && tmoe_filter_on()) {
+        launch_tmoe_gate_up(q, tm_view_f(d, 1), rex, x, mh, M, {});
+        launch_tmoe_down(q, tm_view_f(d, 1), rex, rwt, mh, out, M, {});
+    } else {
     {
         const uint8_t* tier = d.tm_tier_d; int32_t* ve = px_vexp; int32_t* pm = px_vexp + R;
         const int Ri = int(R);
@@ -20052,6 +20076,7 @@ bool Grimoire::tiered_moe_cpu_rows(const LayerDev& d, const float* x, const int3
     }
     launch_tmoe_gate_up(q, tm_view(d), px_vexp, x, mh, M, {}, srt ? px_vexp + R : nullptr);
     launch_tmoe_down(q, tm_view(d), px_vexp, rwt, mh, out, M, {}, srt);
+    }
     rx_lap(0);
     // more GPU work for the time the host spends on the RAM experts (the verify's shared expert,
     // queued here as a decode step queues it), landing in `out` before their partial
