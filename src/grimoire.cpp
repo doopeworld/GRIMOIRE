@@ -20102,7 +20102,11 @@ bool Grimoire::tiered_moe_cpu_rows(const LayerDev& d, const float* x, const int3
     uint64_t ftag = 0;
     // DFlash2 (12-03 prototype) left the fold off; GRIMOIRE_DFLASH_VERIFY_FOLD=1 (12-07) tries it
     static const bool dfold = [] { const char* e = std::getenv("GRIMOIRE_DFLASH_VERIFY_FOLD"); return e && *e == '1'; }();
-    if (fold_tag && fold_add && vfold && (!dflash2.ok || dfold) && tm_heat_moves == 0)
+    // The heat engine kept the fold off: its send was a copy that could queue behind the engine's expert copies.
+    // Through the card-to-card mailbox nothing is copied (the exchange kernel reads the CPU partial itself), so
+    // the fold stays on there (12-08: heat 8 under TP -- code 106.6 -- and fold -- code 92.0 -> 96.6 -- together).
+    if (fold_tag && fold_add && vfold && (!dflash2.ok || dfold) &&
+        (tm_heat_moves == 0 || tp_mbx.fits(size_t(M) * H, false)))
         ftag = tp_small_ar_send(out, size_t(M) * H);
     if (fold_tag) *fold_tag = ftag;
     if (fold_add) *fold_add = nullptr;
