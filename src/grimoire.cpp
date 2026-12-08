@@ -20880,6 +20880,13 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
     // the pointer and not the format decides), rule 4 (a W4A8 tile is
     // 256 wide in N and does not clamp) and rule 5 (a short prompt takes
     // the 16-row tile, not the 128-row one).
+    // GRIMOIRE_VERIFY_XB_SHARE (12-08, default on; =0 off): a verify's small-M projections that read the SAME
+    // input (DeltaNet qkv / ab / z, attention q / k / v, router / shared expert) convert it to bf16 once, not once a
+    // projection -- the bf16 copy (xb) is reused while nothing rewrote the input: hc_mix (the only writer of the
+    // block inputs) and every other writer of xb reset xb_src.  Same numbers, ~190 fewer launches a step.
+    static const bool xb_share = [] { const char* e = std::getenv("GRIMOIRE_VERIFY_XB_SHARE"); return !(e && *e == '0'); }();
+    const float* xb_src = nullptr;
+    size_t xb_len = 0;
     auto mm = [&](const DevQuant& w, const float* x, float* y) {
         if (!ok) return;
         if (w.w.N <= 0) { ok = false; return; }
@@ -20901,7 +20908,12 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
                 const bool bf = !dn && !i4 && !f8 && !nq && bf16_smallm_ok(w.w, MR, xb, y);
                 const bool mx = !dn && !i4 && !f8 && !nq && !bf && mxfp4_smallm_ok(w.w, MR, xb, y);
                 if (dn || i4 || f8 || nq || bf || mx) {
-                    launch_f32_to_bf16(q, x, xb, size_t(MR) * w.w.K, none);
+                    const size_t nxb = size_t(MR) * w.w.K;
+                    if (!(xb_share && x == xb_src && nxb == xb_len)) {
+                        launch_f32_to_bf16(q, x, xb, nxb, none);
+                        xb_src = xb_share ? x : nullptr;
+                        xb_len = nxb;
+                    }
                     if (dn) onednn_gemm(q, w.w, xb, y, MR, false);
                     else if (i4) launch_int4_smallm(q, w.w, xb, y, MR);
                     else if (f8) launch_fp8_smallm(q, w.w, xb, y, MR);
@@ -20933,6 +20945,7 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
                 gemv_any(w, x + size_t(r) * w.w.K, y + size_t(r) * w.w.N, none);
             return;
         }
+        xb_src = nullptr;
         launch_f32_to_bf16(q, x, xb, size_t(MR) * w.w.K, none);
         if (q4_dense_f32 && w.w.fmt == Fmt::MXFP4) {
             q4_dense_f32(&q, xb, w.w.payload,
@@ -20986,6 +20999,7 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
     auto hc_mix = [&](const LayerDev::HCDev& hc, const float* pblk,
                       const float* pin, float* inj_out, float* block_out) {
         if (!ok) return;
+        xb_src = nullptr;               // it rewrites a block input (GRIMOIRE_VERIFY_XB_SHARE)
         // verify rows: forward_qwen4_exp's fused mix (combine + norm, down + inject, up + mean), row by
         // row -- a decode step's three kernels and numbers, not seven prompt launches whose two GEMMs
         // are narrow (N = hc_lowrank) or short (K = hc_lowrank)
@@ -21697,6 +21711,7 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
             if(hi4||hf8||hnq||hbf||hmx) vlog=df(size_t(M)*size_t(HN));
             if(vlog){
                 mem.push_back(vlog);
+                xb_src = nullptr;
                 launch_f32_to_bf16(q,blk_in,xb,size_t(M)*H,none);
                 if(hi4) launch_int4_smallm(q,lm_head.w,xb,vlog,M);
                 else if(hf8) launch_fp8_smallm(q,lm_head.w,xb,vlog,M);
