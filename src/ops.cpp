@@ -3126,6 +3126,250 @@ sycl::event launch_hc_inject_rows(sycl::queue& q, const bf16_t* inj_w, const flo
     });
 }
 
+// ---------------------------------------------------------------------
+// int8 hyper-connection mixes (12-08, GRIMOIRE_HC_INT8=1; kernels.hpp).  The bf16 kernels above with an 8-byte
+// load of 8 int8 weights where they load 16 bytes of 8 bf16, and the row's scale applied to the reduced sum.
+// ---------------------------------------------------------------------
+namespace {
+inline float hc_dot8_i8(const sycl::uint2 v, const float* xv, float acc) {
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const uint32_t u = v[h];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            acc = sycl::fma(float(int32_t(u << (24 - 8 * j)) >> 24), xv[4 * h + j], acc);
+    }
+    return acc;
+}
+
+template <int RO, int MRX>
+sycl::event hc_down_i8_t(sycl::queue& q, const int8_t* down, const float* down_s, const int8_t* inj_w,
+                         const float* inj_s, const float* normed, float* lora, float* inj, int rows,
+                         int lowrank, int hc_count, int wide, const std::vector<sycl::event>& deps) {
+    const int nout = lowrank + (inj_w ? hc_count : 0);
+    const int ngr = (nout + RO - 1) / RO;
+    constexpr int WG = WG_SUBGROUPS * SG_SIZE, STEP = WG * 8;
+    return q.submit([&](sycl::handler& h) {
+        h.depends_on(deps);
+        h.parallel_for(sycl::nd_range<1>(size_t(ngr) * WG, WG),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+                const int r0 = int(it.get_group(0)) * RO, lid = int(it.get_local_id(0));
+                const int8_t* wr[RO];
+                bool onr[RO];
+                #pragma unroll
+                for (int o = 0; o < RO; ++o) {
+                    const int r = r0 + o;
+                    onr[o] = r < nout;
+                    const int rr = onr[o] ? r : r0;
+                    wr[o] = rr >= lowrank ? inj_w + int64_t(rr - lowrank) * wide : down + int64_t(rr) * wide;
+                }
+                auto ld8 = [&](const float* p, float* xv) {
+                    const sycl::float4 x0 = *reinterpret_cast<const sycl::float4*>(p);
+                    const sycl::float4 x1 = *reinterpret_cast<const sycl::float4*>(p + 4);
+                    xv[0] = x0[0]; xv[1] = x0[1]; xv[2] = x0[2]; xv[3] = x0[3];
+                    xv[4] = x1[0]; xv[5] = x1[1]; xv[6] = x1[2]; xv[7] = x1[3];
+                };
+                float a0[RO][MRX], a1[RO][MRX];
+                #pragma unroll
+                for (int o = 0; o < RO; ++o) {
+                    #pragma unroll
+                    for (int m = 0; m < MRX; ++m) { a0[o][m] = 0.0f; a1[o][m] = 0.0f; }
+                }
+                int k = lid * 8;
+                for (; k + STEP < wide; k += 2 * STEP) {
+                    sycl::uint2 v0[RO], v1[RO];
+                    #pragma unroll
+                    for (int o = 0; o < RO; ++o) {
+                        v0[o] = *reinterpret_cast<const sycl::uint2*>(wr[o] + k);
+                        v1[o] = *reinterpret_cast<const sycl::uint2*>(wr[o] + k + STEP);
+                    }
+                    #pragma unroll
+                    for (int m = 0; m < MRX; ++m) {
+                        if (m < rows) {
+                            const float* nm = normed + int64_t(m) * wide;
+                            float x0[8], x1[8];
+                            ld8(nm + k, x0);
+                            ld8(nm + k + STEP, x1);
+                            #pragma unroll
+                            for (int o = 0; o < RO; ++o) {
+                                a0[o][m] = hc_dot8_i8(v0[o], x0, a0[o][m]);
+                                a1[o][m] = hc_dot8_i8(v1[o], x1, a1[o][m]);
+                            }
+                        }
+                    }
+                }
+                if (k < wide) {
+                    sycl::uint2 v0[RO];
+                    #pragma unroll
+                    for (int o = 0; o < RO; ++o) v0[o] = *reinterpret_cast<const sycl::uint2*>(wr[o] + k);
+                    #pragma unroll
+                    for (int m = 0; m < MRX; ++m) {
+                        if (m < rows) {
+                            float x0[8];
+                            ld8(normed + int64_t(m) * wide + k, x0);
+                            #pragma unroll
+                            for (int o = 0; o < RO; ++o) a0[o][m] = hc_dot8_i8(v0[o], x0, a0[o][m]);
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int o = 0; o < RO; ++o) {
+                    if (!onr[o]) continue;                        // uniform over the group
+                    const int r = r0 + o;
+                    const bool is_inj = r >= lowrank;
+                    const float sc = is_inj ? inj_s[r - lowrank] : down_s[r];
+                    #pragma unroll
+                    for (int m = 0; m < MRX; ++m) {
+                        if (m < rows) {
+                            const float d = sc * sycl::reduce_over_group(it.get_group(), a0[o][m] + a1[o][m],
+                                                                         sycl::plus<float>());
+                            if (lid == 0) {
+                                if (is_inj) inj[int64_t(m) * hc_count + (r - lowrank)] = d;
+                                else {
+                                    const float v = d / float(hc_count);
+                                    lora[int64_t(m) * lowrank + r] = v / (1.0f + sycl::exp(-v));
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+    });
+}
+
+template <int HCN, int MRX>
+sycl::event hc_up_i8_t(sycl::queue& q, const int8_t* up, const float* up_s, const float* lora,
+                       const float* normed, float* block, int rows, int hidden, int lowrank,
+                       const std::vector<sycl::event>& deps) {
+    const int groups = (hidden + WG_SUBGROUPS - 1) / WG_SUBGROUPS;
+    const int64_t wide = int64_t(HCN) * hidden;
+    return q.submit([&](sycl::handler& h) {
+        h.depends_on(deps);
+        sycl::local_accessor<float, 1> sl(size_t(rows) * size_t(lowrank), h);
+        h.parallel_for(sycl::nd_range<1>(size_t(groups) * WG_SUBGROUPS * SG_SIZE,
+                                         size_t(WG_SUBGROUPS) * SG_SIZE),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+                const int lid = int(it.get_local_id(0));
+                for (int i = lid; i < rows * lowrank; i += WG_SUBGROUPS * SG_SIZE) sl[i] = lora[i];
+                sycl::group_barrier(it.get_group());
+                const auto sg = it.get_sub_group();
+                const int lane = int(sg.get_local_id()[0]);
+                const int hh = int(it.get_group(0)) * WG_SUBGROUPS + int(sg.get_group_id()[0]);
+                if (hh >= hidden) return;
+                const float* ls = sl.template get_multi_ptr<sycl::access::decorated::no>().get();
+                float acc[MRX][HCN];
+                #pragma unroll
+                for (int m = 0; m < MRX; ++m) {
+                    #pragma unroll
+                    for (int c = 0; c < HCN; ++c) acc[m][c] = 0.0f;
+                }
+                for (int k = lane * 8; k < lowrank; k += SG_SIZE * 8) {
+                    sycl::uint2 v[HCN];
+                    #pragma unroll
+                    for (int c = 0; c < HCN; ++c)
+                        v[c] = *reinterpret_cast<const sycl::uint2*>(up + (int64_t(c) * hidden + hh) * lowrank + k);
+                    #pragma unroll
+                    for (int m = 0; m < MRX; ++m) {
+                        if (m < rows) {
+                            const float* lm = ls + int64_t(m) * lowrank + k;
+                            float xv[8];
+                            #pragma unroll
+                            for (int j = 0; j < 8; ++j) xv[j] = lm[j];
+                            #pragma unroll
+                            for (int c = 0; c < HCN; ++c) acc[m][c] = hc_dot8_i8(v[c], xv, acc[m][c]);
+                        }
+                    }
+                }
+                float sc[HCN];
+                #pragma unroll
+                for (int c = 0; c < HCN; ++c) sc[c] = up_s[int64_t(c) * hidden + hh];
+                #pragma unroll
+                for (int m = 0; m < MRX; ++m) {
+                    if (m < rows) {
+                        float out = 0.0f;
+                        #pragma unroll
+                        for (int c = 0; c < HCN; ++c) {
+                            const float g = sc[c] * sycl::reduce_over_group(sg, acc[m][c], sycl::plus<float>());
+                            out += normed[int64_t(m) * wide + int64_t(c) * hidden + hh] / (1.0f + sycl::exp(-g));
+                        }
+                        if (lane == 0) block[int64_t(m) * hidden + hh] = out / float(HCN);
+                    }
+                }
+            });
+    });
+}
+} // namespace
+
+sycl::event launch_hc_down_inject_rows_i8(sycl::queue& q, const int8_t* down, const float* down_s,
+                                          const int8_t* inj_w, const float* inj_s, const float* normed,
+                                          float* lora, float* inj, int rows, int lowrank, int hc_count,
+                                          int wide, const std::vector<sycl::event>& deps) {
+    sycl::event e;
+    for (int m0 = 0; m0 < rows; m0 += kHcRowsMax) {
+        const int mr = std::min(kHcRowsMax, rows - m0);
+        const std::vector<sycl::event> d = m0 == 0 ? deps : std::vector<sycl::event>{};
+        const float* nm = normed + int64_t(m0) * wide;
+        float* lo = lora + int64_t(m0) * lowrank;
+        float* ij = inj ? inj + int64_t(m0) * hc_count : nullptr;
+        e = mr == 1 ? hc_down_i8_t<2, 1>(q, down, down_s, inj_w, inj_s, nm, lo, ij, 1, lowrank, hc_count, wide, d)
+                    : hc_down_i8_t<2, kHcRowsMax>(q, down, down_s, inj_w, inj_s, nm, lo, ij, mr, lowrank,
+                                                   hc_count, wide, d);
+    }
+    return e;
+}
+
+sycl::event launch_hc_up_mean_rows_i8(sycl::queue& q, const int8_t* up, const float* up_s, const float* lora,
+                                      const float* normed, float* block, int rows, int hc_count, int hidden,
+                                      int lowrank, const std::vector<sycl::event>& deps) {
+    if (hc_count != 4) throw std::runtime_error("launch_hc_up_mean_rows_i8: hc_count must be 4");
+    sycl::event e;
+    const int64_t wide = int64_t(hc_count) * hidden;
+    for (int m0 = 0; m0 < rows; m0 += kHcRowsMax) {
+        const int mr = std::min(kHcRowsMax, rows - m0);
+        const std::vector<sycl::event> d = m0 == 0 ? deps : std::vector<sycl::event>{};
+        const float* lo = lora + int64_t(m0) * lowrank;
+        const float* nm = normed + int64_t(m0) * wide;
+        float* bl = block + int64_t(m0) * hidden;
+        e = mr == 1 ? hc_up_i8_t<4, 1>(q, up, up_s, lo, nm, bl, 1, hidden, lowrank, d)
+                    : hc_up_i8_t<4, kHcRowsMax>(q, up, up_s, lo, nm, bl, mr, hidden, lowrank, d);
+    }
+    return e;
+}
+
+sycl::event launch_hc_inject_rows_i8(sycl::queue& q, const int8_t* inj_w, const float* inj_s, const float* normed,
+                                     float* inj, int rows, int hc_count, int wide,
+                                     const std::vector<sycl::event>& deps) {
+    constexpr int WG = 256, STEP = WG * 8, MAXC = 8;
+    return q.submit([&](sycl::handler& h) {
+        h.depends_on(deps);
+        h.parallel_for(sycl::nd_range<1>(size_t(rows) * WG, WG),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+                const int r = int(it.get_group(0)), lid = int(it.get_local_id(0));
+                const float* x = normed + int64_t(r) * wide;
+                float acc[MAXC];
+                #pragma unroll
+                for (int c = 0; c < MAXC; ++c) acc[c] = 0.0f;
+                for (int k = lid * 8; k < wide; k += STEP) {
+                    const sycl::float4 x0 = *reinterpret_cast<const sycl::float4*>(x + k);
+                    const sycl::float4 x1 = *reinterpret_cast<const sycl::float4*>(x + k + 4);
+                    const float xv[8] = {x0[0], x0[1], x0[2], x0[3], x1[0], x1[1], x1[2], x1[3]};
+                    #pragma unroll
+                    for (int c = 0; c < MAXC; ++c) {
+                        if (c >= hc_count) break;
+                        const sycl::uint2 v = *reinterpret_cast<const sycl::uint2*>(inj_w + int64_t(c) * wide + k);
+                        acc[c] = hc_dot8_i8(v, xv, acc[c]);
+                    }
+                }
+                #pragma unroll
+                for (int c = 0; c < MAXC; ++c) {
+                    if (c >= hc_count) break;
+                    const float d = sycl::reduce_over_group(it.get_group(), acc[c], sycl::plus<float>());
+                    if (lid == 0) inj[int64_t(r) * hc_count + c] = d * inj_s[c];
+                }
+            });
+    });
+}
+
 sycl::event launch_hc_combine(sycl::queue& q, const float* hyper,
                               const float* inj_out, const float* block,
                               float* out, int rows, int hc_count, int hidden,

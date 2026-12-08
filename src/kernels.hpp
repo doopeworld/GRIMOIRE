@@ -684,6 +684,18 @@ sycl::event launch_hc_up_mean1_sg(sycl::queue& q, const bf16_t* up, const float*
 // hc_count <= 8 BF16 rows (wide % 8 == 0).
 sycl::event launch_hc_inject_rows(sycl::queue& q, const bf16_t* inj_w, const float* normed,
     float* inj, int rows, int hc_count, int wide, const std::vector<sycl::event>& deps = {});
+// 12-08, GRIMOIRE_HC_INT8=1 (Xenithium's choice: its dense weights, the hyper-connection mixers among them, are int8
+// per row): B, C and the prompt's injection with int8 weights [N][K] and one float scale per output row -- half
+// the bytes of the 96 mixes a token reads (~1.27 GB bf16).  Any row count (chunks of 8); lowrank % 8 == 0,
+// wide % 8 == 0.
+sycl::event launch_hc_down_inject_rows_i8(sycl::queue& q, const int8_t* down, const float* down_s,
+    const int8_t* inj_w, const float* inj_s, const float* normed, float* lora, float* inj, int rows,
+    int lowrank, int hc_count, int wide, const std::vector<sycl::event>& deps = {});
+sycl::event launch_hc_up_mean_rows_i8(sycl::queue& q, const int8_t* up, const float* up_s, const float* lora,
+    const float* normed, float* block, int rows, int hc_count, int hidden, int lowrank,
+    const std::vector<sycl::event>& deps = {});
+sycl::event launch_hc_inject_rows_i8(sycl::queue& q, const int8_t* inj_w, const float* inj_s, const float* normed,
+    float* inj, int rows, int hc_count, int wide, const std::vector<sycl::event>& deps = {});
 sycl::event launch_hc_norm(sycl::queue& q, const float* x, const bf16_t* w,
     float* out, int rows, int hc_count, int hidden, float eps,
     const std::vector<sycl::event>& deps = {});

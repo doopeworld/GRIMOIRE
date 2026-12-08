@@ -1057,6 +1057,22 @@ struct DevQuant {
     }
 };
 
+// 12-08 GRIMOIRE_HC_INT8=1: the hyper-connection mixers' down / inject / up stored int8 per row (Xenithium stores
+// all its dense weights so, these among them) -- half the ~1.27 GB of bf16 the 96 mixes of a token read.  Lossy.
+static bool hc_int8_on() {
+    static const bool on = [] { const char* e = std::getenv("GRIMOIRE_HC_INT8"); return e && *e == '1'; }();
+    return on;
+}
+static bool hc_i8_mat(const DevQuant& m, int K) {
+    return m.w.fmt == Fmt::INT8 && m.w.payload && m.w.scales && m.w.K == K && m.w.row_bytes == K;
+}
+// the int8 kernels take this mix (hc_count 4, lowrank and the stream width multiples of 8)
+template <class HCD>
+static bool hc_i8_ok(const HCD& hc, bool want_inj, int HC, int LR, int WIDE) {
+    return HC == 4 && LR % 8 == 0 && WIDE % 8 == 0 && hc_i8_mat(hc.down, WIDE) && hc.down.w.N == LR &&
+           hc_i8_mat(hc.up, LR) && hc.up.w.N == WIDE && (!want_inj || (hc_i8_mat(hc.inject, WIDE) && hc.inject.w.N == HC));
+}
+
 static size_t scale_value_bytes(Fmt f) {
     if(f==Fmt::INT4)return sizeof(bf16_t);
     if(f==Fmt::FP8_E4M3||f==Fmt::FP8_E5M2||f==Fmt::INT8)return sizeof(float);
@@ -7748,9 +7764,10 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
         if (!pp_enabled() || pp_rank == pp_world-1) {
             hc_final.norm = dev_copy_t<bf16_t>(q, ck, ck.hc_final.norm,
                                 "hyper_connection_mixer.hc_norm", &ok);
-            hc_final.down = quantize_upload_t(q, ck, ck.hc_final.down, Fmt::BF16,
+            const Fmt hcf = hc_int8_on() ? Fmt::INT8 : Fmt::BF16;
+            hc_final.down = quantize_upload_t(q, ck, ck.hc_final.down, hcf,
                                 "hyper_connection_mixer.down", &ok);
-            hc_final.up   = quantize_upload_t(q, ck, ck.hc_final.up, Fmt::BF16,
+            hc_final.up   = quantize_upload_t(q, ck, ck.hc_final.up, hcf,
                                 "hyper_connection_mixer.up", &ok);
         }
     } else
@@ -7942,12 +7959,13 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
                              const Qwen35Layer::HCRef& sref, const char* tag) {
                 dst.norm = dev_copy_t<bf16_t>(lq, ck, sref.norm,
                                               (std::string(tag)+".hc_norm").c_str(), &ok);
-                dst.down = quantize_upload_t(lq, ck, sref.down, Fmt::BF16,
+                const Fmt hcf = hc_int8_on() ? Fmt::INT8 : Fmt::BF16;   // GRIMOIRE_HC_INT8 (12-08)
+                dst.down = quantize_upload_t(lq, ck, sref.down, hcf,
                                              (std::string(tag)+".down").c_str(), &ok);
                 if (sref.inject.ok())
-                    dst.inject = quantize_upload_t(lq, ck, sref.inject, Fmt::BF16,
+                    dst.inject = quantize_upload_t(lq, ck, sref.inject, hcf,
                                               (std::string(tag)+".inject").c_str(), &ok);
-                dst.up   = quantize_upload_t(lq, ck, sref.up, Fmt::BF16,
+                dst.up   = quantize_upload_t(lq, ck, sref.up, hcf,
                                              (std::string(tag)+".up").c_str(), &ok);
             };
             up_hc(d.hc_attn, src.hc_attn, "attn_hyper_connection");
@@ -15431,6 +15449,20 @@ const float* Grimoire::forward_qwen4_exp(int token) {
     auto hc_mix = [&](const LayerDev::HCDev& hc, const float* pend,
                       const float* pinj, float* inj_out, float* block_out) {
         const bool want_inj = inj_out && hc.inject.w.N;
+        if (hc_fused && hc_i8_ok(hc, want_inj, HC, LR, WIDE)) {      // GRIMOIRE_HC_INT8 (12-08)
+            launch_hc_combine_norm1(q, q4_hyper, pend, pinj, hc.norm, q4_normed,
+                                    HC, H, cfg.rms_eps, none);
+            tld(tl_cur, ".hc-norm");
+            launch_hc_down_inject_rows_i8(q, reinterpret_cast<const int8_t*>(hc.down.w.payload),
+                static_cast<const float*>(hc.down.w.scales),
+                want_inj ? reinterpret_cast<const int8_t*>(hc.inject.w.payload) : nullptr,
+                want_inj ? static_cast<const float*>(hc.inject.w.scales) : nullptr,
+                q4_normed, q4_lora, want_inj ? inj_out : nullptr, 1, LR, HC, WIDE, none);
+            tld(tl_cur, ".hc-down");
+            launch_hc_up_mean_rows_i8(q, reinterpret_cast<const int8_t*>(hc.up.w.payload),
+                static_cast<const float*>(hc.up.w.scales), q4_lora, q4_normed, block_out, 1, HC, H, LR, none);
+            return;
+        }
         if (hc_fused && hc.down.w.fmt == Fmt::BF16 && hc.up.w.fmt == Fmt::BF16 &&
             hc.down.w.payload && hc.up.w.payload && LR % 8 == 0 && WIDE % 8 == 0 &&
             (!want_inj || (hc.inject.w.fmt == Fmt::BF16 && hc.inject.w.payload))) {
@@ -20958,6 +20990,18 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
         // row -- a decode step's three kernels and numbers, not seven prompt launches whose two GEMMs
         // are narrow (N = hc_lowrank) or short (K = hc_lowrank)
         const bool want_inj = inj_out && hc.inject.w.N;
+        if (vsm && hc_fused_env && hc_i8_ok(hc, want_inj, HC, LR, WIDE)) {   // GRIMOIRE_HC_INT8 (12-08)
+            launch_hc_combine_norm_rows(q, HY, pblk, pblk && pin ? pin : nullptr, hc.norm, normed,
+                                        MR, HC, H, eps, none);
+            launch_hc_down_inject_rows_i8(q, reinterpret_cast<const int8_t*>(hc.down.w.payload),
+                static_cast<const float*>(hc.down.w.scales),
+                want_inj ? reinterpret_cast<const int8_t*>(hc.inject.w.payload) : nullptr,
+                want_inj ? static_cast<const float*>(hc.inject.w.scales) : nullptr,
+                normed, lora, want_inj ? inj_out : nullptr, MR, LR, HC, WIDE, none);
+            launch_hc_up_mean_rows_i8(q, reinterpret_cast<const int8_t*>(hc.up.w.payload),
+                static_cast<const float*>(hc.up.w.scales), lora, normed, block_out, MR, HC, H, LR, none);
+            return;
+        }
         if (vsm && hc_fused_env && hc.down.w.fmt == Fmt::BF16 && hc.up.w.fmt == Fmt::BF16 &&
             hc.down.w.payload && hc.up.w.payload && LR % 8 == 0 && WIDE % 8 == 0 &&
             (!want_inj || (hc.inject.w.fmt == Fmt::BF16 && hc.inject.w.payload))) {
@@ -21010,6 +21054,10 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
                 HC <= 8 && WIDE % 8 == 0 && !std::getenv("GRIMOIRE_HC_INJECT_GEMM"))
                 launch_hc_inject_rows(q, reinterpret_cast<const bf16_t*>(hc.inject.w.payload),
                                       normed, inj_out, MR, HC, WIDE, none);
+            else if (hc_i8_mat(hc.inject, WIDE) && hc.inject.w.N == HC && HC <= 8 && WIDE % 8 == 0)
+                launch_hc_inject_rows_i8(q, reinterpret_cast<const int8_t*>(hc.inject.w.payload),
+                                         static_cast<const float*>(hc.inject.w.scales), normed, inj_out, MR, HC,
+                                         WIDE, none);
             else
                 mm(hc.inject, normed, inj_out);
         }
