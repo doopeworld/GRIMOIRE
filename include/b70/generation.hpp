@@ -318,8 +318,48 @@ int generate_tokens(Engine& e, const std::vector<int32_t>& prompt,
     // adaptive depth state: decayed tests / accepts of draft position j (1-based)
     std::vector<double> ad_t(size_t(std::max(0,o.draft_depth))+2,0.0), ad_s(ad_t.size(),0.0);
     int ad_plain=0;    // rounds in a row decoded without drafting (adaptive depth)
+    // Measured round costs (12-08): every round's wall time (draft + verify + commit + emit, or a plain step) fits
+    // cost(k) = a + b k by decayed least squares, plain rounds a decayed mean; the priors are the fixed model above
+    // (one pseudo-round each at k = 1 and the full depth, and one plain).  Shared by the requests of this thread
+    // (the cost is the machine's, the acceptance the text's).  GRIMOIRE_DFLASH_ADAPT_MEASURE=0 = the fixed model.
+    struct AdCost { double W=0,Sk=0,Skk=0,St=0,Skt=0,pw=0,pt=0; };
+    static thread_local AdCost adc;
+    static const bool ad_measure=[]{ const char* v=std::getenv("GRIMOIRE_DFLASH_ADAPT_MEASURE"); return !(v&&*v=='0'); }();
+    const double unit=4.6;   // ms a verify row in the prior (o.adapt_rows / o.adapt_plain are in these rows)
+    auto ad_line=[&](double& a,double& b){
+        const double k1=1.0,k2=double(std::max(2,o.draft_depth));
+        double W=adc.W+2.0,Sk=adc.Sk+k1+k2,Skk=adc.Skk+k1*k1+k2*k2;
+        double St=adc.St+unit*(o.adapt_rows+k1+1.0)+unit*(o.adapt_rows+k2+1.0);
+        double Skt=adc.Skt+k1*unit*(o.adapt_rows+k1+1.0)+k2*unit*(o.adapt_rows+k2+1.0);
+        const double den=W*Skk-Sk*Sk;
+        b=den>1e-9?(W*Skt-Sk*St)/den:unit;
+        b=std::max(0.05*unit,b);
+        a=std::max(0.0,(St-b*Sk)/W);
+    };
+    auto ad_plain_ms=[&]{ return (adc.pt+unit*o.adapt_plain)/(adc.pw+1.0); };
+    std::chrono::steady_clock::time_point ad_t0{};
+    int ad_kprev=-1;
+    auto ad_record=[&]{
+        const auto now=std::chrono::steady_clock::now();
+        if(ad_measure&&o.adapt_depth&&ad_kprev>=0&&ad_t0.time_since_epoch().count()!=0){
+            double dt=std::chrono::duration<double,std::milli>(now-ad_t0).count();
+            if(ad_kprev==0){
+                dt=std::min(dt,3.0*ad_plain_ms());
+                adc.pw=adc.pw*0.97+1.0; adc.pt=adc.pt*0.97+dt;
+            } else {
+                double a,b; ad_line(a,b);
+                const double k=double(ad_kprev);
+                dt=std::min(dt,3.0*(a+b*k));
+                adc.W=adc.W*0.97+1.0; adc.Sk=adc.Sk*0.97+k; adc.Skk=adc.Skk*0.97+k*k;
+                adc.St=adc.St*0.97+dt; adc.Skt=adc.Skt*0.97+k*dt;
+            }
+        }
+        ad_t0=now;
+    };
     auto adapt_k=[&](int kmax)->int {
         if(!o.adapt_depth||kmax<=1)return kmax;
+        double ca=0.0,cb=1.0,cplain=0.0;
+        if(ad_measure){ ad_line(ca,cb); cplain=ad_plain_ms(); }
         double S=3.0,T=4.0;
         for(size_t j=1;j<ad_t.size();++j){S+=ad_s[j];T+=ad_t[j];}
         const double pg=S/T;
@@ -327,10 +367,11 @@ int generate_tokens(Engine& e, const std::vector<int32_t>& prompt,
         for(int j=1;j<=kmax&&size_t(j)<ad_t.size();++j){
             surv*=(ad_s[size_t(j)]+2.0*pg)/(ad_t[size_t(j)]+2.0);
             ev+=surv;
-            const double v=(ev+1.0)/(o.adapt_rows+double(j)+1.0);
+            const double v=ad_measure?(ev+1.0)/(ca+cb*double(j)):(ev+1.0)/(o.adapt_rows+double(j)+1.0);
             if(v>best){best=v;bk=j;}
         }
-        if(o.adapt_plain>0.0 && 1.0/o.adapt_plain>best && ad_plain<kAdaptProbe)return 0;
+        const double vplain=ad_measure?1.0/std::max(1e-3,cplain):(o.adapt_plain>0.0?1.0/o.adapt_plain:0.0);
+        if(o.adapt_plain>0.0 && vplain>best && ad_plain<kAdaptProbe)return 0;
         return bk;
     };
     while(int(out.size())<o.max_tokens) {
@@ -338,6 +379,7 @@ int generate_tokens(Engine& e, const std::vector<int32_t>& prompt,
         if(!emit(tok))break;
         const int k=std::min({adapt_k(o.draft_depth),e.max_seq-e.pos-1,o.max_tokens-int(out.size())});
         if(k>0)ad_plain=0; else ++ad_plain;
+        ad_record(); ad_kprev=k;
         // The DFlash proposal forward writes a full block even when the
         // verifier will only use part of it. Decode one token near the limit.
         const bool room_for_draft = !o.dflash || e.max_seq - e.pos > o.draft_depth;
