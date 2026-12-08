@@ -85,6 +85,9 @@ public:
     // the shapes one kernel serves: 256 values a thread (bf16 pairs) or 128 (fp32)
     bool fits(size_t elems, bool b16) const { return active() && elems && elems <= slot_words && elems % (b16 ? 256 : 128) == 0; }
     uint64_t calls() const { return seq; }
+    // the raw inboxes (b70/xen_moe.hpp hands them to Xenithium's own wire protocol): this rank's, the peer's
+    uint32_t* inbox_words() const { return active() ? static_cast<uint32_t*>(inbox) : nullptr; }
+    uint32_t* peer_words() const { return active() ? static_cast<uint32_t*>(peer) : nullptr; }
     // unset / 0 off; 1 / auto when both ranks can; required: fail the load otherwise
     static int requested_mode() {
         const char* e = std::getenv("GRIMOIRE_TP_MAILBOX");

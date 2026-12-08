@@ -50,3 +50,4 @@ __pycache__/
 
 # ---- oneDNN built from source (tools/bench/onednn/build_onednn.sh) ----
 third_party/onednn/
+build-xen/

@@ -108,6 +108,7 @@ namespace sycl_ext = sycl::ext::oneapi::experimental;
 #include <sys/file.h>
 #include "b70/peer_copy.hpp"
 #include "b70/peer_mailbox.hpp"
+#include "b70/xen_moe.hpp"
 #include "b70/host_history_budget.hpp"
 #include <dirent.h>
 
@@ -2531,6 +2532,11 @@ struct Grimoire {
     PeerCopy tp_peer_copy, pp_prev_copy, pp_next_copy;
     // Megatron TP on two cards: the small all-reduces as one kernel each, card to card (GRIMOIRE_TP_MAILBOX)
     PeerMailbox tp_mbx;
+    // GRIMOIRE_XEN_MOE=<Xenithium W4A16 checkpoint>: Flash-Next's MoE blocks on Xenithium's kernels and expert layout
+    // (b70/xen_moe.hpp, bin/libgrimoire_xen.so); its two card-to-card inboxes (decode steps, prompt calls)
+    std::unique_ptr<b70::xen::Moe> xen_moe;
+    PeerMailbox xen_mbx, xen_rmbx;
+    int xen_layers = 0;
     static constexpr uint64_t kMbxTag = ~uint64_t(0);   // tp_small_ar_send: nothing sent, the mailbox folds
     bool peer_copy_setup(std::string& err);
     std::string pp_socket;
@@ -3192,6 +3198,7 @@ struct Grimoire {
         // d.moe is EMPTY: each expert is one block in tm_vpool (VRAM) or
         // tm_hpool (pinned host), found through tm_eptr.
         bool tiered = false;
+        int xen_l = -1;                              // GRIMOIRE_XEN_MOE: this layer's Xenithium MoE index (b70/xen_moe.hpp)
         const uint8_t** tm_eptr = nullptr;           // device [E]
         std::vector<const uint8_t*> tm_hptr;         // host mirror of tm_eptr
         std::vector<const uint8_t*> tm_hhome;        // an expert's pinned block (tm_dup: every expert's)
@@ -4419,6 +4426,7 @@ struct Grimoire {
     bool tiered_moe_prefill(const LayerDev& d, const float* x, const int32_t* rex,
                             const float* rwt, float* out, int M);
     void tm_prefetch(const LayerDev& next, int M);
+    bool xen_run(sycl::queue& q, const LayerDev& d, int rows, const float* x, float* out);
     bool tiered_moe_cpu_rows(const LayerDev& d, const float* x, const int32_t* rex,
                              const float* rwt, float* mh, float* out, int M,
                              const std::function<void()>& gpu_more = {},
@@ -8469,6 +8477,30 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
             const bool tiered = !ck.gguf_file && !tp_enabled() && !src.e_gate_p.empty() &&
                 src.e_gate_p[0].nvfp4 && !(tme && *tme == '0') &&
                 (cfg.is_qwen4_exp || (tme && *tme == '1'));
+            static const char* xen_ck = std::getenv("GRIMOIRE_XEN_MOE");
+            if (cfg.is_qwen4_exp && xen_ck && *xen_ck && !src.e_gate_p.empty()) {
+                if (!xen_moe) {
+                    b70::xen::MoeSpec xs;
+                    xs.hidden = cfg.hidden; xs.inter = cfg.moe_inter; xs.experts = cfg.n_experts; xs.topk = cfg.top_k;
+                    xs.shared_inter = cfg.shared_inter;
+                    for (const auto& l : ck.layers) if (!l.e_gate_p.empty()) ++xs.moe_layers;
+                    xs.cards = tp_mega ? tp_world : 1; xs.card = tp_mega ? tp_rank : 0;
+                    if (const char* v = std::getenv("GRIMOIRE_XEN_ROWS_MAX")) xs.rows_max = std::max(64, std::atoi(v));
+                    double gb = 22.0;
+                    if (const char* v = std::getenv("GRIMOIRE_XEN_EXPERT_VRAM_GB")) gb = std::max(0.0, std::atof(v));
+                    xs.vram_budget = size_t(gb * 1073741824.0);
+                    xs.ckpt = xen_ck;
+                    if (const char* v = std::getenv("GRIMOIRE_EXPERT_HITS")) xs.hits = v;
+                    xs.threads = int(std::max(1u, std::thread::hardware_concurrency() / unsigned(std::max(1, xs.cards))));
+                    if (const char* v = std::getenv("GRIMOIRE_XEN_THREADS")) xs.threads = std::max(1, std::atoi(v));
+                    xen_moe.reset(b70::xen::create_moe(lq, xs, err));
+                    if (!xen_moe) return false;
+                    xen_moe->print_summary();
+                    std::fflush(stdout);
+                }
+                if (!xen_moe->load_layer(lq, xen_layers, err)) return false;
+                d.xen_l = xen_layers++;
+            } else
             if (tiered) {
                 if (!upload_tiered_experts(lq, src, d, i, err)) return false;
             } else {
@@ -10494,6 +10526,20 @@ bool Grimoire::build(const std::string& dir, const UploadOptions& requested_opt,
             if (PeerMailbox::requested_mode())
                 std::printf("  TP mailbox: %s%s (%zu values a slot%s)\n", tp_mbx.active() ? "on -- " : "off -- ",
                             why.c_str(), tp_mbx.capacity(), allowed ? "" : "; GRIMOIRE_TP_ASYNC is set");
+            if (xen_moe) {
+                // Xenithium's MoE combine: its decode (MoeWire) and prompt (MoeRowsWire) inboxes, card to card
+                const int fd = tp_peer_fd[tp_rank == 0 ? 1 : 0];
+                std::string w1, w2;
+                if (!xen_mbx.setup(q, fd, tp_rank == 0, (xen_moe->wire_words() + 1) / 2, w1) ||
+                    !xen_rmbx.setup(q, fd, tp_rank == 0, (xen_moe->rows_wire_words() + 1) / 2, w2) ||
+                    !xen_mbx.active() || !xen_rmbx.active()) {
+                    err = "Xenithium MoE needs the card-to-card mailbox (GRIMOIRE_TP_MAILBOX=1): " + w1 + " / " + w2;
+                    return false;
+                }
+                if (!xen_moe->set_wires(q, xen_mbx.inbox_words(), xen_mbx.peer_words(), xen_rmbx.inbox_words(),
+                                        xen_rmbx.peer_words(), err)) return false;
+                std::printf("  Xenithium MoE mailboxes: on (%zu + %zu words)\n", xen_moe->wire_words(), xen_moe->rows_wire_words());
+            }
         }
     }
 
@@ -15812,6 +15858,10 @@ const float* Grimoire::forward_qwen4_exp(int token) {
         uint64_t ar_tag = 0;             // the MoE all-reduce's copy out, queued before the CPU experts
         const float* ar_add = nullptr;   // and their partial, added on the host (tp_small_ar_send)
         bool ar_add_if_cx = false;       // TP async: ar_add only if the helper's CPU-expert job had experts
+        const bool xen_done = d.xen_l >= 0;   // Xenithium's MoE: the whole block and its combine
+        if (xen_done) {
+            if (!xen_run(q, d, 1, s.h2, q4_pend)) return nullptr;
+        } else
         if (d.moe_layer) {
             const int I = cfg.moe_inter;
             gemv_any(d.router, s.h2, s.rlogits, none);
@@ -15954,8 +16004,8 @@ const float* Grimoire::forward_qwen4_exp(int token) {
         }
         // Megatron TP: this rank's experts and half of the shared expert
         tpa.next_add_if_cx = ar_add_if_cx;
-        if (tp_mega && !(ar_tag ? tp_small_allreduce(q4_pend, size_t(H), ar_tag, ar_add)
-                                : tp_block_reduce(q4_pend, size_t(H)))) {
+        if (tp_mega && !xen_done && !(ar_tag ? tp_small_allreduce(q4_pend, size_t(H), ar_tag, ar_add)
+                                             : tp_block_reduce(q4_pend, size_t(H)))) {
             std::fprintf(stderr, "TP: MoE all-reduce failed\n");
             return nullptr;
         }
@@ -20063,6 +20113,15 @@ int Grimoire::cx_decode_host(void* layer) {
 // CPU runs the RAM-resident ones row by row at DRAM speed.  The GPU path
 // alone re-read every RAM expert over PCIe for EVERY row: 1.8 s of MoE for a
 // 21-token prompt.  out = routed sum (overwritten).
+bool Grimoire::xen_run(sycl::queue& q, const LayerDev& d, int rows, const float* x, float* out) {
+    std::string e;
+    if (!xen_moe->run(q, d.xen_l, rows, x, out, e)) {
+        std::fprintf(stderr, "%s\n", e.c_str());
+        return false;
+    }
+    return true;
+}
+
 bool Grimoire::tiered_moe_cpu_rows(const LayerDev& d, const float* x, const int32_t* rex,
                                    const float* rwt, float* mh, float* out, int M,
                                    const std::function<void()>& gpu_more,
@@ -21184,7 +21243,7 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
         tp_stream_pump();
         return g0 + (size_t(rows) * H + q4P - 1) / q4P;
     };
-    if (tp_mega && q4wave_env && !verify && !seqb) {
+    if (tp_mega && q4wave_env && !verify && !seqb && !xen_moe) {
         int w = (M >= 256 && tshm.base && q4P && !tp_peer_copy.active() && !tpa.scope &&
                  tp_stream_reserve(size_t(M))) ? 1 : 0;
         if (!tp_agree_min(w)) ok = false;         // both ranks stream, or neither
@@ -21205,7 +21264,11 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
         static const int cpu_rows_max = [] {
             const char* e = std::getenv("GRIMOIRE_CPU_PREFILL_MAX");
             return e ? std::atoi(e) : 64; }();
-        const bool moe_cpu  = d.moe_layer && d.tiered && cpu_moe && M <= cpu_rows_max &&
+        // Xenithium's MoE (GRIMOIRE_XEN_MOE): one step's rows in the sub-chunk (moe_decode), else the whole call
+        // after the sub-chunks (moe_rows); either way the block's full output, no all-reduce after it
+        const bool xen_d = d.xen_l >= 0 && M <= xen_moe->decode_rows() && SUB >= M;
+        const bool xen_r = d.xen_l >= 0 && !xen_d;
+        const bool moe_cpu  = d.xen_l < 0 && d.moe_layer && d.tiered && cpu_moe && M <= cpu_rows_max &&
                               d.tm_nhost > 0;
         const bool moe_full = d.moe_layer && d.tiered && !moe_cpu && M >= 32 &&
                               device_can_matrix(q);
@@ -21220,6 +21283,11 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
             if (!ok) return false;
             q4lap(1);
 
+            if (d.xen_l >= 0) {
+                if (xen_d && !xen_run(q, d, MR, BI, PE)) { ok = false; return false; }
+                q4lap(4);
+                return ok;
+            }
             if (d.moe_layer) {
                 q4xstart();
                 mm(d.router, BI, rlog);
@@ -21646,6 +21714,7 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
                             pinj + size_t(R0) * HC, rex + size_t(R0) * TK, rwt + size_t(R0) * TK)) { ok = false; break; }
             }
         if (!ok) break;
+        if (xen_r && !xen_run(q, d, M, blk_in, pend)) { ok = false; break; }
         if (moe_full) {
             if (!tiered_moe_prefill(d, blk_in, rex, rwt, pend, M)) { ok = false; break; }
             if (d.sh_gu.w.N)
@@ -21658,6 +21727,9 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
         // Megatron TP: this rank's experts and half of the shared expert (+ the CPU experts' partial when folded)
         vstamp(13);
         q4xstart();
+        if (d.xen_l >= 0) {
+            // Xenithium's combine already summed the cards
+        } else
         if (q4wave) {
             // a sub-chunk of rows at a time; the next layer's sub-chunk waits for its own
             for (int r = 0; r < M; r += SUB)
