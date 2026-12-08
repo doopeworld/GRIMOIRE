@@ -19476,10 +19476,23 @@ bool Grimoire::upload_tiered_experts(sycl::queue& lq, const Qwen35Layer& src,
         // demotion is a pointer flip and the heat engine only ever copies host -> device.  (11-06: its
         // device -> host copies of demoted experts, 88 MB a step at 32 swaps, held up every small
         // device -> host transfer of the decode step behind them -- decode 42 -> 39 tok/s.)
+        // 12-08: the copies must leave room for the PLE table (GRIMOIRE_PLE_RAM=1, GRIMOIRE_PLE_FILE) and for the
+        // other ranks' copies on this host -- two B70s TP with heat 8 took 31.7 GB a rank and the 51.2 GB table stayed
+        // on disk.  Without the room: S spare slots each side (11-06: fine at S = 8).  GRIMOIRE_EXPERT_HEAT_DUP=0 / 1
+        // forces either way.
         {
             const size_t dup_need = size_t(Eown) * lay.bytes * size_t(moe_layers);
-            tm_dup = heat_swaps() > 0 && heat_allowed() && nv > 0 && nv < Eown &&
-                     dup_need + (size_t(8) << 30) <= avail;
+            size_t ple_keep = 0;
+            {
+                const char* pr = std::getenv("GRIMOIRE_PLE_RAM");
+                const char* pf = std::getenv("GRIMOIRE_PLE_FILE");
+                struct stat sb{};
+                if (pr && *pr == '1' && pf && *pf && ::stat(pf, &sb) == 0) ple_keep = size_t(sb.st_size);
+            }
+            const size_t ranks_here = tp_ranked() ? size_t(std::max(1, tp_world)) : 1;
+            const char* hd = std::getenv("GRIMOIRE_EXPERT_HEAT_DUP");
+            const bool room = dup_need * ranks_here + ple_keep + (size_t(8) << 30) <= avail;
+            tm_dup = heat_swaps() > 0 && heat_allowed() && nv > 0 && nv < Eown && (hd && *hd ? *hd == '1' : room);
             if (tm_dup) host_need = dup_need;
         }
         std::printf("  tiered experts: %d layers x %d%s, %.2f MB each -- %d/layer in VRAM "
