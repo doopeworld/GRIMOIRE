@@ -2425,7 +2425,18 @@ struct Grimoire {
         }
         return sycl::device{sycl::gpu_selector_v};
     }
-    sycl::queue   q{rank_device(), queue_props()};
+    // A context holding ONLY this rank's card.  The platform's default context holds every GPU, and with peer
+    // access on (the Tower's P2P kernel, 12-07) the runtime makes each device allocation resident on the peer
+    // card as well -- 12-08 two B70s TP: ~31.8 GB of one card's memory mirrored in system RAM (xe gtt_mm 55.6 /
+    // 44.1 GB), MemAvailable 87 -> 34 GB at load and the 51.2 GB PLE table refused.  Every other queue is built
+    // on q.get_context(); the pipeline mode rebuilds q on a two-card context itself.  GRIMOIRE_OWN_CONTEXT=0 = old.
+    static sycl::queue rank_queue() {
+        const sycl::device d = rank_device();
+        const char* v = std::getenv("GRIMOIRE_OWN_CONTEXT");
+        if (v && *v == '0') return sycl::queue{d, queue_props()};
+        return sycl::queue{sycl::context{d}, d, queue_props()};
+    }
+    sycl::queue   q{rank_queue()};
     sycl::queue   q_aux{q.get_context(), q.get_device(), queue_props()};
 
     // ---- pipeline parallel across 2 B70s -------------------------------
