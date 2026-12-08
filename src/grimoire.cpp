@@ -6957,8 +6957,15 @@ void Grimoire::tpa_main() {
     b70::unpin_self();                // started from a pinned thread it would inherit one CPU
     {
         const int nc = int(std::thread::hardware_concurrency());
+        // a comma list = one CPU per rank (12-08: "9,13" with GRIMOIRE_CPU_EXPERT_THREADS=6 -- an E-core each
+        // rank's pool leaves free; the default LP-E cores 14 / 15 made TP async slower, code 84.8 vs 91.5)
         const char* e = std::getenv("GRIMOIRE_TP_ASYNC_CPU");
-        const int cpu = e && *e ? std::atoi(e) : (nc >= 8 ? nc - tp_world + tp_rank : -1);
+        int cpu = nc >= 8 ? nc - tp_world + tp_rank : -1;
+        if (e && *e) {
+            const char* p = e;
+            for (int r = 0; r < tp_rank && p; ++r) { p = std::strchr(p, ','); if (p) ++p; }
+            cpu = std::atoi(p && *p ? p : e);
+        }
         if (cpu >= 0 && cpu < nc) {
             cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(cpu, &cs);
             if (pthread_setaffinity_np(pthread_self(), sizeof cs, &cs) == 0)
