@@ -10,9 +10,11 @@
 #include "xenithium/kernels/moe/moe_rows.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/model/checkpoint.hpp"
+#include "xenithium/model/placement.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -81,6 +83,8 @@ private:
     std::vector<int> fds;
 };
 
+struct XUpd { const uint8_t* ptr; uint32_t idx; uint32_t flag; };
+
 class MoeImpl final : public Moe {
 public:
     MoeImpl(sycl::queue& q, const MoeSpec& sp) : spec(sp), rd(sp.ckpt) {
@@ -137,6 +141,14 @@ public:
         mr.stage = dev<uint8_t>(q, tp_stride * size_t(mr.stage_cap));
         mr.tab2 = dev<const uint8_t*>(q, size_t(sp.experts));
         mr.stage_list = dev<int32_t>(q, size_t(mr.stage_cap + 1));
+        // the exchange: every read of a decode step counted per (layer, expert) on this card (MoeScratch::hits)
+        if (sp.exchange) {
+            dhits = dev<uint32_t>(q, size_t(sp.moe_layers) * sp.experts);
+            for (int i = 0; i < sp.exchange_spares; ++i) spare.push_back(dev<uint8_t>(q, tp_stride));
+            upd = sycl::malloc_host<XUpd>(size_t(2) * sp.exchange_spares, q);
+            if (!upd) throw std::runtime_error("pinned host allocation failed");
+            cq = std::make_unique<sycl::queue>(q.get_context(), q.get_device(), sycl::property::queue::in_order());
+        }
         q.wait();
     }
     ~MoeImpl() override {}
@@ -175,6 +187,7 @@ public:
             to_bf16(q, x, xb, size_t(rows) * H);
             k::MoeScratch s = sc;
             s.route = sc.route + l;
+            if (dhits) s.hits = dhits + size_t(l) * spec.experts;
             k::moe_decode(q, shape, rows, xb, w, s, spec.cards > 1 ? &wire : nullptr, l & 1, yb);
             to_f32(q, yb, out, size_t(rows) * H);
             return true;
@@ -189,6 +202,110 @@ public:
         }
         (void)err;
         return true;
+    }
+
+    // arch/qwen38 model.cpp exchange_setup, on the first tick (every layer loaded); the hot set as loaded, the hits
+    // file's counts as the prior
+    void exchange_setup(sycl::queue& q) {
+        x_ready = true;
+        if (!spec.exchange || !dhits || nv >= spec.experts || spare.empty()) return;
+        const int Lc = spec.moe_layers, E = spec.experts;
+        std::vector<uint8_t> hot(size_t(Lc) * E);
+        for (size_t i = 0; i < hot.size(); ++i) hot[i] = cold_h[i] ? 0 : 1;
+        std::vector<double> prior(hits.begin(), hits.end());
+        xenithium::model::PlacementOptions po;
+        po.budget = spec.exchange_budget;
+        po.max_swaps = int(spare.size());
+        po.decay = spec.exchange_decay;
+        bool any = false;
+        for (double v : prior) if (v > 0) { any = true; break; }
+        xpl = std::make_unique<xenithium::model::Placement>(Lc, E, std::move(hot), any ? &prior : nullptr, po);
+        x_seen.assign(size_t(Lc) * E, 0u);
+        q.memcpy(x_seen.data(), dhits, x_seen.size() * 4).wait();
+        x_on = true;
+    }
+    void apply(sycl::queue& q, const XUpd* u, int n) {
+        if (n <= 0) return;
+        const uint8_t** t = tab;
+        uint8_t* cf = cold;
+        x_apply_ev = q.parallel_for(sycl::range<1>(size_t(n)), [=](sycl::id<1> i) {
+            const XUpd x = u[i];
+            t[x.idx] = x.ptr;
+            cf[x.idx] = uint8_t(x.flag);
+        });
+    }
+    bool copies_done() const {
+        return x_copy_ev.get_info<sycl::info::event::command_execution_status>() == sycl::info::event_command_status::complete;
+    }
+    // arch/qwen38 model.cpp exchange_tick (one card's half; the cards count the same reads and decide alike, but
+    // each card's table is its own, so nothing has to agree)
+    void tick(sycl::queue& q) override {
+        if (!x_ready) exchange_setup(q);
+        if (!x_on) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        ++x_step;
+        const int E = spec.experts;
+        const size_t S = tp_stride, spares = size_t(spec.exchange_spares);
+        if (x_stage == 0) {
+            if (x_step % std::max(1, spec.exchange_period) != 0) return;
+            std::vector<uint32_t> now(x_seen.size());
+            q.memcpy(now.data(), dhits, now.size() * 4).wait();
+            std::vector<double> delta(now.size());
+            for (size_t i = 0; i < now.size(); ++i) delta[i] = double(now[i] - x_seen[i]);   // uint32 wrap-safe
+            xpl->add_counts(delta);
+            x_seen = std::move(now);
+            auto sw = xpl->round(nullptr);
+            while (sw.size() > spare.size()) xpl->undo(sw.back()), sw.pop_back();
+            if (!sw.empty()) {
+                xr.clear();
+                for (const auto& w : sw) {
+                    XSwap x{w.layer, w.hot, w.cold, nullptr, nullptr, nullptr};
+                    x.spare = spare.back();
+                    spare.pop_back();
+                    x.host = const_cast<uint8_t*>(tab_h[size_t(w.layer) * E + size_t(w.cold)]);
+                    x.vram = const_cast<uint8_t*>(tab_h[size_t(w.layer) * E + size_t(w.hot)]);
+                    x_copy_ev = cq->memcpy(x.spare, x.host, S, x_apply_ev);   // a spare is free once its old entry moved
+                    xr.push_back(x);
+                }
+                x_stage = 1;
+            }
+        } else if (x_stage == 1) {
+            if (!copies_done()) { ++x_deferred; return; }
+            // the cold experts enter: their entries to the spares
+            int m = 0;
+            for (const XSwap& x : xr) {
+                const size_t e = size_t(x.layer) * E + size_t(x.cold);
+                upd[m++] = {x.spare, uint32_t(e), 0u};
+                tab_h[e] = x.spare; cold_h[e] = 0;
+            }
+            apply(q, upd, m);
+            // the hot experts leave: their blobs to the host slots the cold ones left (after the entries moved)
+            for (const XSwap& x : xr) x_copy_ev = cq->memcpy(x.host, x.vram, S, x_apply_ev);
+            x_stage = 2;
+        } else {
+            if (!copies_done()) { ++x_deferred; return; }
+            // the hot experts' entries to their host slots, their VRAM slots to the spares
+            XUpd* u = upd + spares;
+            int m = 0;
+            for (const XSwap& x : xr) {
+                const size_t e = size_t(x.layer) * E + size_t(x.hot);
+                u[m++] = {x.host, uint32_t(e), 1u};
+                tab_h[e] = x.host; cold_h[e] = 1;
+                spare.push_back(x.vram);
+            }
+            apply(q, u, m);
+            ++x_rounds;
+            if (x_rounds % 64 == 0) print_exchange();
+            x_swaps += int64_t(xr.size());
+            xr.clear();
+            x_stage = 0;
+        }
+        x_host_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+    void print_exchange() const override {
+        if (!x_on) { std::printf("  Xenithium expert exchange: off\n"); return; }
+        std::printf("  Xenithium expert exchange: %lld experts moved in %lld rounds (%lld put off), %.1f ms of host time\n",
+                    (long long)x_swaps, (long long)x_rounds, (long long)x_deferred, x_host_ms);
     }
 
     void print_summary() const override {
@@ -384,6 +501,20 @@ private:
     bf16* xb = nullptr;
     bf16* yb = nullptr;
     uint32_t* err_word = nullptr;
+    // the exchange
+    struct XSwap { int layer, hot, cold; uint8_t* spare; uint8_t* host; uint8_t* vram; };
+    uint32_t* dhits = nullptr;
+    std::vector<uint8_t*> spare;
+    XUpd* upd = nullptr;
+    std::unique_ptr<sycl::queue> cq;
+    std::unique_ptr<xenithium::model::Placement> xpl;
+    std::vector<uint32_t> x_seen;
+    std::vector<XSwap> xr;
+    sycl::event x_copy_ev, x_apply_ev;
+    bool x_ready = false, x_on = false;
+    int x_stage = 0;
+    int64_t x_step = 0, x_rounds = 0, x_swaps = 0, x_deferred = 0;
+    double x_host_ms = 0.0;
 };
 
 }  // namespace

@@ -162,7 +162,11 @@ static int shared_prefix_boundary(const b70::Tokenizer& tk, const std::vector<b7
     return boundary >= min_tokens ? boundary : 0;
 }
 
+extern "C" int grimoire_xen_engine_main(int argc, char** argv);   // src/xen/xen_engine.cpp (bin/libgrimoire_xen.so)
+
 int main(int argc, char** argv) {
+    // GRIMOIRE_XEN_ENGINE=1: Qwen3.8-Flash-Next on Xenithium's whole engine, one process over every card it sees
+    if (const char* xe = std::getenv("GRIMOIRE_XEN_ENGINE"); xe && *xe == '1') return grimoire_xen_engine_main(argc, argv);
     // Line-buffered stdout: a served process writes to a pipe (docker logs), where
     // full buffering held the engine's printf lines (GRIMOIRE_SPEC_TIME, spec
     // stats) until exit -- and a stopped container never flushed them.
