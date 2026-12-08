@@ -1,0 +1,24 @@
+--- a/src/rt/fabric.cpp
++++ b/src/rt/fabric.cpp
+@@ -1,3 +1,5 @@
++#include <cstring>
++#include <cstdlib>
+ #include "xenithium/rt/fabric.hpp"
+ 
+ #include <stdexcept>
+@@ -59,6 +61,15 @@
+ }
+ 
+ void *Fabric::alloc_mailbox(size_t r, size_t bytes) {
++  // GRIMOIRE_XEN_HOST_MAILBOX=1 (opt-in): every card-to-card mailbox in pinned host memory -- a sender's stores go over
++  // its own link, the owner polls over its own -- instead of peer VRAM (peer stores between the Tower's root ports
++  // run ~2.4 GB/s). Host memory is visible to every card of the context: no residency, no export.
++  static const bool host_mb = [] { const char *e = std::getenv("GRIMOIRE_XEN_HOST_MAILBOX"); return e && *e == '1'; }();
++  if (host_mb && devs_.size() > 1) {
++    void *h = alloc_host(bytes);
++    std::memset(h, 0, bytes);
++    return h;
++  }
+   void *p = alloc(r, bytes);
+   for (size_t o = 0; o < devs_.size(); ++o) {
+     if (o == r) continue;
