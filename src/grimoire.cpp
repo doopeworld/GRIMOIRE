@@ -19321,7 +19321,20 @@ static size_t mem_available_bytes() {
     while (std::fgets(line, sizeof line, f))
         if (std::sscanf(line, "MemAvailable: %zu kB", &kb) == 1) break;
     std::fclose(f);
-    return kb * 1024;
+    // ZFS (Unraid pools): MemAvailable leaves out the ARC, which gives memory back under pressure down to c_min.
+    // 12-08 two B70s, 96 GB host: the 51.2 GB PLE table "did not fit" in 42.7 GB "available" with ~20 GB of ARC
+    // the kernel would have freed.
+    size_t arc = 0, arc_min = 0;
+    if (FILE* z = std::fopen("/proc/spl/kstat/zfs/arcstats", "r")) {
+        char n[64]; unsigned t; unsigned long long v;
+        while (std::fgets(line, sizeof line, z))
+            if (std::sscanf(line, "%63s %u %llu", n, &t, &v) == 3) {
+                if (!std::strcmp(n, "size")) arc = size_t(v);
+                else if (!std::strcmp(n, "c_min")) arc_min = size_t(v);
+            }
+        std::fclose(z);
+    }
+    return kb * 1024 + (arc > arc_min ? arc - arc_min : 0);
 }
 
 // One expert's three NVFP4 projections -> one native block.  The payload
