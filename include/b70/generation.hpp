@@ -58,6 +58,12 @@ struct GenerationOptions {
     // Optional; nothing is recorded when null.  Declared last so the
     // existing aggregate initialisations stay valid.
     SpecStats* stats=nullptr;
+    // Adaptive draft depth (12-08, GRIMOIRE_DFLASH_ADAPT): each round verifies the k drafts that maximise
+    // (expected accepted + 1) / (adapt_rows + k + 1), the expectation from this request's own per-position
+    // acceptance (decayed counts, prior = its overall rate).  adapt_rows = a round's fixed cost in verify rows.
+    // A function of the accepted counts only, so every TP / PP rank picks the same k.
+    bool adapt_depth=false;
+    double adapt_rows=2.8;
 };
 inline int generation_budget(const std::vector<int32_t>& ids, int requested, int capacity, int vocab) {
     if(ids.empty())throw std::invalid_argument("prompt must contain at least one token");
@@ -304,10 +310,26 @@ int generate_tokens(Engine& e, const std::vector<int32_t>& prompt,
         if(callback&&!callback(t)){reason=FinishReason::Cancelled;return false;}
         return int(out.size())<o.max_tokens;
     };
+    // adaptive depth state: decayed tests / accepts of draft position j (1-based)
+    std::vector<double> ad_t(size_t(std::max(0,o.draft_depth))+2,0.0), ad_s(ad_t.size(),0.0);
+    auto adapt_k=[&](int kmax)->int {
+        if(!o.adapt_depth||kmax<=1)return kmax;
+        double S=3.0,T=4.0;
+        for(size_t j=1;j<ad_t.size();++j){S+=ad_s[j];T+=ad_t[j];}
+        const double pg=S/T;
+        double best=-1.0,surv=1.0,ev=0.0; int bk=1;
+        for(int j=1;j<=kmax&&size_t(j)<ad_t.size();++j){
+            surv*=(ad_s[size_t(j)]+2.0*pg)/(ad_t[size_t(j)]+2.0);
+            ev+=surv;
+            const double v=(ev+1.0)/(o.adapt_rows+double(j)+1.0);
+            if(v>best){best=v;bk=j;}
+        }
+        return bk;
+    };
     while(int(out.size())<o.max_tokens) {
         // The verified anchor is immediately available, including at TTFT.
         if(!emit(tok))break;
-        const int k=std::min({o.draft_depth,e.max_seq-e.pos-1,o.max_tokens-int(out.size())});
+        const int k=std::min({adapt_k(o.draft_depth),e.max_seq-e.pos-1,o.max_tokens-int(out.size())});
         // The DFlash proposal forward writes a full block even when the
         // verifier will only use part of it. Decode one token near the limit.
         const bool room_for_draft = !o.dflash || e.max_seq - e.pos > o.draft_depth;
@@ -392,6 +414,14 @@ int generate_tokens(Engine& e, const std::vector<int32_t>& prompt,
             // without the verifier ever judging it.  Counting it as a step
             // with zero accepted would report an acceptance rate for a
             // round that never happened.
+            if(o.adapt_depth && !degraded) {
+                const int kd=int(candidates.size())-1;
+                for(size_t j=1;j<ad_t.size();++j){ad_t[j]*=0.9;ad_s[j]*=0.9;}
+                for(int j=1;j<=kd&&j<=accepted&&size_t(j)<ad_t.size();++j){
+                    ad_t[size_t(j)]+=1.0;
+                    if(j<=accepted-1)ad_s[size_t(j)]+=1.0;
+                }
+            }
             if(o.stats && !degraded) {
                 ++o.stats->steps;
                 o.stats->drafted  += int(candidates.size())-1;   // anchor is not a draft

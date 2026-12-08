@@ -25475,6 +25475,17 @@ int grimoire_serve_generate(Grimoire& e, const std::vector<int32_t>& prompt_ids,
     // only the last stage holds the head, and if the ranks disagreed
     // here they would run different decode loops and deadlock.
     o.mtp=e.spec_active() && o.draft_depth>0 && e.spec_verify_available();
+    // GRIMOIRE_DFLASH_ADAPT (default on with DFlash; 0 = always the full block): the verify width follows the
+    // request's own acceptance (generation.hpp adapt_k).  MEASURED 12-08, Flash-Next two B70s TP, fenced: verify
+    // 3 rows 31 ms, 8 rows 63 ms; prose-story accepts 1.26 a step of 7 drafts (39.9 tok/s) -- a full block is
+    // twice the cost for the same accepted tokens.  GRIMOIRE_DFLASH_ADAPT_ROWS = a round's fixed cost in rows.
+    {
+        static const bool adapt=[]{ const char* v=std::getenv("GRIMOIRE_DFLASH_ADAPT"); return !(v&&*v=='0'); }();
+        static const double arows=[]{ const char* v=std::getenv("GRIMOIRE_DFLASH_ADAPT_ROWS");
+            return v&&*v?std::max(0.0,std::atof(v)):2.8; }();
+        o.adapt_depth=o.dflash && adapt;
+        o.adapt_rows=arows;
+    }
     // Graph replay by default (GRIMOIRE_DECODE_GRAPH=0 = direct submission).
     // MEASURED 2026-09-30, Ornith plain decode: 119.7 -> 122.0 tok/s, the
     // same 256 tokens.
