@@ -91,6 +91,14 @@ sycl::event launch_tmoe_down(sycl::queue& q, const TieredMoeView& v,
                              const float* h, float* y, int M,
                              const std::vector<sycl::event>& deps,
                              bool tile_major = false);           // the rows of one output tile side by side
+// 12-08 verify rows (M 2..8): each routed expert read once for every row that routes to it.  tab: >= 9*M*K ints
+// of scratch (gate_up writes it, down reads it); part: >= 8*M*H floats of scratch.  GRIMOIRE_TMOE_ROWS=0 = off.
+bool tmoe_rows_ok(const TieredMoeView& v, int M);
+sycl::event launch_tmoe_rows_gate_up(sycl::queue& q, const TieredMoeView& v, const int32_t* d_expert,
+                                     const float* x, float* h, int M, int32_t* tab,
+                                     const std::vector<sycl::event>& deps);
+sycl::event launch_tmoe_rows_down(sycl::queue& q, const TieredMoeView& v, const float* d_weight, const float* h,
+                                  float* y, int M, const int32_t* tab, float* part, const std::vector<sycl::event>& deps);
 
 // Prefill path, one expert: out[M][N] fp32 = A[M][K] (bf16 rows) x W^T,
 // W = the expert's gate_up (N = 2I, K = H; columns [0,I) scaled by s0 and

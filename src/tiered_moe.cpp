@@ -294,7 +294,220 @@ sycl::event tmoe_down_r(sycl::queue& q, const TieredMoeView& v,
     });
 }
 
+// ---- 12-08: the verify rows' experts read ONCE (Xenithium moe_decode: one work-group per routed expert, every row
+// that routes to it).  tab: [M*K] the owner entry's expert (the first (row, slot) of each expert, -1 otherwise), then
+// [M*K][MRX] each row's slot of that expert (-1 none), written by gate_up's tile-0 work-groups for down to read.
+// gate_up: h[row][slot][i] bit for bit as tmoe_gate_up_r (the same nv_dot32 per row and lane order).  down: each
+// row's experts summed in owner order (not slot order): fp32 rounding differs from tmoe_down_r.
+template <int MRX>
+sycl::event tmoe_gate_up_rows(sycl::queue& q, const TieredMoeView& v, const int32_t* d_expert, const float* x,
+                              float* h, int M, int32_t* tab, const std::vector<sycl::event>& deps) {
+    const NvExpertLayout L = v.lay;
+    const int H = L.H, I = L.I, K = v.top_k, MK = M * K;
+    constexpr int RS = 2;                                // intermediate rows (gate + up) a sub-group: one x load, 4 rows
+    constexpr int RPW = WG_SUBGROUPS * RS;
+    const int gpt = (I + RPW - 1) / RPW;
+    const uint8_t* const* eptr = v.eptr;
+    const uint8_t* const tr = v.tier; const int tmode = tr ? v.tier_mode : 0;
+    // the owner table, once (12-08 g20: every gate_up work-group searching the routes itself cost ~6 ms a step)
+    q.submit([&](sycl::handler& hc) {
+        hc.depends_on(deps);
+        hc.parallel_for(sycl::range<1>(size_t(MK)), [=](sycl::id<1> jid) {
+            const int j = int(jid[0]);
+            const int e = tmoe_eff(d_expert[j], tr, tmode);
+            bool owner = e >= 0;
+            for (int jj = 0; jj < j && owner; ++jj)
+                if (d_expert[jj] == d_expert[j]) owner = false;
+            tab[j] = owner ? e : -1;
+            for (int m = 0; m < MRX; ++m) {
+                int k = -1;
+                if (owner && m < M)
+                    for (int kk = 0; kk < K; ++kk)
+                        if (d_expert[m * K + kk] == d_expert[j]) { k = kk; break; }
+                tab[MK + j * MRX + m] = k;
+            }
+        });
+    });
+    return q.submit([&](sycl::handler& hc) {
+        sycl::local_accessor<float, 1> e4s(256, hc);
+        sycl::local_accessor<float, 1> e2s(16, hc);
+        hc.parallel_for(
+            sycl::nd_range<1>(size_t(MK) * gpt * WG_SUBGROUPS * SG_SIZE, size_t(WG_SUBGROUPS) * SG_SIZE),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+                const int lid = int(it.get_local_id(0));
+                const int lsz = WG_SUBGROUPS * SG_SIZE;
+                const int g0 = int(it.get_group(0));
+                const int j = g0 / gpt, lg = g0 % gpt;
+                const int e = tab[j];
+                if (e < 0) return;                       // uniform over the work-group
+                int km[MRX];
+                #pragma unroll
+                for (int m = 0; m < MRX; ++m) km[m] = tab[MK + j * MRX + m];
+                float* e4 = e4s.template get_multi_ptr<sycl::access::decorated::no>().get();
+                float* e2 = e2s.template get_multi_ptr<sycl::access::decorated::no>().get();
+                for (int b = lid; b < 256; b += lsz) e4[b] = e4m3_to_f32(uint8_t(b));
+                if (lid < 16) e2[lid] = e2m1_to_f32(uint8_t(lid));
+                sycl::group_barrier(it.get_group());
+                const auto sg = it.get_sub_group();
+                const int lane = int(sg.get_local_id()[0]);
+                const int i0 = lg * RPW + int(sg.get_group_id()[0]) * RS;
+                if (i0 >= I) return;                     // uniform over the sub-group (no barrier after)
+                const uint8_t* blk = eptr[e];
+                const float* g3 = reinterpret_cast<const float*>(blk + L.gsc);
+                const uint8_t* gp[RS]; const uint8_t* up[RS]; const uint8_t* gs[RS]; const uint8_t* us[RS];
+                #pragma unroll
+                for (int r = 0; r < RS; ++r) {
+                    const int i = sycl::min(i0 + r, I - 1);
+                    gp[r] = blk + L.gu_p + size_t(i) * (H / 2);
+                    up[r] = blk + L.gu_p + size_t(I + i) * (H / 2);
+                    gs[r] = blk + L.gu_s + size_t(i) * (H / 16);
+                    us[r] = blk + L.gu_s + size_t(I + i) * (H / 16);
+                }
+                float ga[MRX][RS], ua[MRX][RS];
+                #pragma unroll
+                for (int m = 0; m < MRX; ++m)
+                    #pragma unroll
+                    for (int r = 0; r < RS; ++r) { ga[m][r] = 0.0f; ua[m][r] = 0.0f; }
+                for (int k0 = lane * 32; k0 < H; k0 += SG_SIZE * 32) {
+                    sycl::uint4 pg[RS], pu[RS]; uint32_t sg2[RS], su2[RS];
+                    #pragma unroll
+                    for (int r = 0; r < RS; ++r) {
+                        pg[r] = *reinterpret_cast<const sycl::uint4*>(gp[r] + k0 / 2);
+                        pu[r] = *reinterpret_cast<const sycl::uint4*>(up[r] + k0 / 2);
+                        sg2[r] = load_s2(gs[r] + k0 / 16); su2[r] = load_s2(us[r] + k0 / 16);
+                    }
+                    #pragma unroll
+                    for (int m = 0; m < MRX; ++m) {
+                        if (km[m] < 0) continue;
+                        float xr[32];
+                        load_x32(x + int64_t(m) * H + k0, xr);
+                        #pragma unroll
+                        for (int r = 0; r < RS; ++r) {
+                            ga[m][r] += nv_dot32(pg[r], sg2[r], xr, e2, e4);
+                            ua[m][r] += nv_dot32(pu[r], su2[r], xr, e2, e4);
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int m = 0; m < MRX; ++m) {
+                    if (km[m] < 0) continue;
+                    #pragma unroll
+                    for (int r = 0; r < RS; ++r) {
+                        const float g = sycl::reduce_over_group(sg, ga[m][r], sycl::plus<float>());
+                        const float u = sycl::reduce_over_group(sg, ua[m][r], sycl::plus<float>());
+                        if (lane == 0 && i0 + r < I) h[(int64_t(m) * K + km[m]) * I + i0 + r] = silu_t(g * g3[0]) * (u * g3[1]);
+                    }
+                }
+            });
+    });
+}
+
+// down: work-group (output tile, split sp) sums the owner entries j = sp, sp + S, ... into part[sp][m][o]; a second
+// kernel adds the S partials in split order (deterministic).  One work-group a tile walking every expert was 1.5x
+// SLOWER than the per-row kernels (12-08 g18-rows: 11.4 vs 7.5 ms a step at M=5): too few groups, a long serial loop.
+template <int R, int MRX, int S>
+sycl::event tmoe_down_rows(sycl::queue& q, const TieredMoeView& v, const float* d_weight, const float* h, float* y,
+                           int M, const int32_t* tab, float* part, const std::vector<sycl::event>& deps) {
+    const NvExpertLayout L = v.lay;
+    const int H = L.H, I = L.I, K = v.top_k, MK = M * K;
+    const int rows_per_wg = WG_SUBGROUPS * R;
+    const int gpt = (H + rows_per_wg - 1) / rows_per_wg;
+    const uint8_t* const* eptr = v.eptr;
+    q.submit([&](sycl::handler& hc) {
+        hc.depends_on(deps);
+        sycl::local_accessor<float, 1> e4s(256, hc);
+        sycl::local_accessor<float, 1> e2s(16, hc);
+        hc.parallel_for(
+            sycl::nd_range<1>(size_t(gpt) * S * WG_SUBGROUPS * SG_SIZE, size_t(WG_SUBGROUPS) * SG_SIZE),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+                const int lid = int(it.get_local_id(0));
+                const int lsz = WG_SUBGROUPS * SG_SIZE;
+                const int sp = int(it.get_group(0)) % S, tile = int(it.get_group(0)) / S;
+                float* e4 = e4s.template get_multi_ptr<sycl::access::decorated::no>().get();
+                float* e2 = e2s.template get_multi_ptr<sycl::access::decorated::no>().get();
+                for (int b = lid; b < 256; b += lsz) e4[b] = e4m3_to_f32(uint8_t(b));
+                if (lid < 16) e2[lid] = e2m1_to_f32(uint8_t(lid));
+                sycl::group_barrier(it.get_group());
+                const auto sg = it.get_sub_group();
+                const int lane = int(sg.get_local_id()[0]);
+                const int o0 = tile * rows_per_wg + int(sg.get_group_id()[0]) * R;
+                float total[MRX][R];
+                #pragma unroll
+                for (int m = 0; m < MRX; ++m)
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) total[m][r] = 0.0f;
+                for (int j = sp; j < MK; j += S) {
+                    const int e = tab[j];
+                    if (e < 0) continue;
+                    int km[MRX]; float sc[MRX];
+                    const uint8_t* blk = eptr[e];
+                    const float sd = reinterpret_cast<const float*>(blk + L.gsc)[2];
+                    #pragma unroll
+                    for (int m = 0; m < MRX; ++m) {
+                        km[m] = m < M ? tab[MK + j * MRX + m] : -1;
+                        const float rw = km[m] >= 0 ? d_weight[m * K + km[m]] : 0.0f;
+                        if (rw == 0.0f) km[m] = -1;
+                        sc[m] = rw * sd;
+                    }
+                    for (int k0 = lane * 32; k0 < I; k0 += SG_SIZE * 32) {
+                        sycl::uint4 pv[R]; uint32_t s2[R];
+                        #pragma unroll
+                        for (int r = 0; r < R; ++r) {
+                            const int o = sycl::min(o0 + r, H - 1);
+                            pv[r] = *reinterpret_cast<const sycl::uint4*>(blk + L.dn_p + size_t(o) * (I / 2) + k0 / 2);
+                            s2[r] = load_s2(blk + L.dn_s + size_t(o) * (I / 16) + k0 / 16);
+                        }
+                        #pragma unroll
+                        for (int m = 0; m < MRX; ++m) {
+                            if (km[m] < 0) continue;
+                            float hr[32];
+                            load_x32(h + (int64_t(m) * K + km[m]) * I + k0, hr);
+                            #pragma unroll
+                            for (int r = 0; r < R; ++r)
+                                total[m][r] = sycl::fma(sc[m], nv_dot32(pv[r], s2[r], hr, e2, e4), total[m][r]);
+                        }
+                    }
+                }
+                #pragma unroll
+                for (int m = 0; m < MRX; ++m) {
+                    if (m >= M) continue;
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const int o = o0 + r;
+                        const float t = sycl::reduce_over_group(sg, total[m][r], sycl::plus<float>());
+                        if (lane == 0 && o < H) part[(int64_t(sp) * M + m) * H + o] = t;
+                    }
+                }
+            });
+    });
+    const size_t n = size_t(M) * H;
+    return q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> i) {
+        float t = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < S; ++k) t += part[int64_t(k) * n + i];
+        y[i] = t;
+    });
+}
+
 } // namespace
+
+// GRIMOIRE_TMOE_ROWS=1 (12-08, default OFF): verify rows (2..8) read each routed expert once.  MEASURED two B70s TP,
+// Flash-Next DFlash2 served bench, M=5 VRAM-expert time a step: per-row kernels 7.3 ms; these 11.4 (one group a tile),
+// 10.9 (8 splits), 10.2 (owner prep kernel), 8.9 (2 / 4 rows a sub-group).  Scalar fp32 math re-reads the activations
+// once per weight row; Xenithium's version is DPAS on bf16 rows.
+bool tmoe_rows_ok(const TieredMoeView& v, int M) {
+    static const bool on = [] { const char* e = std::getenv("GRIMOIRE_TMOE_ROWS"); return e && *e == '1'; }();
+    return on && M >= 2 && M <= 8 && v.lay.H % 32 == 0 && v.lay.I % 32 == 0 && v.top_k <= 32;
+}
+sycl::event launch_tmoe_rows_gate_up(sycl::queue& q, const TieredMoeView& v, const int32_t* d_expert,
+                                     const float* x, float* h, int M, int32_t* tab,
+                                     const std::vector<sycl::event>& deps) {
+    return tmoe_gate_up_rows<8>(q, v, d_expert, x, h, M, tab, deps);
+}
+sycl::event launch_tmoe_rows_down(sycl::queue& q, const TieredMoeView& v, const float* d_weight, const float* h,
+                                  float* y, int M, const int32_t* tab, float* part, const std::vector<sycl::event>& deps) {
+    return tmoe_down_rows<4, 8, 8>(q, v, d_weight, h, y, M, tab, part, deps);
+}
 
 // GRIMOIRE_TMOE_LEAN=0: the kernels as they were before 10-28 (every slot staged and walked).
 // GRIMOIRE_TMOE_GX=0: lean, but the activations still read from the SLM copy.

@@ -2765,6 +2765,7 @@ struct Grimoire {
     // memory the CPU adds to this rank's before the exchange, or null
     bool tp_small_allreduce(float* dev, size_t elems, uint64_t pre_tag = 0, const float* host_add = nullptr);
     uint64_t tp_small_ar_send(float* dev, size_t elems);
+    std::function<void(int)> vst_cb;   // GRIMOIRE_VERIFY_STAMPS: the verify's stamp, inside the MoE helpers
     bool tp_pipe_allreduce(float* dev, size_t elems);
     bool tp_stream_reserve(size_t rows);
     uint64_t tp_stream_push(float* dev, size_t elems, int region, size_t row0);
@@ -19357,9 +19358,15 @@ void Grimoire::ple_ram_start(size_t bytes) {
     const char* e = std::getenv("GRIMOIRE_PLE_RAM");
     if (!(e && *e == '1')) return;
     const size_t avail = mem_available_bytes();
-    if (avail < bytes + (size_t(8) << 30)) {   // the tiered experts' headroom
-        std::fprintf(stderr, "  PLE table stays on disk: %.1f GB would leave less than 8 GB of the %.1f GB "
-                     "available (GRIMOIRE_PLE_RAM)\n", bytes / 1e9, avail / 1e9);
+    // the headroom left after the copy (GRIMOIRE_PLE_RAM_HEADROOM_GB, default 4; 8 until 12-08).  It starts at the
+    // first PLE use, after the load's pinned experts, heat slots and embeddings are allocated.  12-08 two B70s, 96 GB:
+    // 58-60 GB available at that point, so the 51.2 GB table stayed on disk in 2 of 6 runs (PLE 0.2 -> 2.4 ms a step).
+    static const double head_gb = [] { const char* h = std::getenv("GRIMOIRE_PLE_RAM_HEADROOM_GB");
+        return h && *h ? std::max(1.0, std::atof(h)) : 4.0; }();
+    const size_t headroom = size_t(head_gb * 1073741824.0);
+    if (avail < bytes + headroom) {
+        std::fprintf(stderr, "  PLE table stays on disk: %.1f GB would leave less than %.1f GB of the %.1f GB "
+                     "available (GRIMOIRE_PLE_RAM)\n", bytes / 1e9, head_gb, avail / 1e9);
         return;
     }
     auto st = std::make_shared<PleRam>();
@@ -20073,7 +20080,7 @@ bool Grimoire::tiered_moe_cpu_rows(const LayerDev& d, const float* x, const int3
         px_x     = sycl::malloc_host<float>(size_t(M) * H, q);
         px_y     = sycl::malloc_host<float>(size_t(M) * H, q);
         px_dy    = sycl::malloc_device<float>(size_t(M) * H, q);
-        px_vexp  = sycl::malloc_device<int32_t>(2 * R, q);   // [R] VRAM routes, [R] their order by expert
+        px_vexp  = sycl::malloc_device<int32_t>(9 * R + size_t(8) * M * H, q);   // [R] VRAM routes, [R] their order; tmoe rows: [9R] + 8 partials [M][H] fp32
         px_cap = (px_route && px_wt && px_x && px_y && px_dy && px_vexp) ? size_t(M) : 0;
         if (!px_cap) return false;
     }
@@ -20081,6 +20088,7 @@ bool Grimoire::tiered_moe_cpu_rows(const LayerDev& d, const float* x, const int3
     static const bool rxt = std::getenv("GRIMOIRE_Q4_TIMING") != nullptr;
     auto rx_t = std::chrono::steady_clock::now();
     auto rx_lap = [&](int k) {
+        if (vst_cb) vst_cb(k == 0 ? 10 : k == 1 ? 11 : 12);
         if (!rxt) return;
         q.wait();
         const auto n = std::chrono::steady_clock::now();
@@ -20109,7 +20117,12 @@ bool Grimoire::tiered_moe_cpu_rows(const LayerDev& d, const float* x, const int3
     // MEASURED 12-08 two B70s TP, Flash-Next DFlash2 served bench, same texts: on code 93.8 / prose 62.2, off 99.1 / 62.6.
     static const bool vsort = [] { const char* e = std::getenv("GRIMOIRE_VERIFY_SORT"); return e && *e == '1'; }();
     const bool srt = vsort && M > 1;
-    if (!srt && tmoe_filter_on()) {
+    if (!srt && tmoe_filter_on() && tmoe_rows_ok(tm_view_f(d, 1), int(M))) {
+        // 12-08: each routed VRAM expert read once for all the verify rows (Xenithium moe_decode)
+        launch_tmoe_rows_gate_up(q, tm_view_f(d, 1), rex, x, mh, int(M), px_vexp, {});
+        if (vst_cb) vst_cb(14);          // verify stamps: gate_up alone ("VRAM-gate_up"; VRAM-experts = down)
+        launch_tmoe_rows_down(q, tm_view_f(d, 1), rwt, mh, out, int(M), px_vexp, reinterpret_cast<float*>(px_vexp + 9 * R), {});
+    } else if (!srt && tmoe_filter_on()) {
         launch_tmoe_gate_up(q, tm_view_f(d, 1), rex, x, mh, M, {});
         launch_tmoe_down(q, tm_view_f(d, 1), rex, rwt, mh, out, M, {});
     } else {
@@ -20662,6 +20675,16 @@ void Grimoire::tm_lend_return(bool teardown) {
     if (teardown) tm_lend_q.reset();
 }
 
+// GRIMOIRE_VERIFY_STAMPS=1 (12-08): Xenithium's decode stamps (its XEN_DEC_PROFILE) -- one work-item writes the GPU
+// timestamp counter between a verify's regions, no fence, so the regions are measured as the card runs them.
+class GrimVStampK;
+static void grim_vstamp(sycl::queue& q, uint64_t* at) {
+    q.parallel_for<GrimVStampK>(sycl::range<1>(1), [=](sycl::id<1>) SYCL_ESIMD_KERNEL {
+        sycl::ext::intel::esimd::simd<uint64_t, 1> v(sycl::ext::intel::esimd::rdtsc());
+        v.copy_to(at);
+    });
+}
+
 bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
                                  std::vector<int32_t>* next_tokens, const SeqBatch* seqb) {
     const int M = int(tokens.size());
@@ -20862,6 +20885,10 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
     const bool tpa_on = vsm && tp_mega && tpa_begin();
     struct TpaScopeEnd { Grimoire* g; bool on; ~TpaScopeEnd() { if (on) g->tpa_end(); } } tpa_scope_end{this, tpa_on};
     const b70::ScopedCpuPin tpa_pin(tpa_on ? cx_caller_cpu : -1);   // the thread that queues it, on decode's core
+    // GRIMOIRE_VERIFY_HOST_TIME=1 (12-08): per verify width, host time to queue the step vs the step's wall time.
+    // With TP async (no host wait inside the step) queue ~= wall means the launches set the pace (graphs pay).
+    static const bool vht = std::getenv("GRIMOIRE_VERIFY_HOST_TIME") != nullptr;
+    const auto vht_t0 = std::chrono::steady_clock::now();
     uint32_t* vqb = nullptr;    // verify: the QSA layers' block bitmap (freed with mem)
 
     Xe2DenseMXFP4 q4_dense_f32 = load_xe2_dense_mxfp4_f32();
@@ -21116,7 +21143,23 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
         qsaclk = t;
     };
     auto q4clk = std::chrono::steady_clock::now();
+    // GRIMOIRE_VERIFY_STAMPS=1: a stamp where each region ends (labels as q4ms, 5 = the head), read after the step
+    static const bool vst_env = std::getenv("GRIMOIRE_VERIFY_STAMPS") != nullptr;
+    const bool vst = vst_env && verify && vsm && !q4t && M <= 16;
+    static uint64_t* vst_dev = nullptr;
+    constexpr int kVst = 1024;
+    std::vector<int8_t> vst_lab;
+    if (vst && !vst_dev) vst_dev = sycl::malloc_device<uint64_t>(kVst, q);
+    auto vstamp = [&](int k) {
+        if (!vst || !vst_dev || int(vst_lab.size()) >= kVst) return;
+        grim_vstamp(q, vst_dev + vst_lab.size());
+        vst_lab.push_back(int8_t(k));
+    };
+    vstamp(-1);
+    struct VstEnd { Grimoire* g; ~VstEnd() { g->vst_cb = nullptr; } } vst_end{this};
+    if (vst) vst_cb = [&](int k) { vstamp(k); };
     auto q4lap = [&](int k) {
+        vstamp(k);
         if (!q4t) return;
         q.wait();
         const auto t = std::chrono::steady_clock::now();
@@ -21183,6 +21226,7 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
                 if (!ok) return false;
                 launch_router_topk_batched(q, rlog, MR, cfg.n_experts, cfg.top_k,
                                            RX, RW, true, none);
+                vstamp(6);
                 q4xlap(2);
                 bool sh_done = false;           // the shared expert already added (verify, below)
                 if (moe_full) {
@@ -21586,7 +21630,9 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
             q4xlap(0);
             continue;
         }
+        vstamp(d.kind == LayerKind::LINEAR_ATTN ? 2 : 3);
         if (tp_mega && !tp_block_reduce(PE, size_t(MR) * H)) { ok = false; break; }
+        vstamp(7);
         q4xlap(0);
 
         if (!q4post(PE, BI, IJ, PIJ, RX, RW)) { ok = false; break; }
@@ -21610,6 +21656,7 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
             if (!ok) break;
         }
         // Megatron TP: this rank's experts and half of the shared expert (+ the CPU experts' partial when folded)
+        vstamp(13);
         q4xstart();
         if (q4wave) {
             // a sub-chunk of rows at a time; the next layer's sub-chunk waits for its own
@@ -21622,6 +21669,7 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
         if (dflash2.ok)
             capture_q4_dflash_features(i, start_pos, M, hyper, pinj, pend);
         fold_tag = 0; fold_add = nullptr;
+        vstamp(9);
         q4xlap(1);
         // the next layer's first RAM experts cross PCIe while its mixer runs
         if (moe_full && i + 1 < (pp_enabled() ? pp_end : cfg.n_layers))
@@ -21720,6 +21768,7 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
                 else launch_mxfp4_smallm_fast(q,lm_head.w,xb,vlog,M);
             }
         }
+        vstamp(5);
         for(int r=0;r<M;++r) {
             float* row=vlog?vlog+int64_t(r)*HN:s.logits;
             if(!vlog) gemv_any(lm_head,blk_in+int64_t(r)*H,s.logits,none);
@@ -21727,7 +21776,52 @@ bool Grimoire::prefill_qwen4_exp(const std::vector<int32_t>& tokens,
             q.memcpy(next_tokens->data()+r,s.d_tok,sizeof(int32_t));
             if(tp_head_split)q.memcpy(hv.data()+r,s.d_val,sizeof(float));
         }
+        const auto vht_t1 = std::chrono::steady_clock::now();
         q.wait_and_throw();
+        if (vst && vst_lab.size() > 2) {
+            std::vector<uint64_t> ts(vst_lab.size());
+            q.memcpy(ts.data(), vst_dev, ts.size() * sizeof(uint64_t)).wait();
+            static double tk[17][16] = {}, wall[17] = {};
+            static uint64_t vn[17] = {}, vall = 0;
+            for (size_t i = 1; i < ts.size(); ++i) {
+                const int lab = vst_lab[i] < 0 ? 15 : std::min<int>(vst_lab[i], 15);
+                tk[M][lab] += double(ts[i] - ts[i - 1]);
+            }
+            wall[M] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - vht_t0).count();
+            ++vn[M];
+            const double tick_ms = 1.0 / 2.8e6;     // the counter at ~2.8 GHz (Xenithium's constant)
+            if (++vall % 200 == 0) {
+                static const char* nm[16] = {"PLE", "HC", "DeltaNet", "attention", "MoE-rest", "head", "router",
+                    "mixer-AR", "-", "MoE-AR+capture", "VRAM-experts", "shared", "CPU-wait", "MoE-misc", "VRAM-gate_up", "-"};
+                for (int m = 1; m <= 16; ++m) {
+                    if (!vn[m]) continue;
+                    double sum = 0;
+                    std::fprintf(stderr, "  verify stamps M=%d n=%llu (ms a step):", m, (unsigned long long)vn[m]);
+                    for (int r = 0; r < 16; ++r) {
+                        if (r == 8 || r >= 15) continue;
+                        const double v = tk[m][r] * tick_ms / double(vn[m]);
+                        sum += v;
+                        std::fprintf(stderr, " %s %.2f", nm[r], v);
+                    }
+                    std::fprintf(stderr, "; stamped %.2f, host wall %.2f\n", sum, wall[m] / double(vn[m]));
+                }
+            }
+        }
+        if (vht && verify && M <= 16) {
+            static double qs[17] = {}, ws[17] = {};
+            static uint64_t ns[17] = {}, nall = 0;
+            const auto t2 = std::chrono::steady_clock::now();
+            qs[M] += std::chrono::duration<double, std::milli>(vht_t1 - vht_t0).count();
+            ws[M] += std::chrono::duration<double, std::milli>(t2 - vht_t0).count();
+            ++ns[M];
+            if (++nall % 200 == 0) {
+                std::fprintf(stderr, "  verify host time (tp async %s):", tpa_on ? "on" : "off");
+                for (int m = 1; m <= 16; ++m)
+                    if (ns[m]) std::fprintf(stderr, "  M=%d n=%llu queue %.1f wall %.1f ms", m,
+                                            (unsigned long long)ns[m], qs[m] / double(ns[m]), ws[m] / double(ns[m]));
+                std::fprintf(stderr, "\n");
+            }
+        }
         if(tpa_on){
             tpa_scope_end.on=false;
             if(!tpa_end()){
@@ -25652,8 +25746,11 @@ int grimoire_serve_generate(Grimoire& e, const std::vector<int32_t>& prompt_ids,
         // decode 16 ms -> fixed cost (16 + 4) / 4.6 = 4.35 rows, plain 16 / 4.6 = 3.5 rows
         static const double arows=[]{ const char* v=std::getenv("GRIMOIRE_DFLASH_ADAPT_ROWS");
             return v&&*v?std::max(0.0,std::atof(v)):4.35; }();
+        // 12-08 evening: default 0 = never a plain step (Xenithium's pick_depth keeps drafting).  MEASURED two B70s
+        // TP, served bench, build 22: prose 69.0 -> 74.3 (every prose step speculative, ~2 tokens per 26-32 ms; the
+        // plain fallback took about half the prose tokens at ~22 ms each), code 114.5 -> 115.3.  3.5 = the old rule.
         static const double aplain=[]{ const char* v=std::getenv("GRIMOIRE_DFLASH_ADAPT_PLAIN");
-            return v&&*v?std::max(0.0,std::atof(v)):3.5; }();
+            return v&&*v?std::max(0.0,std::atof(v)):0.0; }();
         o.adapt_depth=o.dflash && adapt;
         o.adapt_rows=arows;
         o.adapt_plain=aplain;
