@@ -86,6 +86,11 @@ template<class E> auto prefill_budget(E& e, int) -> decltype(int(e.prefill_token
     return e.prefill_token_budget();
 }
 template<class E> int prefill_budget(E&, long) { return 0; }
+// Ranks that run this loop in lock-step (TP / PP): every choice in it must come from what all of them see alike.
+template<class E> auto lockstep_ranks(E& e, int) -> decltype(bool(e.tp_ranked() || e.pp_enabled())) {
+    return e.tp_ranked() || e.pp_enabled();
+}
+template<class E> bool lockstep_ranks(E&, long) { return false; }
 } // namespace gen_detail
 
 // Production control flow is a template to allow stateful, deterministic host
@@ -321,10 +326,14 @@ int generate_tokens(Engine& e, const std::vector<int32_t>& prompt,
     // Measured round costs (12-08): every round's wall time (draft + verify + commit + emit, or a plain step) fits
     // cost(k) = a + b k by decayed least squares, plain rounds a decayed mean; the priors are the fixed model above
     // (one pseudo-round each at k = 1 and the full depth, and one plain).  Shared by the requests of this thread
-    // (the cost is the machine's, the acceptance the text's).  GRIMOIRE_DFLASH_ADAPT_MEASURE=0 = the fixed model.
+    // (the cost is the machine's, the acceptance the text's).  GRIMOIRE_DFLASH_ADAPT_MEASURE=1 = on (default off).
+    // ONE RANK ONLY: each rank times its own rounds, so two TP ranks picked different depths, their collectives
+    // stopped matching and the cards hung -- 12-08 two B70s, device lost at the 3rd request, twice.  Off under
+    // TP / PP whatever the switch says.
     struct AdCost { double W=0,Sk=0,Skk=0,St=0,Skt=0,pw=0,pt=0; };
     static thread_local AdCost adc;
-    static const bool ad_measure=[]{ const char* v=std::getenv("GRIMOIRE_DFLASH_ADAPT_MEASURE"); return !(v&&*v=='0'); }();
+    static const bool ad_measure_env=[]{ const char* v=std::getenv("GRIMOIRE_DFLASH_ADAPT_MEASURE"); return v&&*v=='1'; }();
+    const bool ad_measure=ad_measure_env&&!gen_detail::lockstep_ranks(e,0);
     const double unit=4.6;   // ms a verify row in the prior (o.adapt_rows / o.adapt_plain are in these rows)
     auto ad_line=[&](double& a,double& b){
         const double k1=1.0,k2=double(std::max(2,o.draft_depth));
