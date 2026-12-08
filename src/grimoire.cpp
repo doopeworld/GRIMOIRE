@@ -20018,10 +20018,11 @@ bool Grimoire::tiered_moe_cpu_rows(const LayerDev& d, const float* x, const int3
         q.memcpy(px_wt, rwt, R * sizeof(float));
         ready = q.memcpy(px_x, x, size_t(M) * H * sizeof(float));
     }
-    // GRIMOIRE_VERIFY_SORT (12-08, default on; 0 = off): the routes ordered by expert and the expert kernels
+    // GRIMOIRE_VERIFY_SORT=1 (12-08, default OFF): the routes ordered by expert and the expert kernels
     // launched tile-major, so the rows that share an expert read it once from VRAM and again from cache
     // (Xenithium's verify reads each unique expert once).  Same work-groups, same arithmetic -- bit for bit.
-    static const bool vsort = [] { const char* e = std::getenv("GRIMOIRE_VERIFY_SORT"); return !(e && *e == '0'); }();
+    // MEASURED 12-08 two B70s TP, Flash-Next DFlash2 served bench, same texts: on code 93.8 / prose 62.2, off 99.1 / 62.6.
+    static const bool vsort = [] { const char* e = std::getenv("GRIMOIRE_VERIFY_SORT"); return e && *e == '1'; }();
     const bool srt = vsort && M > 1;
     {
         const uint8_t* tier = d.tm_tier_d; int32_t* ve = px_vexp; int32_t* pm = px_vexp + R;
