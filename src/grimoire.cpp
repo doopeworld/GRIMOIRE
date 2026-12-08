@@ -25481,10 +25481,15 @@ int grimoire_serve_generate(Grimoire& e, const std::vector<int32_t>& prompt_ids,
     // twice the cost for the same accepted tokens.  GRIMOIRE_DFLASH_ADAPT_ROWS = a round's fixed cost in rows.
     {
         static const bool adapt=[]{ const char* v=std::getenv("GRIMOIRE_DFLASH_ADAPT"); return !(v&&*v=='0'); }();
+        // fit 12-08 (two B70s TP, Flash-Next, DFlash2): verify ~16 ms + 4.6 ms a row, drafter ~4 ms, plain
+        // decode 16 ms -> fixed cost (16 + 4) / 4.6 = 4.35 rows, plain 16 / 4.6 = 3.5 rows
         static const double arows=[]{ const char* v=std::getenv("GRIMOIRE_DFLASH_ADAPT_ROWS");
-            return v&&*v?std::max(0.0,std::atof(v)):2.8; }();
+            return v&&*v?std::max(0.0,std::atof(v)):4.35; }();
+        static const double aplain=[]{ const char* v=std::getenv("GRIMOIRE_DFLASH_ADAPT_PLAIN");
+            return v&&*v?std::max(0.0,std::atof(v)):3.5; }();
         o.adapt_depth=o.dflash && adapt;
         o.adapt_rows=arows;
+        o.adapt_plain=aplain;
     }
     // Graph replay by default (GRIMOIRE_DECODE_GRAPH=0 = direct submission).
     // MEASURED 2026-09-30, Ornith plain decode: 119.7 -> 122.0 tok/s, the

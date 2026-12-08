@@ -63,8 +63,13 @@ struct GenerationOptions {
     // acceptance (decayed counts, prior = its overall rate).  adapt_rows = a round's fixed cost in verify rows.
     // A function of the accepted counts only, so every TP / PP rank picks the same k.
     bool adapt_depth=false;
-    double adapt_rows=2.8;
+    double adapt_rows=4.35;
+    // a plain decode step's cost in verify rows (0 = never plain): when no k beats 1 / adapt_plain, the round
+    // decodes one token without drafting (the drafter's context catches up at its next draft), and every
+    // kAdaptProbe-th such round drafts anyway to keep the acceptance estimate current.
+    double adapt_plain=3.5;
 };
+inline constexpr int kAdaptProbe=6;
 inline int generation_budget(const std::vector<int32_t>& ids, int requested, int capacity, int vocab) {
     if(ids.empty())throw std::invalid_argument("prompt must contain at least one token");
     if(capacity<=0 || ids.size()>=size_t(capacity))
@@ -312,6 +317,7 @@ int generate_tokens(Engine& e, const std::vector<int32_t>& prompt,
     };
     // adaptive depth state: decayed tests / accepts of draft position j (1-based)
     std::vector<double> ad_t(size_t(std::max(0,o.draft_depth))+2,0.0), ad_s(ad_t.size(),0.0);
+    int ad_plain=0;    // rounds in a row decoded without drafting (adaptive depth)
     auto adapt_k=[&](int kmax)->int {
         if(!o.adapt_depth||kmax<=1)return kmax;
         double S=3.0,T=4.0;
@@ -324,12 +330,14 @@ int generate_tokens(Engine& e, const std::vector<int32_t>& prompt,
             const double v=(ev+1.0)/(o.adapt_rows+double(j)+1.0);
             if(v>best){best=v;bk=j;}
         }
+        if(o.adapt_plain>0.0 && 1.0/o.adapt_plain>best && ad_plain<kAdaptProbe)return 0;
         return bk;
     };
     while(int(out.size())<o.max_tokens) {
         // The verified anchor is immediately available, including at TTFT.
         if(!emit(tok))break;
         const int k=std::min({adapt_k(o.draft_depth),e.max_seq-e.pos-1,o.max_tokens-int(out.size())});
+        if(k>0)ad_plain=0; else ++ad_plain;
         // The DFlash proposal forward writes a full block even when the
         // verifier will only use part of it. Decode one token near the limit.
         const bool room_for_draft = !o.dflash || e.max_seq - e.pos > o.draft_depth;
