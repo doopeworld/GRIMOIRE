@@ -1,0 +1,89 @@
+--- a/include/xenithium/kernels/comm/wire.hpp
++++ b/include/xenithium/kernels/comm/wire.hpp
+@@ -238,6 +238,18 @@
+   int cards = 2, card = 0;
+   float *recv_of[kWireCardsMax] = {};
+   uint32_t *flags_of[kWireCardsMax] = {};
++  // GRIMOIRE (two cards): the sum's rows go back through pinned host memory, not a peer copy (GRIMOIRE_XEN_HOST_WIRE;
++  // a peer copy on the Tower's root ports runs ~2.4 GB/s, each card's own link several times that). Null = peer copy.
++  struct HostBack *back = nullptr;
++};
++// The owner copies its summed rows into its own host slot (its link), records the copy the peer makes from there into
++// its out (the peer's link), and flags; pair_split_wait on the peer then makes that copy after the flag.
++struct HostBack {
++  static constexpr int kSlots = 4;   // seq % kSlots: a slot is reused only after the peer took it (in-order consumers)
++  sycl::ext::oneapi::bfloat16 *slot[kSlots] = {};
++  struct Pend { void *dst = nullptr; const void *src = nullptr; size_t bytes = 0; };
++  Pend pend[kPairSplitSeqs];         // by seq: the copy THIS card makes when it waits
++  HostBack *peer = nullptr;          // the other card's (where the owner records the peer's copy)
+ };
+ size_t pair_split_recv_elems(int rows_max, int n_max, int cards = 2);
+ size_t pair_split_stage_elems(int rows_max, int n_max, int cards = 2);  // the bf16 wire's stage
+--- a/src/kernels/comm/wire.cpp
++++ b/src/kernels/comm/wire.cpp
+@@ -552,7 +552,14 @@
+       }
+       if (rows == SplitRows::owner) continue;  // the sum stays with its owner
+       if (&cq != q[c]) cq.ext_oneapi_submit_barrier({ev.sum[c]});
+-      ev.back[c] = cq.memcpy(out[1 - c] + static_cast<size_t>(r0) * n, o, static_cast<size_t>(rn) * n * 2);
++      if (sp[c].back && sp[c].back->peer) {  // GRIMOIRE: own link to host, the peer copies in after the flag
++        HostBack &hb = *sp[c].back;
++        bf16 *h = hb.slot[seq % HostBack::kSlots];
++        ev.back[c] = cq.memcpy(h, o, static_cast<size_t>(rn) * n * 2);
++        hb.peer->pend[seq] = HostBack::Pend{out[1 - c] + static_cast<size_t>(r0) * n, h, static_cast<size_t>(rn) * n * 2};
++      } else {
++        ev.back[c] = cq.memcpy(out[1 - c] + static_cast<size_t>(r0) * n, o, static_cast<size_t>(rn) * n * 2);
++      }
+     } else if (rows == SplitRows::owner) {
+       continue;
+     } else if (&cq != q[c]) {
+@@ -609,7 +616,13 @@
+   if (seq == 0 || seq >= kPairSplitSeqs || !sp.flags || !sp.error) throw std::invalid_argument("pair_split_wait: seq / flags");
+   if (sp.cards == kWireCardsMax)  // every other card's rows
+     return flag_wait_others(q, sp.flags + kPairSplitOutWord, sp.card, sp.cards, seq, sp.wait_cycles, sp.error, sp.wait_span ? sp.wait_span + 2 : nullptr);
+-  return flag_wait(q, sp.flags + kPairSplitOutWord, seq, sp.wait_cycles, sp.error, sp.wait_span ? sp.wait_span + 2 : nullptr);
++  sycl::event e = flag_wait(q, sp.flags + kPairSplitOutWord, seq, sp.wait_cycles, sp.error, sp.wait_span ? sp.wait_span + 2 : nullptr);
++  if (sp.back) {  // GRIMOIRE host wire: the owner's rows from its host slot into this card's out (in order after the flag)
++    HostBack::Pend &p = sp.back->pend[seq];
++    if (p.bytes) e = q.memcpy(p.dst, p.src, p.bytes);
++    p = HostBack::Pend{};
++  }
++  return e;
+ }
+ 
+ PairSplitEvents pair_split_rows(sycl::queue *const q[2], int m, int n, const float *const part[2], bf16 *const out[2], const PairSplit sp[2], uint32_t seq,
+--- a/src/arch/qwen38/model.cpp
++++ b/src/arch/qwen38/model.cpp
+@@ -494,7 +494,23 @@
+           K.pf.split.n_max = H;
+           K.pf.split.cards = nc_;
+           K.pf.split.card = c;
+-          K.pf.split.recv = static_cast<float *>(dev(k::pair_split_recv_elems(R, H, nc_) * 4));
++          // GRIMOIRE_XEN_HOST_WIRE (default on, two cards): recv in pinned host memory (the sender's copy goes over its
++          // own link, the owner's sum reads it over its own) and the back copy through a host slot (kernels/comm/wire)
++          static const bool host_wire = [] { const char *e = std::getenv("GRIMOIRE_XEN_HOST_WIRE"); return !(e && *e == '0'); }();
++          if (host_wire && nc_ == 2) {
++            const size_t rb = k::pair_split_recv_elems(R, H, nc_) * 4;
++            K.pf.split.recv = static_cast<float *>(fab.alloc_host(rb));
++            std::memset(K.pf.split.recv, 0, rb);
++            K.mem.push_back(K.pf.split.recv);
++            auto *hb = new k::HostBack();
++            for (auto &sl : hb->slot) {
++              sl = static_cast<bf16 *>(fab.alloc_host(static_cast<size_t>(R) * H * 2));
++              K.mem.push_back(sl);
++            }
++            K.pf.split.back = hb;   // lives as long as the model (a few KB)
++          } else {
++            K.pf.split.recv = static_cast<float *>(dev(k::pair_split_recv_elems(R, H, nc_) * 4));
++          }
+           K.pf.split.flags = static_cast<uint32_t *>(fab.alloc_mailbox(c, k::kPairSplitFlagBytes));
+           K.mem.push_back(K.pf.split.flags);
+           q.memset(K.pf.split.flags, 0, k::kPairSplitFlagBytes);
+@@ -566,6 +582,7 @@
+     K.pf.pw.peer_inbox = cards_[static_cast<size_t>(1 - c)]->pf.pw.inbox;
+     K.pf.split.peer_recv = cards_[static_cast<size_t>(1 - c)]->pf.split.recv;
+     K.pf.split.peer_flags = cards_[static_cast<size_t>(1 - c)]->pf.split.flags;
++    if (K.pf.split.back) K.pf.split.back->peer = cards_[static_cast<size_t>(1 - c)]->pf.split.back;
+     k::pair_rows_wire_init(fab.compute(c), K.pf.pw.rows_max, K.pf.pw.n_max, K.pf.pw.inbox).wait();
+     if (K.pf.mw.inbox) {
+       K.pf.mw.peer_inbox = cards_[static_cast<size_t>(1 - c)]->pf.mw.inbox;
