@@ -29,6 +29,13 @@ run() {
     fi
 }
 
+# GRIMOIRE_XEN_ENGINE=1 (v1.10.24): Qwen3.8-Flash-Next on Xenithium's engine (src/xen/xen_engine.cpp).  It runs from
+# Xenithium's folder (its presets, .cache/experts) with GRIMOIRE's option file unless one is given.
+if [ "${GRIMOIRE_XEN_ENGINE:-0}" = 1 ]; then
+    export GRIMOIRE_XEN_ARGS_FILE="${GRIMOIRE_XEN_ARGS_FILE:-/grimoire/xen/xen-args.txt}"
+    cd /opt/xenithium || exit 2
+fi
+
 case "${1:-server}" in
     server)
         shift

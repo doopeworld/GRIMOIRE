@@ -1,0 +1,28 @@
+# GRIMOIRE v1.10.24: Qwen3.8-Flash-Next on Xenithium's engine inside grimoire-server (GRIMOIRE_XEN_ENGINE=1, patches
+# tools/xen/patches: two-card prompt sums through host memory, PLE table in RAM).  Built on Xenithium ab8e45b's
+# runtime image (Ubuntu 26.04, GPU driver 26.35.39758.17 / IGC 2.41.15, oneAPI 2026.2, oneDNN 2026.1): measured ~3%
+# faster than v1.10.23's runtime.  GRIMOIRE's own files (Inkling, tokenizers) come from v1.10.23.
+# Arc Pro B70 (G31) + B60 / B580 (G21): GRIMOIRE binaries AOT for both, Xenithium's for bmg (the G21 IP, runs on G31).
+# Context: /mnt/storage/isos/grimoire-runs (rel-1209 = source 2a21a4c + its build, relbuild_in.sh).
+# Xenithium is Apache-2.0: its LICENSE, NOTICE and GRIMOIRE's changes to it are in /grimoire/xen.
+FROM xenithium:ab8e45b
+RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
+COPY --from=grimoire-b70:v1.10.23 /grimoire /grimoire
+COPY --from=grimoire-b70:v1.10.23 /usr/local/bin/grimoire-inkling /usr/local/bin/grimoire-inkling
+COPY --from=grimoire-b70:v1.10.23 /usr/local/lib/python3.12/dist-packages/tokenizers /usr/lib/python3/dist-packages/tokenizers
+COPY --chmod=0755 rel-1209/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY --chmod=0755 rel-1209/bin/grimoire rel-1209/bin/grimoire-server rel-1209/bin/libgrimoire_gemm.so rel-1209/bin/libgrimoire_attn.so \
+     rel-1209/bin/libgrimoire_fnmoe.so rel-1209/bin/libgrimoire_xen.so rel-1209/bin/libxenithium_kernels_xl.so /grimoire/bin/
+COPY rel-1209/tools/xen/xen-args.txt rel-1209/third_party/xenithium/LICENSE rel-1209/third_party/xenithium/NOTICE /grimoire/xen/
+COPY rel-1209/tools/xen/patches /grimoire/xen/patches
+RUN python3 -c "from tokenizers import Tokenizer; print('tokenizers ok')"
+# the library path Xenithium's scripts/oneapi-env.sh sets (its oneDNN 2026.1 before GRIMOIRE's bin/libdnnl: as measured)
+ENV LD_LIBRARY_PATH=/opt/intel/oneapi/tcm/1.6/lib:/opt/intel/oneapi/umf/1.2/lib:/opt/intel/oneapi/tbb/2023.2/lib/intel64/gcc4.8:/opt/intel/oneapi/dnnl/2026.1/lib:/opt/intel/oneapi/compiler/2026.2/opt/compiler/lib:/opt/intel/oneapi/compiler/2026.2/lib \
+    ONEAPI_DEVICE_SELECTOR=level_zero:gpu \
+    GRIMOIRE_DFLASH_TREE=7
+WORKDIR /grimoire
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
+CMD ["server"]
+LABEL org.opencontainers.image.version=v1.10.24 \
+      org.grimoire.branch=perf/tp-mailbox-1207 \
+      org.grimoire.targets=intel_gpu_bmg_g31,intel_gpu_bmg_g21
