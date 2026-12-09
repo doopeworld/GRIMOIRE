@@ -48,6 +48,9 @@ batch engine, qwen38 model on both cards in one process, its kernels), linked in
 | + PLE int8 table in RAM (run79) | 2,327 | 186.5 | 119.3 |
 | Xenithium clean, same day (run80) | 1,528 | 173.2 | 115.9 |
 
+4 users at once (served_bench --concurrency 4, same 10 prompts, 12-09): GRIMOIRE (run81) 226.7 tok/s total
+(code 74.6 / prose 48.6 a user), Xenithium (run82) 223.7 (71.9 / 48.4): +1.3%, inside noise.
+
 Notes: llama-benchy's own pp_throughput is broken for these servers (millions tok/s): use e2e_ttft.
 The old Xenithium figure 150.9 / 105.4 had XEN_DEC_PROFILE=1 on: invalid.
 --prefill-chunk 8192 tried: prompt +4%, generation -20%: dropped.
