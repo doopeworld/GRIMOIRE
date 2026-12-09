@@ -17,6 +17,13 @@ batch engine, qwen38 model on both cards in one process, its kernels), linked in
     memory instead of peer copies (~2.4 GB/s between the Tower's root ports).
   - 0002-host-mailbox.patch (opt-in GRIMOIRE_XEN_HOST_MAILBOX=1): every mailbox in host memory; gain inside noise.
 
+  - 0003-ple-ram.patch (12-09): GRIMOIRE's PLE-in-RAM (grimoire.cpp ple_ram_start) in Xenithium's RowReader: at the
+    first gather the whole table is copied into memory when MemAvailable leaves 4 GB (GRIMOIRE_XEN_PLE_RAM=0 = off),
+    then rows are memcpy. GRIMOIRE_XEN_PLE_DIR = table from another checkpoint. The served checkpoint's table is BF16
+    (102 GB, does not fit); Xenithium's own bake makes int8 rows (52.5 GB, rel. error 0.66%, the format its baked
+    checkpoints ship): `xenithium-bake ple --src /mnt/models/xen-qwen38-w4a16 --out /mnt/models/xen-qwen38-ple-int8`
+    (3.5 min). Script fn-compare-1207/run79.sh.
+
 ## Build (Tower, /mnt/storage/isos/grimoire-runs/xen-port-1208)
 
 - xsrc = Xenithium source (copy of fn-compare-1207/xen-src) with patches 0001 + 0002 applied; *.orig = originals.
@@ -37,6 +44,8 @@ batch engine, qwen38 model on both cards in one process, its kernels), linked in
 | Xenithium ab8e45b (clean, profiler off) | ~1,646 | 179.1 | 122.7 |
 | GRIMOIRE_XEN_ENGINE + bf16 prompt wire + host wire (run76) | **~2,274** | **182.7** | **125.3** |
 | + host mailbox (run77, opt-in) | 2,310 | 188.6 | 124.5 |
+| 12-09 run76 config again, cold cache, table on disk (run78) | 1,983 | 173.6 | 113.7 |
+| + PLE int8 table in RAM (run79) | 2,327 | 186.5 | 119.3 |
 
 Notes: llama-benchy's own pp_throughput is broken for these servers (millions tok/s): use e2e_ttft.
 The old Xenithium figure 150.9 / 105.4 had XEN_DEC_PROFILE=1 on: invalid.
@@ -44,7 +53,8 @@ The old Xenithium figure 150.9 / 105.4 had XEN_DEC_PROFILE=1 on: invalid.
 
 ## Next steps (in order)
 
-1. Decode PLE: Xenithium 1.3 ms a step (XEN_DEC_PROFILE) vs GRIMOIRE 0.2 ms: port GRIMOIRE's PLE decode path.
+1. DONE 12-09 (0003): PLE table in RAM. Prose 119.3 in run79 is under Xenithium's 122.7 (12-08); prose-story 90.4 is
+   the outlier (others 119-140).
 2. Compare the remaining results with Xenithium: several users (c4 / c8), one card, long context.
 3. Release v1.10.24: image on Xenithium's runtime, AOT bmg (check G21 too), Xenithium W4A16 checkpoint documented,
    validation, upload.

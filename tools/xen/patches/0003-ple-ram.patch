@@ -1,0 +1,158 @@
+--- a/include/xenithium/model/row_reader.hpp
++++ b/include/xenithium/model/row_reader.hpp
+@@ -36,6 +36,10 @@
+   void gather(const int64_t *ids, size_t n, uint8_t *out);
+   // Evict the table's files from the page cache (posix_fadvise DONTNEED; clean pages only).
+   void drop_cache() const;
++  // GRIMOIRE (grimoire.cpp ple_ram_start): the whole table copied into memory in the background when MemAvailable
++  // leaves GRIMOIRE_PLE_RAM_HEADROOM_GB (4) to spare; once complete, rows are memcpy. GRIMOIRE_XEN_PLE_RAM=0 = off.
++  void ram_start();
++  bool in_ram() const { return ram_ready_.load(std::memory_order_acquire); }
+ 
+  private:
+   void work();
+@@ -69,6 +73,11 @@
+   std::atomic<size_t> done_{0};
+   std::atomic<bool> failed_{false};
+   std::string error_;
++  // GRIMOIRE PLE RAM
++  uint8_t *ram_ = nullptr;
++  std::thread ram_thread_;
++  bool ram_tried_ = false;
++  std::atomic<bool> ram_ready_{false}, ram_stop_{false};
+ };
+ 
+ }  // namespace xenithium:model
+--- a/src/model/row_reader.cpp
++++ b/src/model/row_reader.cpp
+@@ -5,6 +5,9 @@
+ 
+ #include <algorithm>
+ #include <cerrno>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <map>
+ #include <stdexcept>
+@@ -34,7 +37,65 @@
+   for (int t = 1; t < std::max(1, threads); ++t) workers_.emplace_back([this] { work(); });
+ }
+ 
++namespace {
++size_t mem_available_bytes() {
++  FILE *f = std::fopen("/proc/meminfo", "r");
++  if (!f) return 0;
++  char line[256];
++  size_t kb = 0;
++  while (std::fgets(line, sizeof line, f))
++    if (std::sscanf(line, "MemAvailable: %zu kB", &kb) == 1) break;
++  std::fclose(f);
++  return kb * 1024;
++}
++}  // namespace
++
++void RowReader::ram_start() {
++  const char *e = std::getenv("GRIMOIRE_XEN_PLE_RAM");
++  if (e && *e == '0') return;
++  const size_t bytes = static_cast<size_t>(rows_) * row_bytes_;
++  const size_t avail = mem_available_bytes();
++  const char *h = std::getenv("GRIMOIRE_PLE_RAM_HEADROOM_GB");
++  const double head_gb = h && *h ? std::max(1.0, std::atof(h)) : 4.0;
++  if (avail < bytes + static_cast<size_t>(head_gb * 1073741824.0)) {
++    std::fprintf(stderr, "  PLE table stays on disk: %.1f GB would leave less than %.1f GB of the %.1f GB available (GRIMOIRE_XEN_PLE_RAM)\n",
++                 bytes / 1e9, head_gb, avail / 1e9);
++    return;
++  }
++  ram_ = static_cast<uint8_t *>(std::malloc(bytes));
++  if (!ram_) return;
++  std::fprintf(stderr, "  PLE table: copying %.1f GB into memory in the background (GRIMOIRE_XEN_PLE_RAM=0 = off)\n", bytes / 1e9);
++  ram_thread_ = std::thread([this, bytes] {
++    const auto t0 = std::chrono::steady_clock::now();
++    constexpr size_t kChunk = size_t(64) << 20;
++    bool ok = true;
++    for (const auto &s : segs_) {
++      const size_t sb = static_cast<size_t>(s.rows) * row_bytes_;
++      uint8_t *dst = ram_ + static_cast<size_t>(s.first) * row_bytes_;
++      for (size_t off = 0; off < sb && ok && !ram_stop_.load(); off += kChunk) {
++        const size_t n = std::min(kChunk, sb - off);
++        size_t got = 0;
++        while (got < n) {
++          const ssize_t r = ::pread(s.fd, dst + off + got, n - got, static_cast<off_t>(s.offset + off + got));
++          if (r < 0 && errno == EINTR) continue;
++          if (r <= 0) { ok = false; break; }
++          got += static_cast<size_t>(r);
++        }
++      }
++      if (!ok || ram_stop_.load()) break;
++    }
++    if (ok && !ram_stop_.load()) {
++      ram_ready_.store(true, std::memory_order_release);
++      std::fprintf(stderr, "  PLE table in memory: %.1f GB in %.0f s; rows no longer read from disk\n", bytes / 1e9,
++                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
++    }
++  });
++}
++
+ RowReader::~RowReader() {
++  ram_stop_ = true;
++  if (ram_thread_.joinable()) ram_thread_.join();
++  std::free(ram_);
+   {
+     std::lock_guard<std::mutex> g(mu_);
+     stop_ = true;
+@@ -62,6 +123,10 @@
+     if (segs_[mid].first <= id) lo = mid;
+     else hi = mid;
+   }
++  if (ram_ready_.load(std::memory_order_acquire)) {
++    std::memcpy(out_ + i * row_bytes_, ram_ + static_cast<size_t>(id) * row_bytes_, row_bytes_);
++    return;
++  }
+   const Seg &s = segs_[lo];
+   const uint64_t off = s.offset + static_cast<uint64_t>(id - s.first) * row_bytes_;
+   uint8_t *dst = out_ + i * row_bytes_;
+@@ -114,6 +179,18 @@
+ void RowReader::gather(const int64_t *ids, size_t n, uint8_t *out) {
+   if (n == 0) return;
+   if (n > kRowMask) throw std::runtime_error("row reader: " + std::to_string(n) + " rows in one gather (at most 2^32 - 1)");
++  if (!ram_tried_) {  // GRIMOIRE: at the first use, after the load's allocations
++    ram_tried_ = true;
++    ram_start();
++  }
++  if (n < 512 && ram_ready_.load(std::memory_order_acquire)) {  // GRIMOIRE: rows from RAM, memcpy on the caller
++    for (size_t i = 0; i < n; ++i) {
++      const int64_t id = ids[i];
++      if (id < 0 || id >= rows_) throw std::runtime_error("row reader: id " + std::to_string(id) + " out of range");
++      std::memcpy(out + i * row_bytes_, ram_ + static_cast<size_t>(id) * row_bytes_, row_bytes_);
++    }
++    return;
++  }
+   uint64_t job = 0;
+   {
+     std::lock_guard<std::mutex> g(mu_);
+--- a/src/arch/qwen38/model.cpp
++++ b/src/arch/qwen38/model.cpp
+@@ -15,6 +15,7 @@
+ #include <stdexcept>
+ #include <string>
+ #include <tuple>
++#include <cstdlib>
+ 
+ #include "xenithium/util/env.hpp"
+ #include "xenithium/kernels/comm/wire.hpp"
+@@ -217,8 +218,12 @@
+   for (size_t i = 0; i < qs_.layers.size(); ++i) qsa_ord_[static_cast<size_t>(qs_.layers[i])] = static_cast<int>(i);
+   ps_ = PleSet::from(*dense_, cfg_, nc_);
+   if (head_->lora_ld() < hs_.down_ld) throw std::runtime_error("qwen38 model: head lora buffer narrower than a layer mixer's down output");
+-  if (opt.ple_dir.empty()) ple_tab_ = std::make_unique<PleTable>(ck_, cfg_, opt.ple_threads);
+-  else ple_tab_ = std::make_unique<PleTable>(model::Checkpoint::open(opt.ple_dir, false), cfg_, opt.ple_threads);  // 
++  // GRIMOIRE_XEN_PLE_DIR: the table from another checkpoint (xenithium-bake ple: int8 rows, as Xenithium's baked
++  // checkpoints ship it), when the served one holds the BF16 table
++  std::string ple_dir = opt.ple_dir;
++  if (const char *pd = std::getenv("GRIMOIRE_XEN_PLE_DIR"); ple_dir.empty() && pd && *pd) ple_dir = pd;
++  if (ple_dir.empty()) ple_tab_ = std::make_unique<PleTable>(ck_, cfg_, opt.ple_threads);
++  else ple_tab_ = std::make_unique<PleTable>(model::Checkpoint::open(ple_dir, false), cfg_, opt.ple_threads);  // 
+   ple_pinned_ = static_cast<uint16_t *>(fab.alloc_host(static_cast<size_t>(Head::kRows) * ps_.shape.emb * 2));
+   ple_words_ = static_cast<uint32_t *>(fab.alloc_host(4096));
+   std::memset(ple_words_, 0, 4096);
