@@ -1,0 +1,17 @@
+# GRIMOIRE v1.10.26 = v1.10.24 + (default drafter incoai/Qwen4-35B-A3B-DFlash2, long-context fine-tune) + Qwen4-35B-A3B (urakozz W4A16 g64 GPTQ + DFlash2 drafter) on two B70s:
+# GRIMOIRE_QWEN4=1 runs /opt/xenithium-qwen4 = Xenithium b088533 + GRIMOIRE's changes (/grimoire/xen/qwen4/qwen4-g64.patch:
+# group-64 int4 kernels, two-card layer split XEN_PIPE_SPLIT, int4 GDN projections, host mailboxes, host wire).
+# Same runtime as v1.10.24 (driver 26.35.39758.17, oneAPI 2026.2).  Xenithium kernels AOT for bmg (G21 IP, runs on G31);
+# GRIMOIRE binaries from v1.10.24 (G31 + G21).
+# Context: the repo root (rel-1209 build context is not needed: everything else comes from grimoire-b70:v1.10.24).
+FROM grimoire-b70:v1.10.24
+COPY --from=xenithium:b088533-g64i /opt/xenithium/build /opt/xenithium-qwen4/build
+COPY --from=xenithium:b088533-g64i /opt/xenithium/scripts /opt/xenithium-qwen4/scripts
+COPY --from=xenithium:b088533-g64i /opt/xenithium/models /opt/xenithium-qwen4/models
+COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY tools/xen/qwen4 /grimoire/xen/qwen4
+RUN chmod 0755 /grimoire/xen/qwen4/prepare-qwen4.py && /opt/xenithium-qwen4/build/xenithium-server --help >/dev/null 2>&1; \
+    test -x /opt/xenithium-qwen4/build/xenithium-server
+LABEL org.opencontainers.image.version=v1.10.26 \
+      org.grimoire.branch=qwen4-1209 \
+      org.grimoire.targets=intel_gpu_bmg_g31,intel_gpu_bmg_g21
