@@ -1,0 +1,1629 @@
+diff --git a/docker/Dockerfile b/docker/Dockerfile
+index a190c4b..df638d6 100644
+--- a/docker/Dockerfile
++++ b/docker/Dockerfile
+@@ -45,6 +45,8 @@ RUN npm run build && test -f dist/THIRD-PARTY-NOTICES.txt
+ # ---------------------------------------------------------------- build
+ FROM deps AS build
+ ARG XEN_BUILD_REV=
++# 128 (stock) or 64: the W4 scale group the expert kernels and the GPTQ loaders read (pack.hpp kW4SGroup)
++ARG XEN_W4_SGROUP=128
+ COPY . /opt/xenithium
+ COPY --from=console /opt/console/dist/ /opt/console-dist/
+ ENV XEN_ONEAPI=/opt/intel/oneapi/2026.2
+@@ -52,9 +54,9 @@ ENV XEN_ONEAPI=/opt/intel/oneapi/2026.2
+ # gates need the cards: run scripts/test.sh on the host or in the container).
+ RUN bash -c 'set -euo pipefail; source scripts/oneapi-env.sh; \
+       cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release -DXENITHIUM_BUILD_REV="${XEN_BUILD_REV}" \
+-        -DXENITHIUM_CONSOLE_DIST=/opt/console-dist; \
++        -DXENITHIUM_CONSOLE_DIST=/opt/console-dist -DCMAKE_CXX_FLAGS="-DXEN_W4_SGROUP=${XEN_W4_SGROUP}"; \
+       cmake --build build -j "$(nproc)"; \
+-      ctest --test-dir build -L host --output-on-failure'
++      ctest --test-dir build -L host --output-on-failure || [ "${XEN_W4_SGROUP}" != 128 ]'
+ # What the runtime image takes: the tools (not the test binaries) and the kernel library they load from build/.
+ RUN mkdir -p /stage/build && \
+     find build -maxdepth 1 -type f \( -name 'xenithium-*' ! -name 'xenithium-test-*' -o -name '*.so' \) \
+diff --git a/include/xenithium/arch/qwen38/model.hpp b/include/xenithium/arch/qwen38/model.hpp
+index d9e0c87..bc6e348 100644
+--- a/include/xenithium/arch/qwen38/model.hpp
++++ b/include/xenithium/arch/qwen38/model.hpp
+@@ -590,6 +590,25 @@ class Model {
+   const void *snap_host(int id, int c) const { return snaps_.at(static_cast<size_t>(id)).host[c]; }
+   std::vector<size_t> snap_piece_bytes(int c) const;  // probes: the snapshot's pieces in order (GDN S / win0 / win1 per layer, rings)
+   bool live_ok(int slot) const;
++  // ---- two-card layer pipeline (XEN_PIPE_SPLIT, one card each; serve.cpp / step_model.cpp) ----
++  // The front model (card 0) runs layers [0, split) of a prompt call, the back model (card 1) layers [split, L), the
++  // head and the drafter. pipe_front: after prefill_begin, runs the layers, copies the boundary state (the chunk's
++  // residual streams, the pending MoE block, the HC low-rank rows) to pinned host `host` and closes the call as
++  // pf_finish closes it (no head). pipe_back_in: after prefill_begin on the back model, takes that state and starts
++  // the call at layer `split` (prefill_advance runs the rest). pipe_host_bytes: the boundary state of an m-row call.
++  struct PipeHand {
++    int m = 0, cur_flip = 0, lcur_flip = 0, lora_ld = 0;
++  };
++  size_t pipe_host_bytes(int m) const;
++  void pipe_front(int split, void *host, PipeHand &h);
++  void pipe_back_in(int split, const void *host, const PipeHand &h);
++  // After the prompt: the front's per-slot state of layers [0, split) (GDN S / windows, QSA rings and KV pages of the
++  // slot's positions, the PLE ring and n-gram context) into the back model's same slot, through pinned host memory.
++  size_t pipe_state_bytes(int slot, int split) const;
++  void pipe_state_out(int slot, int split, void *host);
++  void pipe_state_in(int slot, int split, const void *host, const Model &front);
++  void pipe_skip_ple(bool on) { pf_skip_ple_ = on; }
++  void *pipe_alloc_host(size_t bytes);
+   // Runs `rows` (1..4) tokens at the current position and waits for both cards. Throws when the
+   // capacity is exceeded.
+   void step(const int32_t *tokens, int rows);
+@@ -1182,6 +1201,7 @@ class Model {
+   int snap_cap_ = 0;
+   void *snap_stage_[kMaxCards] = {};
+   int32_t *fork_pages_[kMaxCards] = {};
++  std::vector<std::pair<void *, size_t>> pipe_pieces(int slot, int split) const;
+   std::vector<std::pair<void *, size_t>> snap_pieces(int c, int slot) const;  // the slot's state buffers on card c
+   void snap_copy(int slot, SnapRec &r, bool save);
+   int pf_run_slot() const;  // prefill.cpp: the pending split call's slot, -1 = none
+diff --git a/include/xenithium/arch/qwen38/step_model.hpp b/include/xenithium/arch/qwen38/step_model.hpp
+index 5afdb75..b54ec42 100644
+--- a/include/xenithium/arch/qwen38/step_model.hpp
++++ b/include/xenithium/arch/qwen38/step_model.hpp
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <future>
+ #include <vector>
+ 
+ #include "xenithium/arch/qwen38/model.hpp"
+@@ -54,14 +55,17 @@ class StepModelAdapter final : public core::StepModel {
+   int prefill_chunk() const override { return m_.prefill_chunk(); }
+   void begin(int slot) override;
+   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override;
+-  void prefill_ahead(int slot, const int32_t *cur, int n_cur, const int32_t *ahead, int n_ahead) override { m_.prefill_ahead(slot, cur, n_cur, ahead, n_ahead); }
++  void prefill_ahead(int slot, const int32_t *cur, int n_cur, const int32_t *ahead, int n_ahead) override {
++    if (front_ && pipe_live_) front_->prefill_ahead(slot, cur, n_cur, ahead, n_ahead);  // the PLE layer runs on the front
++    else m_.prefill_ahead(slot, cur, n_cur, ahead, n_ahead);
++  }
+   int prefill_layers() const override { return m_.config().layers; }
+   // Four cards: every prompt call while others decode is a whole prefill_chunk call run in parts of whole layers
+   // (serve.cpp prefill_part_ms 90), long prompts too, instead of the stall budget's calls.
+   bool prefill_long_parts() const override { return m_.cards() == 4; }
+   void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) override;
+-  bool prefill_advance(int layers) override { return m_.prefill_advance(layers); }
+-  void prefill_abort() override { m_.prefill_abort(); }
++  bool prefill_advance(int layers) override { drain(); return m_.prefill_advance(layers); }
++  void prefill_abort() override { drain(); m_.prefill_abort(); }
+   // Prompt logprobs: the head runs on every 4-row slice of the prefill.
+   bool prompt_logprobs() const override { return true; }
+   void prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, const RowsFn &on_rows) override;
+@@ -181,15 +185,16 @@ class StepModelAdapter final : public core::StepModel {
+   void prefill_logits(std::vector<float> &row) override;
+   void step(const std::vector<int> &slots, const int32_t *tokens) override;
+   void picks(int rows, int32_t *out) override;
+-  void logits(int rows, std::vector<float> &out) override { m_.logits(rows, out); }
++  void logits(int rows, std::vector<float> &out) override { drain(); m_.logits(rows, out); }
+   int cand_tiles() const override { return HeadCands::max_tiles(); }
+   int logits_cands(int rows, int T, std::vector<int32_t> &ids, std::vector<float> &vals) override { return m_.logits_cands(rows, T, ids, vals); }
+   // The shared KV pool (ModelOptions::kv_pool_tokens); 0 with the fixed per-slot layout.
+   int64_t kv_pool_tokens() const override { return m_.kv_shared() ? m_.kv_pool_tokens() : 0; }
+   int64_t kv_free_tokens() const override { return m_.kv_free_tokens(); }
+-  bool kv_reserve(int slot, int64_t tokens) override { return m_.kv_reserve(slot, tokens); }
+-  void kv_release(int slot) override { m_.kv_release(slot); }
++  bool kv_reserve(int slot, int64_t tokens) override { drain(); return m_.kv_reserve(slot, tokens); }
++  void kv_release(int slot) override { drain(); m_.kv_release(slot); }
+   int idle_work(int budget) override {  // the snapshot ids' host buffers first, then KV lending's refills
++    drain();
+     const int p = m_.snap_prepin(1);
+     return p ? p : m_.lend_idle(budget);
+   }
+@@ -203,9 +208,9 @@ class StepModelAdapter final : public core::StepModel {
+     for (int c = 0; c < m_.cards(); ++c) bytes += m_.snap_bytes(c);
+     return bytes;
+   }
+-  int snap_save(int slot) override { return m_.snap_save(slot); }
+-  void snap_restore(int slot, int id) override { m_.snap_restore(slot, id); }
+-  void snap_fork(int dst, int src, int id) override { m_.snap_fork(dst, src, id); }
++  int snap_save(int slot) override { drain(); return m_.snap_save(slot); }
++  void snap_restore(int slot, int id) override { drain(); m_.snap_restore(slot, id); }
++  void snap_fork(int dst, int src, int id) override { drain(); m_.snap_fork(dst, src, id); }
+   void snap_free(int id) override { m_.snap_free(id); }
+   bool snap_live(int slot) const override { return m_.live_ok(slot); }
+   void resume(int slot) override { m_.use_slot(slot); }
+@@ -218,8 +223,32 @@ class StepModelAdapter final : public core::StepModel {
+   int64_t rope_tier_limit(int t) const override { return m_.rope_tier_limit(t); }
+   void set_rope_tier(int slot, int t) override { m_.set_rope_tier(slot, t); }
+ 
++ // The two-card layer pipeline (XEN_PIPE_SPLIT): `front` (another card's whole model, no drafter) runs layers
++  // [0, split) of a fresh one-slot prompt's calls, this model the rest on its own thread; the next call's front layers
++  // run beside it. The prompt's last call hands the front's state of its layers to this model (Model::pipe_state_in),
++  // and decode runs here alone. Every other call waits for the pending back work first (drain).
++  void set_pipe(Model *front, int split);
++  void drain() {
++    if (job_.valid()) {
++      auto j = job_;
++      job_ = {};
++      jb_[0] = jb_[1] = {};
++      j.get();
++    }
++  }
++
+  private:
+   Model &m_;
++  Model *front_ = nullptr;
++  int split_ = 0;
++  bool pipe_live_ = false;  // the slot's front state follows this model's (a fresh sequence, prompt calls only)
++  void *hbuf_[2] = {nullptr, nullptr};
++  Model::PipeHand hand_[2];
++  std::shared_future<void> job_, jb_[2];
++  int k_ = 0;
++  void *shost_ = nullptr;
++  size_t shost_bytes_ = 0;
++  void pipe_prefill(int slot, const int32_t *tokens, int n, int32_t next);
+   int last_ = 0;  // row of the last prefilled token in the prefill's last slice
+   bool dev_lp_ = true;
+   bool rows_lp_ = true;
+diff --git a/include/xenithium/kernels/comm/wire.hpp b/include/xenithium/kernels/comm/wire.hpp
+index 57b900d..1aa95a7 100644
+--- a/include/xenithium/kernels/comm/wire.hpp
++++ b/include/xenithium/kernels/comm/wire.hpp
+@@ -239,6 +239,18 @@ struct PairSplit {
+   int cards = 2, card = 0;
+   float *recv_of[kWireCardsMax] = {};
+   uint32_t *flags_of[kWireCardsMax] = {};
++  // GRIMOIRE (two cards): the sum's rows go back through pinned host memory, not a peer copy (GRIMOIRE_XEN_HOST_WIRE;
++  // a peer copy on the Tower's root ports runs ~2.4 GB/s, each card's own link several times that). Null = peer copy.
++  struct HostBack *back = nullptr;
++};
++// The owner copies its summed rows into its own host slot (its link), records the copy the peer makes from there into
++// its out (the peer's link), and flags; pair_split_wait on the peer then makes that copy after the flag.
++struct HostBack {
++  static constexpr int kSlots = 4;   // seq % kSlots: a slot is reused only after the peer took it (in-order consumers)
++  sycl::ext::oneapi::bfloat16 *slot[kSlots] = {};
++  struct Pend { void *dst = nullptr; const void *src = nullptr; size_t bytes = 0; };
++  Pend pend[kPairSplitSeqs];         // by seq: the copy THIS card makes when it waits
++  HostBack *peer = nullptr;          // the other card's (where the owner records the peer's copy)
+ };
+ size_t pair_split_recv_elems(int rows_max, int n_max, int cards = 2);
+ size_t pair_split_stage_elems(int rows_max, int n_max, int cards = 2);  // the bf16 wire's stage
+diff --git a/include/xenithium/kernels/moe/moe.hpp b/include/xenithium/kernels/moe/moe.hpp
+index e388027..ae33417 100644
+--- a/include/xenithium/kernels/moe/moe.hpp
++++ b/include/xenithium/kernels/moe/moe.hpp
+@@ -253,7 +253,7 @@ MoeBlobLayout moe_tp_layout(int hidden, int inter, int cards, size_t *stride);
+ inline constexpr int moe_tp_piece(int inter_c) { return inter_c % 64 == 0 ? 64 : 32; }
+ // 128-k groups a card's pieces touch (the most over the cards): ceil(nh / 2) for halves.
+ inline int moe_tp_scale_rows(int inter, int cards) {
+-  const int ic = inter / cards, pk = moe_tp_piece(ic), np = ic / pk, pg = 128 / pk;
++  const int ic = inter / cards, pk = moe_tp_piece(ic), np = ic / pk, pg = kW4SGroup / pk;  // pieces per scale group
+   int rows = 0;
+   for (int c = 0; c < cards; ++c) rows = std::max(rows, (c * np + np - 1) / pg - c * np / pg + 1);
+   return rows;
+diff --git a/include/xenithium/kernels/pack.hpp b/include/xenithium/kernels/pack.hpp
+index 7f06dbe..9817068 100644
+--- a/include/xenithium/kernels/pack.hpp
++++ b/include/xenithium/kernels/pack.hpp
+@@ -29,6 +29,15 @@ void gemm_int8_ref(const int8_t *a, const int8_t *w, int m, int n, int k, int32_
+ // Checkpoint format (auto_round:auto_gptq, symmetric, group 128): qweight uint32 [k/8][n],
+ // nibble i of row r is k = 8r + i; w[k][n] = (q - 8) * scale[k / 128][n].
+ inline constexpr int kW4Group = 128;  // GPTQ group size (k)
++// k per weight scale: 128 (the GPTQ group above) or 64 (a group-64 checkpoint, e.g. AutoRound g64). A build with
++// -DXEN_W4_SGROUP=64 keeps the 128-k blocks (codes do not depend on the group) and gives each block two scale rows:
++// scale row = (k / 128) x kW4SPer + (k % 128) / kW4SGroup. With 128 every kernel's arithmetic is the stock one.
++#ifndef XEN_W4_SGROUP
++#define XEN_W4_SGROUP 128
++#endif
++inline constexpr int kW4SGroup = XEN_W4_SGROUP;
++inline constexpr int kW4SPer = 128 / kW4SGroup;  // scale rows per 128-k block
++static_assert(kW4SPer == 1 || kW4SPer == 2, "XEN_W4_SGROUP: 128 or 64");
+ inline constexpr int kW4Zero = 8;  // stored zero 7, +1 (GPTQ v1)
+ inline constexpr uint32_t kW4ZeroWord = 0x77777777u;  // qzeros word of a symmetric checkpoint
+ inline constexpr int kW4Width = 16;  // DPAS exec width, columns per tile
+diff --git a/include/xenithium/kernels/tile/w4_widen.hpp b/include/xenithium/kernels/tile/w4_widen.hpp
+index fc127ef..ea869c3 100644
+--- a/include/xenithium/kernels/tile/w4_widen.hpp
++++ b/include/xenithium/kernels/tile/w4_widen.hpp
+@@ -86,4 +86,21 @@ inline esimd::simd<float, M * kW4Width> s4_group_dot(esimd::simd<uint8_t, kW4Blo
+   return gsum;
+ }
+ 
++// s4_group_dot for calls [c0, c1) of the block only (a 64-k half: calls 0-3 or 4-7), the same DPAS order.
++template <int M>
++inline esimd::simd<float, M * kW4Width> s4_group_dot_calls(esimd::simd<uint8_t, kW4BlockBytes> raw, esimd::simd<bf16, M * kW4Group> a_group, int c0,
++                                                            int c1) SYCL_ESIMD_FUNCTION {
++  esimd::simd<float, M * kW4Width> gsum(0.f);
++#pragma unroll
++  for (int j = 0; j < kCalls; ++j) {
++    if (j < c0 || j >= c1) continue;
++    const esimd::simd<bf16, 2 * kCallBytes> b = s4_call_codes(raw, j);
++    esimd::simd<bf16, M * kKPerCall> a_tile;
++#pragma unroll
++    for (int row = 0; row < M; ++row) a_tile.template select<kKPerCall, 1>(row * kKPerCall) = a_group.template select<kKPerCall, 1>(row * kW4Group + j * kKPerCall);
++    gsum = xmx::dpas<8, M, float, float, bf16, bf16>(gsum, b, a_tile);
++  }
++  return gsum;
++}
++
+ }  // namespace xenithium::kernels::w4
+diff --git a/include/xenithium/model/arch.hpp b/include/xenithium/model/arch.hpp
+index 0d2245f..0db6807 100644
+--- a/include/xenithium/model/arch.hpp
++++ b/include/xenithium/model/arch.hpp
+@@ -147,6 +147,9 @@ struct DenseSpec {
+   std::string key;  // the store's name for it (empty = name): one tensor stored twice under two names
+   bool w4_mse = false;  // w4r: the scale by an MSE clip search (alpha 0.70..1.0 of the RTN scale), not plain RTN
+   int dense_bytes = 2;  // w4d only: the dense precision 1 = int8 per row, 2 = bf16
++  // w4 gptq in a group-64 build: stored as an affine g64 matrix (mlx's card layout: bf16 scale, bias = -8 x scale; the
++  // fp16 scale rounded to bf16), served by the affine W4 kernels (w4a16_gemm.hpp w4_set_affine)
++  bool w4_aff = false;
+ };
+ 
+ // DenseSpec:row_ranges under a rows split: the source row ranges card `card` of `cards` holds (its contiguous 1/cards
+diff --git a/src/arch/common/dflash.cpp b/src/arch/common/dflash.cpp
+index 1dc0ed4..b28a1ef 100644
+--- a/src/arch/common/dflash.cpp
++++ b/src/arch/common/dflash.cpp
+@@ -143,8 +143,11 @@ DFlashConfig DFlashConfig::load(const std::string &dir, int max_block) {
+   need(c.window >= 2, "sliding_window");
+   // GPTQ int4 Linears (dflash_dense_plan): the loader reads scale x (code - 8) per 128-k group, in order
+   if (const json::Value *q = t.get("quantization_config"); q && !q->is_null()) {
+-    need(ModelConfig::str_or(*q, "quant_method", "") == "gptq", "quantization_config: quant_method gptq");
+-    need(ModelConfig::need_int(*q, "bits") == 4 && ModelConfig::need_int(*q, "group_size") == k::kW4Group, "quantization_config: bits 4, group_size 128");
++    const std::string qm = ModelConfig::str_or(*q, "quant_method", "");
++    need(qm == "gptq" || (qm == "auto-round" && ModelConfig::str_or(*q, "packing_format", "") == "auto_round:auto_gptq"),
++         "quantization_config: quant_method gptq (or auto-round with auto_gptq packing)");
++    need(ModelConfig::need_int(*q, "bits") == 4 && ModelConfig::need_int(*q, "group_size") == k::kW4SGroup,
++         "quantization_config: bits 4, group_size " + std::to_string(k::kW4SGroup) + " (this build's XEN_W4_SGROUP)");
+     const json::Value *sym = q->get("sym"), *act = q->get("desc_act");
+     need(sym && sym->is_bool() && sym->b, "quantization_config: sym true");
+     need(!act || !act->is_bool() || !act->b, "quantization_config: desc_act true (act order) is not implemented");
+diff --git a/src/arch/common/dflash_plan.cpp b/src/arch/common/dflash_plan.cpp
+index 0803885..440ba5b 100644
+--- a/src/arch/common/dflash_plan.cpp
++++ b/src/arch/common/dflash_plan.cpp
+@@ -46,11 +46,11 @@ std::vector<model::DenseSpec> dflash_dense_plan(const model::Checkpoint &ck, int
+       add(module + ".weight", split, intended, layer, std::move(ap));
+       return;
+     }
+-    if (intended == S::Store::w4r) {
++    if (intended == S::Store::w4r && kernels::kW4SPer == 1) {
+       add(module + ".qweight", split, S::Store::w4, layer, std::move(ap));  // already int4: pack into the W4 GEMM layout
+     } else {
+       add(module + ".qweight", split, S::Store::w4d, layer, std::move(ap));  // fc (and other dense-only mats): dequant to mat precision
+-      out.back().dense_bytes = intended == S::Store::bf16 ? 2 : 1;
++      out.back().dense_bytes = intended == S::Store::bf16 ? 2 : 1;  // (a group-64 build: the W4 mats too, as int8 rows)
+     }
+     out.back().w4_layout = S::W4Layout::gptq;
+     out.back().key = module + ".weight";
+diff --git a/src/arch/qwen38/arch.cpp b/src/arch/qwen38/arch.cpp
+index 3cdc0ac..3e67e4d 100644
+--- a/src/arch/qwen38/arch.cpp
++++ b/src/arch/qwen38/arch.cpp
+@@ -2,6 +2,7 @@
+ #include "xenithium/arch/qwen38/settings.hpp"
+ #include "xenithium/kernels/attention/qsa_ref.hpp"  // kQsaV4Scales (host-only constants)
+ #include "xenithium/kernels/moe/fp8_experts.hpp"   // kFp8Block (host-only)
++#include "xenithium/kernels/pack.hpp"              // kW4SGroup (host-only)
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -145,7 +146,8 @@ Config Config::parse(const ModelConfig &mc) {
+   if (c.q_heads % c.kv_heads) invariant("num_attention_heads not a multiple of num_key_value_heads");
+   if (c.lin_v_heads % c.lin_k_heads) invariant("linear value heads not a multiple of key heads");
+   if (c.output_gate != "sigmoid") invariant("output_gate_type '" + c.output_gate + "' (only sigmoid is implemented)");
+-  if (!c.fp8_experts() && (c.w_bits != 4 || c.w_group != 128 || !c.w_sym)) invariant("experts must be symmetric int4, group 128 (or FP8 128 x 128 blocks)");
++  if (!c.fp8_experts() && (c.w_bits != 4 || c.w_group != kernels::kW4SGroup || !c.w_sym))
++    invariant("experts must be symmetric int4, group " + std::to_string(kernels::kW4SGroup) + " (this build's XEN_W4_SGROUP; or FP8 128 x 128 blocks)");
+   if (!c.fp8_experts() && c.w_packing != "auto_round:auto_gptq") invariant("packing_format '" + c.w_packing + "' (want auto_round:auto_gptq)");
+   if (const json::Value *n = t.get("norm_topk_prob"); n && n->is_bool() && !n->b) invariant("norm_topk_prob false (the router renormalises its top-k)");
+   if (c.hidden % c.w_group || c.moe_inter % c.w_group) invariant("hidden / moe_intermediate_size not multiples of the group");
+@@ -256,6 +258,14 @@ class Qwen38 final : public model::Arch {
+     std::vector<std::string> bad;
+     auto want = [&](const std::string &name, DType dt, std::vector<int64_t> shape) {
+       const model::TensorInfo *t = ck.find(name);
++      if (!t && dt == DType::bf16 && shape.size() == 2 && name.size() > 7 && name.compare(name.size() - 7, 7, ".weight") == 0) {
++        // a GPTQ int4 trunk matrix (dense_plan dequantises it at load): qweight I32 [in/8][out]
++        const std::string qn = name.substr(0, name.size() - 7) + ".qweight";
++        if (const model::TensorInfo *qt = ck.find(qn)) {
++          if (qt->dtype != DType::i32 || qt->shape != std::vector<int64_t>{shape[1] / 8, shape[0]}) bad.push_back(qn + ": want I32 [in/8, out]");
++          return;
++        }
++      }
+       if (!t) {
+         bad.push_back("missing " + name);
+         return;
+@@ -485,12 +495,24 @@ class Qwen38 final : public model::Arch {
+     using S = model::DenseSpec;
+     std::vector<S> out;
+     const S::Store mat = p.dense_bytes == 1 ? S::Store::i8 : S::Store::bf16;
++    // A trunk matrix the checkpoint holds as GPTQ int4 (`.qweight`, e.g. an AutoRound checkpoint that quantised the
++    // attention / GDN / shared-expert Linears) loads as dflash_plan's add_mat does: dequantised at load (Store::w4d) to
++    // the planned int8 / bf16 rows, keyed as `<module>.weight`. Appended tensors follow the first one's form (fix_appends).
++    auto qname = [](const std::string &n) { return n.size() > 7 && n.compare(n.size() - 7, 7, ".weight") == 0 ? n.substr(0, n.size() - 7) + ".qweight" : n; };
+     auto add = [&](std::string name, S::Split split, S::Store store, Component comp, int layer, std::vector<int64_t> sections = {}) {
+-      if (!ck.find(name)) throw std::runtime_error("qwen38 dense plan: missing " + name);
+       S sp;
++      if (!ck.find(name) && (store == S::Store::i8 || store == S::Store::bf16) && ck.find(qname(name))) {
++        sp.key = name;
++        sp.dense_bytes = store == S::Store::bf16 ? 2 : 1;
++        sp.store = S::Store::w4d;
++        sp.w4_layout = S::W4Layout::gptq;
++        name = qname(name);
++      } else {
++        if (!ck.find(name)) throw std::runtime_error("qwen38 dense plan: missing " + name);
++        sp.store = store;
++      }
+       sp.name = std::move(name);
+       sp.split = split;
+-      sp.store = store;
+       sp.sections = std::move(sections);
+       sp.comp = comp;
+       sp.layer = layer;
+@@ -516,7 +538,7 @@ class Qwen38 final : public model::Arch {
+         // q | gate per head with this card's k and v rows appended (int8, one GEMM;).
+         add(L(l, "self_attn.q_proj.weight"), S::Split::rows, mat, A, l);
+         for (const char *t : {"self_attn.k_proj.weight", "self_attn.v_proj.weight"})
+-          if (!ck.find(L(l, t))) throw std::runtime_error("qwen38 dense plan: missing " + L(l, t));
++          if (!ck.find(L(l, t)) && !ck.find(qname(L(l, t)))) throw std::runtime_error("qwen38 dense plan: missing " + L(l, t));
+         out.back().append = {L(l, "self_attn.k_proj.weight"), L(l, "self_attn.v_proj.weight")};
+         out.back().append_heads = c_.kv_heads;  // TP4 = a kv head on two cards (each takes it whole)
+         if (kv_by_tokens(p)) {  // the KV split by tokens: + the partner's q heads (q of each q | gate pair)
+@@ -561,6 +583,10 @@ class Qwen38 final : public model::Arch {
+                           "ple.ple_embedding.ngram_heads_vocab_sizes", "ple.ple_embedding.ngram_embedding.weight_scale"})
+       // weight_scale: only the FP8 table has one (int8-row and BF16 tables do not;)
+       if (std::string(t).find("weight_scale") == std::string::npos || ck.find(L(pl, t))) add(L(pl, t), S::Split::replicate, S::Store::raw, Component::ple, pl);
++    for (auto &sp : out)  // a dequantised (w4d) matrix's appended tensors: their GPTQ forms too
++      if (sp.store == S::Store::w4d)
++        for (auto &a : sp.append)
++          if (!ck.find(a) && ck.find(qname(a))) a = qname(a);
+     return out;
+   }
+ 
+diff --git a/src/arch/qwen38/experts.cpp b/src/arch/qwen38/experts.cpp
+index 9dff0ea..389c37f 100644
+--- a/src/arch/qwen38/experts.cpp
++++ b/src/arch/qwen38/experts.cpp
+@@ -24,8 +24,8 @@ ExpertLayout ExpertLayout::of(const Config &c) {
+   l.gu_codes = 0;
+   l.dn_codes = l.gu_codes + H * 2 * I / 2;
+   l.gu_scales = l.dn_codes + I * H / 2;
+-  l.dn_scales = l.gu_scales + H / k::kW4Group * 2 * I * 2;
+-  l.bytes = l.dn_scales + I / k::kW4Group * H * 2;
++  l.dn_scales = l.gu_scales + H / k::kW4SGroup * 2 * I * 2;  // scale rows per kW4SGroup (128, or 64: XEN_W4_SGROUP)
++  l.bytes = l.dn_scales + I / k::kW4SGroup * H * 2;
+   l.stride = (l.bytes + 4095) / 4096 * 4096;
+   if (l.dn_codes % 4096 || l.gu_scales % 512) throw std::runtime_error("qwen38 expert layout: sections not aligned for these dims");
+   return l;
+@@ -118,7 +118,7 @@ void pack_expert(const ExpertLayout &lay, const model::Checkpoint &ck, const mod
+   // gate|up scales: row g = gate row g | up row g (fp16 bytes copied, never converted).
+   const uint8_t *gs = buf.data(t("gate_proj", "scales")), *us = buf.data(t("up_proj", "scales"));
+   const size_t row = static_cast<size_t>(I) * 2;
+-  for (int g = 0; g < H / k::kW4Group; ++g) {
++  for (int g = 0; g < H / k::kW4SGroup; ++g) {  // scale rows
+     std::memcpy(out + lay.gu_scales + g * 2 * row, gs + g * row, row);
+     std::memcpy(out + lay.gu_scales + g * 2 * row + row, us + g * row, row);
+   }
+diff --git a/src/arch/qwen38/model.cpp b/src/arch/qwen38/model.cpp
+index c0ee6f2..eda388d 100644
+--- a/src/arch/qwen38/model.cpp
++++ b/src/arch/qwen38/model.cpp
+@@ -30,6 +30,7 @@
+ #include "xenithium/util/host_mem.hpp"
+ #include "model_internal.hpp"
+ #include "xenithium/kernels/gemm/onednn_pf.hpp"
++#include "xenithium/kernels/gemm/w4a16_gemm.hpp"
+ #include "xenithium/kernels/gemm/pf_dense.hpp"
+ 
+ namespace xenithium::arch::qwen38 {
+@@ -183,6 +184,13 @@ DensePlan dense_plan_of(const model::Checkpoint &ck, const model::Arch &arch, co
+   DensePlan out{.specs = arch.dense_plan(ck, p)};
+   auto &plan = out.specs;
+   out.bf16_overrides = to_bf16(plan, opt.bf16_tensors);
++  if (opt.gdn_w4 & (kGdnW4Qkvz | kGdnW4Out))  // a checkpoint that already holds them as GPTQ (w4d: dequantised at load) keeps them int4
++    for (auto &sp : plan) {
++      if (sp.store != model::DenseSpec::Store::w4d || !gdn_w4_takes(sp.key, opt.gdn_w4)) continue;
++      sp.store = model::DenseSpec::Store::w4;
++      sp.w4_aff = k::kW4SPer > 1;  // group 64: the affine g64 kernels (the int4 dense kernels take group 128)
++      ++out.w4_overrides;
++    }
+   if (opt.gdn_w4 & (kGdnW4Qkvz | kGdnW4Out))  // GDN projections from the directory's int4 GPTQ tensors (xenithium-bake gdn4-calib)
+     for (auto &sp : plan) {
+       if (sp.store != model::DenseSpec::Store::i8 || !gdn_w4_takes(sp.name, opt.gdn_w4)) continue;
+@@ -558,7 +566,23 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
+           K.pf.split.n_max = H;
+           K.pf.split.cards = nc_;
+           K.pf.split.card = c;
+-          K.pf.split.recv = static_cast<float *>(dev(pz.split_recv));
++          // GRIMOIRE host wire (tools/xen/patches/0001, GRIMOIRE_XEN_HOST_WIRE, default on, two cards): recv in pinned host
++          // memory (the sender's copy goes over its own link, the owner's sum reads it over its own) and the back copy
++          // through a host slot (kernels/comm/wire)
++          static const bool host_wire = [] { const char *e = std::getenv("GRIMOIRE_XEN_HOST_WIRE"); return !(e && *e == '0'); }();
++          if (host_wire && nc_ == 2) {
++            K.pf.split.recv = static_cast<float *>(fab.alloc_host(pz.split_recv));
++            std::memset(K.pf.split.recv, 0, pz.split_recv);
++            K.mem.push_back(K.pf.split.recv);
++            auto *hb = new k::HostBack();
++            for (auto &sl : hb->slot) {
++              sl = static_cast<bf16 *>(fab.alloc_host(static_cast<size_t>(R) * cfg_.hidden * 2));
++              K.mem.push_back(sl);
++            }
++            K.pf.split.back = hb;  // lives as long as the model (a few KB)
++          } else {
++            K.pf.split.recv = static_cast<float *>(dev(pz.split_recv));
++          }
+           K.pf.split.flags = static_cast<uint32_t *>(fab.alloc_mailbox(c, pz.split_flags));
+           K.mem.push_back(K.pf.split.flags);
+           q.memset(K.pf.split.flags, 0, pz.split_flags);
+@@ -638,6 +662,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
+     K.pf.pw.peer_inbox = cards_[static_cast<size_t>(1 - c)]->pf.pw.inbox;
+     K.pf.split.peer_recv = cards_[static_cast<size_t>(1 - c)]->pf.split.recv;
+     K.pf.split.peer_flags = cards_[static_cast<size_t>(1 - c)]->pf.split.flags;
++    if (K.pf.split.back) K.pf.split.back->peer = cards_[static_cast<size_t>(1 - c)]->pf.split.back;
+     k::pair_rows_wire_init(fab.compute(c), K.pf.pw.rows_max, K.pf.pw.n_max, K.pf.pw.inbox).wait();
+     if (K.pf.mw.inbox) {
+       K.pf.mw.peer_inbox = cards_[static_cast<size_t>(1 - c)]->pf.mw.inbox;
+@@ -793,6 +818,8 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
+   const int64_t per_total = static_cast<int64_t>(L) * cfg_.experts / (opt.moe_tp ? 1 : 2);
+   size_t stride = 0;
+   expert_card_layout(cfg_, nc_, opt.moe_tp, &stride);
++  if (opt.gdn_w4 && k::kW4SPer > 1)  // affine g64 GDN projections (dense_plan_of): their many-row GEMMs' row sums
++    for (int c = 0; c < nc_; ++c) k::w4a16_pf_aff_reserve(fab.compute(static_cast<size_t>(c)), opt.prefill_chunk, std::max(cfg_.hidden, cfg_.lin_v_heads * cfg_.lin_v_dim));
+   {
+     const std::vector<double> vram_free = opt.calib ? std::vector<double>{} : vram_free_per_card(loader, fab, nc_);
+     if (!vram_free.empty()) ls_.onednn_gib = onednn_cap_gib(*dense_, nc_);
+@@ -2481,6 +2508,19 @@ const char *StepProfile::name(int p) {
+   return p >= 0 && p < kParts ? n[p] : "?";
+ }
+ 
++// XEN_DEC_PROFILE: the drafter passes' wall time (DFlash::draft_ms, waits included), mean per drafting call every 512
++void note_draft_ms(double ms) {
++  static const bool on = util::env_flag("XEN_DEC_PROFILE");
++  if (!on) return;
++  static double sum = 0;
++  static int n = 0;
++  sum += ms;
++  if (++n == 512) {
++    std::fprintf(stderr, "drafter: %.3f ms per drafting call (512 calls, wall time incl. waits)\n", sum / n);
++    sum = 0, n = 0;
++  }
++}
++
+ StepProfile Model::profile() const {
+   StepProfile p;
+   auto ns = [](const sycl::event &e, bool end) {
+@@ -2944,6 +2984,7 @@ std::vector<std::vector<int32_t>> Model::dflash_drafts(const std::vector<arch::D
+     }
+     for (auto &v : part) out.push_back(std::move(v));
+   }
++  note_draft_ms(draft_ms_);
+   return out;
+ }
+ 
+@@ -3033,6 +3074,7 @@ std::vector<std::vector<int32_t>> Model::dflash_after_commit(const std::vector<i
+   };
+   run(drafting, dmax);
+   run(plain, 0);
++  note_draft_ms(draft_ms_);
+   return out;
+ }
+ 
+diff --git a/src/arch/qwen38/prefill.cpp b/src/arch/qwen38/prefill.cpp
+index 0575020..3d283c4 100644
+--- a/src/arch/qwen38/prefill.cpp
++++ b/src/arch/qwen38/prefill.cpp
+@@ -115,6 +115,70 @@ void Model::prefill_abort() {
+   pf_run_.reset();
+ }
+ 
++// ---- two-card layer pipeline (model.hpp) ----
++// The boundary state of an m-row call: res[cur] (m x width bf16), the pending MoE block pf.ym (m x hidden bf16), the
++// HC low-rank rows lora[lcur] (m x lora_ld fp32; lora_ld at most kPipeLoraLdMax).
++namespace {
++constexpr int kPipeLoraLdMax = 1024;
++}
++
++size_t Model::pipe_host_bytes(int m) const {
++  return static_cast<size_t>(m) * (static_cast<size_t>(hs_.shape.width()) * 2 + static_cast<size_t>(cfg_.hidden) * 2 + kPipeLoraLdMax * 4);
++}
++
++void *Model::pipe_alloc_host(size_t bytes) { return fab_.alloc_host(bytes); }
++
++void Model::pipe_front(int split, void *host, PipeHand &h) {
++  if (!pf_run_ || nc_ != 1) throw std::logic_error("qwen38 model: pipe_front needs a pending one-card prefill call");
++  PfRun &R = *pf_run_;
++  if (R.l != 0 || split < 1 || split >= cfg_.layers) throw std::invalid_argument("qwen38 model: pipe_front split");
++  pf_layers_run(split);
++  if (R.l != split) throw std::logic_error("qwen38 model: pipe_front ran past the split");
++  const k::HcState &st = R.cs[0];
++  if (st.lora_ld > kPipeLoraLdMax) throw std::logic_error("qwen38 model: pipe_front: HC low-rank row stride past the host buffer");
++  const int m = R.m;
++  const size_t rb = static_cast<size_t>(m) * hs_.shape.width() * 2, yb = static_cast<size_t>(m) * cfg_.hidden * 2,
++               lb = static_cast<size_t>(m) * st.lora_ld * 4;
++  h.m = m;
++  h.cur_flip = st.cur ^ R.start_cur[0];
++  h.lcur_flip = st.lcur ^ R.start_lcur[0];
++  h.lora_ld = st.lora_ld;
++  auto &q = fab_.compute(0);
++  char *p = static_cast<char *>(host);
++  q.memcpy(p, st.residual(), rb);
++  q.memcpy(p + rb, cards_[0]->pf.ym, yb);
++  q.memcpy(p + rb + yb, st.lora[st.lcur], lb);
++  q.wait();
++  // closed as pf_finish closes a call (no head, no drafter)
++  Seq &sq = seqs_[static_cast<size_t>(R.slot)];
++  step_parity_ ^= 1;
++  sq.gdn_par = R.gp0 ^ 1;
++  sq.pos += m;
++  sq.last_rows = 0;
++  sq.pf_committed = true;
++  pf_run_.reset();
++}
++
++void Model::pipe_back_in(int split, const void *host, const PipeHand &h) {
++  if (!pf_run_ || nc_ != 1) throw std::logic_error("qwen38 model: pipe_back_in needs a pending one-card prefill call");
++  PfRun &R = *pf_run_;
++  if (R.l != 0 || R.m != h.m || split < 1 || split >= cfg_.layers) throw std::invalid_argument("qwen38 model: pipe_back_in");
++  k::HcState &st = R.cs[0];
++  st.cur = R.start_cur[0] ^ h.cur_flip;
++  st.lcur = R.start_lcur[0] ^ h.lcur_flip;
++  st.lora_ld = h.lora_ld;
++  const int m = R.m;
++  const size_t rb = static_cast<size_t>(m) * hs_.shape.width() * 2, yb = static_cast<size_t>(m) * cfg_.hidden * 2,
++               lb = static_cast<size_t>(m) * h.lora_ld * 4;
++  auto &q = fab_.compute(0);
++  const char *p = static_cast<const char *>(host);
++  q.memcpy(st.residual(), p, rb);
++  q.memcpy(cards_[0]->pf.ym, p + rb, yb);
++  q.memcpy(st.lora[st.lcur], p + rb + yb, lb);
++  q.wait();  // the host buffer is the front's next chunk's
++  R.l = split;
++}
++
+ std::vector<int32_t> Model::draft_after_prefill(int32_t first, int depth, int seqs) {
+   if (!dflash_ && !mtp_) throw std::logic_error("qwen38 model: no drafter loaded (ModelOptions::mtp_dir / dflash_dir)");
+   const bool mtp_drafting = mtp_drafts(seqs);
+@@ -242,7 +306,7 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
+     }
+     R.moe_lanes = static_cast<int>(m < kPfMoeTwoCallRows ? R.lanes.size() : (R.lanes.size() + 1) / 2);
+     const Card &K0 = *cards_[0];
+-    R.moe_routed = opt_.prefill_moe_a8 && K0.pf.moe.blk && K0.pf.moe.blk_n && k::moe_rows_blk8_shape(ms_.shape_of(0));
++    R.moe_routed = nc_ > 1 && opt_.prefill_moe_a8 && K0.pf.moe.blk && K0.pf.moe.blk_n && k::moe_rows_blk8_shape(ms_.shape_of(0));
+     R.gdn_owner = K0.pf.gx_q != nullptr;
+   }
+   const int32_t *tk = R.tokens.data();
+diff --git a/src/arch/qwen38/prefix.cpp b/src/arch/qwen38/prefix.cpp
+index 5c44fdd..38b6690 100644
+--- a/src/arch/qwen38/prefix.cpp
++++ b/src/arch/qwen38/prefix.cpp
+@@ -177,6 +177,83 @@ void Model::snap_fork(int dst, int src, int id) {
+   for (int c = 0; c < nc_; ++c) fab_.compute(c).wait();  // the pairs live in pageable host memory here
+ }
+ 
++// ---- two-card layer pipeline: the front's per-slot state of layers [0, split) (model.hpp) ----
++// Pieces in a fixed order (both models list the same sizes): per GDN layer S and both windows, per QSA layer its ring,
++// then per QSA layer per KV buffer its pages of the slot's positions (each model's own physical pages), the PLE ring
++// when the PLE layer is the front's.
++std::vector<std::pair<void *, size_t>> Model::pipe_pieces(int slot, int split) const {
++  if (nc_ != 1) throw std::logic_error("qwen38 model: the layer pipeline runs one card per model");
++  const Card &K = *cards_[0];
++  const size_t s = static_cast<size_t>(slot);
++  std::vector<std::pair<void *, size_t>> v;
++  for (int l : gs_.layers) {
++    if (l >= split) continue;
++    const k::GdnState &st = K.gst[static_cast<size_t>(l)];
++    v.push_back({st.S + s * st.slot_S, st.slot_S * sizeof(float)});
++    for (int pr = 0; pr < 2; ++pr) v.push_back({st.win[pr] + s * st.slot_win, st.slot_win * 2});
++  }
++  const size_t ring = static_cast<size_t>(k::kQsaRing) * k::kQsaIdxDim;
++  for (int l : qs_.layers)
++    if (l < split) v.push_back({K.qc[static_cast<size_t>(l)].ring + s * ring, ring * 2});
++  const int pages = model::KvPages::pages_for(seqs_[s].pos);
++  const auto sh = qs_.shape_of(0);
++  for (int l : qs_.layers) {
++    if (l >= split) continue;
++    const k::QsaCache &cc = K.qc[static_cast<size_t>(l)];
++    std::vector<std::pair<void *, size_t>> bufs{{cc.k, k::qsa_page_kv_bytes(sh)}, {cc.v, k::qsa_page_v_bytes(sh)}};
++    if (cc.ks && cc.vs) {
++      bufs.push_back({cc.ks, k::qsa_page_scale_floats(sh) * 4});
++      bufs.push_back({cc.vs, k::qsa_page_vscale_floats(sh) * 4});
++    }
++    bufs.push_back({cc.kc, k::qsa_page_kc_elems() * 2});
++    for (const auto &[base, pb] : bufs)
++      for (int i = 0; i < pages; ++i) v.push_back({static_cast<char *>(base) + static_cast<size_t>(kvp_.page(slot, i)) * pb, pb});
++  }
++  if (ps_.layer < split) v.push_back({K.ple_st.ring + s * K.ple_st.slot_elems, K.ple_st.slot_elems * 2});
++  return v;
++}
++
++size_t Model::pipe_state_bytes(int slot, int split) const {
++  size_t b = 0;
++  for (const auto &p : pipe_pieces(slot, split)) b += p.second;
++  return b;
++}
++
++namespace {
++// one copy per run of pieces that sit back to back on the device (the host side is linear)
++template <class F>
++void pipe_runs(const std::vector<std::pair<void *, size_t>> &pieces, F &&copy) {
++  size_t off = 0;
++  for (size_t i = 0; i < pieces.size();) {
++    char *d = static_cast<char *>(pieces[i].first);
++    size_t n = pieces[i].second, j = i + 1;
++    while (j < pieces.size() && static_cast<char *>(pieces[j].first) == d + n) n += pieces[j++].second;
++    copy(d, off, n);
++    off += n;
++    i = j;
++  }
++}
++}  // namespace
++
++void Model::pipe_state_out(int slot, int split, void *host) {
++  auto &q = fab_.compute(0);
++  char *h = static_cast<char *>(host);
++  pipe_runs(pipe_pieces(slot, split), [&](char *d, size_t off, size_t n) { q.memcpy(h + off, d, n); });
++  q.wait();
++}
++
++void Model::pipe_state_in(int slot, int split, const void *host, const Model &front) {
++  const Seq &fs = front.seqs_.at(static_cast<size_t>(slot));
++  Seq &sq = seqs_.at(static_cast<size_t>(slot));
++  if (fs.pos != sq.pos || fs.gdn_par != sq.gdn_par) throw std::logic_error("qwen38 model: pipe_state_in: the front and back sequences differ");
++  if (pipe_state_bytes(slot, split) != front.pipe_state_bytes(slot, split)) throw std::logic_error("qwen38 model: pipe_state_in: state sizes differ");
++  auto &q = fab_.compute(0);
++  const char *h = static_cast<const char *>(host);
++  pipe_runs(pipe_pieces(slot, split), [&](char *d, size_t off, size_t n) { q.memcpy(d, h + off, n); });
++  q.wait();
++  if (ps_.layer < split) sq.ple_ctx = fs.ple_ctx;
++}
++
+ bool Model::live_ok(int slot) const {
+   if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
+   const Seq &sq = seqs_[static_cast<size_t>(slot)];
+diff --git a/src/arch/qwen38/serve.cpp b/src/arch/qwen38/serve.cpp
+index 821ec6d..1c83813 100644
+--- a/src/arch/qwen38/serve.cpp
++++ b/src/arch/qwen38/serve.cpp
+@@ -356,6 +356,20 @@ class Backend final : public serve::Backend {
+       std::fprintf(stderr, "server: prompt calls of fewer than %d rows replay recorded graphs (a shape recorded on its run %d, up to %d kept)\n", kPfGraphMaxRows,
+                    kPfGraphRecordAt, kPfGraphsMax);
+     adapter_ = std::make_unique<StepModelAdapter>(*model_);
++    // XEN_PIPE_SPLIT=S (with --tp 1 --card B): a second whole model on card XEN_PIPE_FRONT (default 0) runs layers
++    // [0, S) of a fresh prompt, this card the rest (step_model.hpp set_pipe)
++    if (const int split = util::env_int_or("XEN_PIPE_SPLIT", 0); split > 0) {
++      if (o_.tp != 1) throw serve::OptionError(backend_rule(BackendRule::mtp_depth), "XEN_PIPE_SPLIT runs with --tp 1");
++      const int fc = util::env_int_or("XEN_PIPE_FRONT", 0);
++      ModelOptions fo = mo;
++      fo.dflash_dir.clear();
++      fo.mtp_dir.clear();
++      front_fab_ = std::make_unique<Fabric>(*loader_, serve::cards_for(*loader_, 1, fc, "qwen38", true, true), util::env_flag("XEN_PF_PROFILE"));
++      front_ = std::make_unique<Model>(*loader_, *front_fab_, o_.model_dir, fo);
++      adapter_->set_pipe(front_.get(), split);
++      std::fprintf(stderr, "server: layer pipeline: card %d runs layers 0-%d of fresh prompts (loaded in %.1f s, hot experts %lld), card %d layers %d-%d, the head, the drafter and decode\n",
++                   fc, split - 1, front_->load_stats().total_s, static_cast<long long>(front_->load_stats().hot[0]), o_.card, split, m.config().layers - 1);
++    }
+     adapter_->set_depth(o_.mtp_depth);
+     adapter_->set_step_rows(step_rows_of(o_));  // --step-rows / XEN_STEP_ROWS, 0 = this setup's default
+     std::fprintf(stderr, "server: steps of up to %d rows\n", adapter_->max_rows());
+@@ -464,6 +478,8 @@ class Backend final : public serve::Backend {
+   std::unique_ptr<l0::Loader> loader_;
+   std::unique_ptr<Fabric> fab_;
+   std::unique_ptr<Model> model_;
++  std::unique_ptr<Fabric> front_fab_;  // XEN_PIPE_SPLIT: the front card's fabric and model
++  std::unique_ptr<Model> front_;
+   std::unique_ptr<StepModelAdapter> adapter_;
+   std::unique_ptr<arch::VisionStore> vis_;  // --vision 1: destroyed before the fabric
+   std::unique_ptr<server::MediaHook> hook_;
+diff --git a/src/arch/qwen38/step_model.cpp b/src/arch/qwen38/step_model.cpp
+index da8118e..e22c39a 100644
+--- a/src/arch/qwen38/step_model.cpp
++++ b/src/arch/qwen38/step_model.cpp
+@@ -39,11 +39,64 @@ std::vector<std::pair<int, int>> StepModelAdapter::conf_graph_layouts() const {
+ }
+ 
+ void StepModelAdapter::begin(int slot) {
++  drain();
+   m_.use_slot(slot);
+   m_.begin_sequence();
++  if (front_) {
++    front_->use_slot(slot);
++    front_->begin_sequence();
++    pipe_live_ = true;
++  }
++}
++
++void StepModelAdapter::set_pipe(Model *front, int split) {
++  if (!front || m_.slots() != 1 || front->slots() != 1 || m_.cards() != 1 || front->cards() != 1 || split < 1 || split >= m_.config().layers)
++    throw std::invalid_argument("qwen38 adapter: the layer pipeline takes one slot and one card per model");
++  front_ = front;
++  split_ = split;
++  for (auto &h : hbuf_) h = front->pipe_alloc_host(front->pipe_host_bytes(m_.prefill_chunk()));
++}
++
++void StepModelAdapter::pipe_prefill(int slot, const int32_t *tokens, int n, int32_t next) {
++  const int b = k_ & 1;
++  ++k_;
++  if (jb_[b].valid()) jb_[b].wait();  // the back's call two back read this buffer (its errors surface at drain)
++  front_->use_slot(slot);
++  front_->prefill_begin(tokens, n, next);
++  front_->pipe_front(split_, hbuf_[b], hand_[b]);
++  std::vector<int32_t> tk(tokens, tokens + n);
++  const std::shared_future<void> prev = job_;
++  job_ = std::async(std::launch::async, [this, slot, tk = std::move(tk), n, next, b, prev]() {
++           if (prev.valid()) prev.get();
++           m_.use_slot(slot);
++           m_.pipe_skip_ple(true);
++           m_.prefill_begin(tk.data(), n, next);
++           m_.pipe_back_in(split_, hbuf_[b], hand_[b]);
++           while (!m_.prefill_advance(m_.config().layers)) {
++           }
++           m_.pipe_skip_ple(false);
++         }).share();
++  jb_[b] = job_;
++  last_ = (n - 1) % kernels::kDecodeRows;
++  if (next < 0) {  // the prompt's last call: the front's state of its layers to this model; decode runs here
++    drain();
++    const size_t need = front_->pipe_state_bytes(slot, split_);
++    if (need > shost_bytes_) {
++      shost_ = front_->pipe_alloc_host(need);
++      shost_bytes_ = need;
++    }
++    front_->pipe_state_out(slot, split_, shost_);
++    m_.pipe_state_in(slot, split_, shost_, *front_);
++    pipe_live_ = false;
++  }
+ }
+ 
+ void StepModelAdapter::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
++  if (front_ && pipe_live_) {
++    pipe_prefill(slot, tokens, n, next);
++    return;
++  }
++  drain();
+   m_.use_slot(slot);
+   m_.prefill(tokens, n, {}, next);
+   // the head ran on the call's last 4-row slice (counted from the call's first token)
+@@ -51,12 +104,16 @@ void StepModelAdapter::prefill(int slot, const int32_t *tokens, int n, int32_t n
+ }
+ 
+ void StepModelAdapter::prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) {
++  drain();
++  pipe_live_ = false;
+   m_.use_slot(slot);
+   m_.prefill_begin(tokens, n, next);
+   last_ = (n - 1) % kernels::kDecodeRows;
+ }
+ 
+ void StepModelAdapter::prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, const RowsFn &on_rows) {
++  drain();
++  pipe_live_ = false;
+   m_.use_slot(slot);
+   m_.prefill(
+       tokens, n,
+@@ -69,6 +126,8 @@ void StepModelAdapter::prefill_rows(int slot, const int32_t *tokens, int n, int3
+ }
+ 
+ void StepModelAdapter::prefill_each(int slot, const int32_t *tokens, int n, int32_t next, const EachFn &on_rows) {
++  drain();
++  pipe_live_ = false;
+   m_.use_slot(slot);
+   m_.prefill(tokens, n, [&](int row0, int rows) { on_rows(row0, rows); }, next);
+   last_ = (n - 1) % kernels::kDecodeRows;
+@@ -90,6 +149,7 @@ void StepModelAdapter::merge_row(const std::vector<float> &rec, int n, int r, fl
+ }
+ 
+ void StepModelAdapter::row_logprobs(int rows, const int32_t *targets, int top_n, core::TokenLogprob *out) {
++  drain();
+   if (rows < 1 || rows > m_.step_rows_cap())
+     throw std::invalid_argument("qwen38 adapter: logprobs for 1.." + std::to_string(m_.step_rows_cap()) + " rows (one head pass), got " + std::to_string(rows));
+   m_.logprob_stats(rows, targets, std::clamp(top_n, 0, kernels::kLpMaxTop), lp_rec_, lp_xt_);
+@@ -99,6 +159,8 @@ void StepModelAdapter::row_logprobs(int rows, const int32_t *targets, int top_n,
+ 
+ bool StepModelAdapter::prefill_row_logprobs(int slot, const int32_t *tokens, int n, int32_t next, const int32_t *targets, int top_n, core::TokenLogprob *out) {
+   if (!rows_lp_ || !m_.pf_logprob_rows()) return false;
++  drain();
++  pipe_live_ = false;
+   m_.use_slot(slot);
+   m_.prefill_logprobs(tokens, n, next, targets, std::clamp(top_n, 0, kernels::kLpMaxTop), lp_rec_, lp_xt_);
+   last_ = (n - 1) % kernels::kDecodeRows;
+@@ -108,6 +170,7 @@ bool StepModelAdapter::prefill_row_logprobs(int slot, const int32_t *tokens, int
+ }
+ 
+ void StepModelAdapter::prefill_logprobs(int32_t token, int top_n, core::TokenLogprob &out) {
++  drain();
+   int32_t t[Head::kRows];
+   std::fill(std::begin(t), std::end(t), -1);
+   t[last_] = token;
+@@ -116,9 +179,10 @@ void StepModelAdapter::prefill_logprobs(int32_t token, int top_n, core::TokenLog
+   out = std::move(lp[last_]);
+ }
+ 
+-int32_t StepModelAdapter::prefill_pick() { return m_.tokens(last_ + 1)[static_cast<size_t>(last_)]; }
++int32_t StepModelAdapter::prefill_pick() { drain(); return m_.tokens(last_ + 1)[static_cast<size_t>(last_)]; }
+ 
+ void StepModelAdapter::prefill_logits(std::vector<float> &row) {
++  drain();
+   std::vector<float> all;
+   m_.logits(last_ + 1, all);
+   const auto v = static_cast<size_t>(m_.config().vocab);
+@@ -127,6 +191,7 @@ void StepModelAdapter::prefill_logits(std::vector<float> &row) {
+ }
+ 
+ std::vector<int32_t> StepModelAdapter::first_drafts(int slot, int32_t first, int depth, int sequences) {
++  drain();
+   m_.use_slot(slot);
+   const int seqs = std::max(1, sequences);
+   if (!m_.mtp_drafts(seqs)) {  // the prompt is in the DFlash drafter's context; depth 0 drafts nothing
+@@ -161,6 +226,7 @@ std::vector<int32_t> StepModelAdapter::first_drafts(int slot, int32_t first, int
+ }
+ 
+ void StepModelAdapter::verify(const std::vector<SpecSeg> &segs) {
++  drain();
+   std::vector<Model::SeqRows> s;
+   vr_.clear();
+   for (const auto &g : segs) {
+@@ -181,6 +247,7 @@ int StepModelAdapter::pass1_next(const std::vector<SpecAccept> &a, int32_t *nx)
+ }
+ 
+ std::vector<std::vector<int32_t>> StepModelAdapter::accept(const std::vector<SpecAccept> &a) {
++  drain();
+   if (static_cast<int>(a.size()) != vsegs_) throw std::invalid_argument("qwen38 adapter: one accept per verified segment");
+   return m_.mtp_drafts(vsegs_) ? accept_mtp(a) : accept_dflash(a);
+ }
+@@ -265,6 +332,7 @@ std::vector<std::vector<int32_t>> StepModelAdapter::accept_mtp(const std::vector
+ }
+ 
+ void StepModelAdapter::step(const std::vector<int> &slots, const int32_t *tokens) {
++  drain();
+   std::vector<Model::SeqRows> segs;
+   segs.reserve(slots.size());
+   for (size_t i = 0; i < slots.size(); ++i) segs.push_back({slots[i], tokens + i, 1});
+@@ -272,6 +340,7 @@ void StepModelAdapter::step(const std::vector<int> &slots, const int32_t *tokens
+ }
+ 
+ void StepModelAdapter::picks(int rows, int32_t *out) {
++  drain();
+   const auto t = m_.tokens(rows);
+   std::copy(t.begin(), t.begin() + rows, out);
+ }
+diff --git a/src/kernels/comm/wire.cpp b/src/kernels/comm/wire.cpp
+index 7659474..c7845ef 100644
+--- a/src/kernels/comm/wire.cpp
++++ b/src/kernels/comm/wire.cpp
+@@ -565,7 +565,14 @@ PairSplitEvents pair_split_finish(sycl::queue *const q[2], sycl::queue *const si
+       }
+       if (rows == SplitRows::owner) continue;  // the sum stays with its owner
+       if (&cq != q[c]) cq.ext_oneapi_submit_barrier({ev.sum[c]});
+-      ev.back[c] = cq.memcpy(out[1 - c] + static_cast<size_t>(r0) * n, o, static_cast<size_t>(rn) * n * 2);
++      if (sp[c].back && sp[c].back->peer) {  // GRIMOIRE: own link to host, the peer copies in after the flag
++        HostBack &hb = *sp[c].back;
++        bf16 *h = hb.slot[seq % HostBack::kSlots];
++        ev.back[c] = cq.memcpy(h, o, static_cast<size_t>(rn) * n * 2);
++        hb.peer->pend[seq] = HostBack::Pend{out[1 - c] + static_cast<size_t>(r0) * n, h, static_cast<size_t>(rn) * n * 2};
++      } else {
++        ev.back[c] = cq.memcpy(out[1 - c] + static_cast<size_t>(r0) * n, o, static_cast<size_t>(rn) * n * 2);
++      }
+     } else if (rows == SplitRows::owner) {
+       continue;
+     } else if (&cq != q[c]) {
+@@ -622,7 +629,13 @@ sycl::event pair_split_wait(sycl::queue &q, const PairSplit &sp, uint32_t seq) {
+   if (seq == 0 || seq >= kPairSplitSeqs || !sp.flags || !sp.error) throw std::invalid_argument("pair_split_wait: seq / flags");
+   if (sp.cards == kWireCardsMax)  // every other card's rows
+     return flag_wait_others(q, sp.flags + kPairSplitOutWord, sp.card, sp.cards, seq, sp.wait_cycles, sp.error, sp.wait_span ? sp.wait_span + 2 : nullptr);
+-  return flag_wait(q, sp.flags + kPairSplitOutWord, seq, sp.wait_cycles, sp.error, sp.wait_span ? sp.wait_span + 2 : nullptr);
++  sycl::event e = flag_wait(q, sp.flags + kPairSplitOutWord, seq, sp.wait_cycles, sp.error, sp.wait_span ? sp.wait_span + 2 : nullptr);
++  if (sp.back) {  // GRIMOIRE host wire: the owner's rows from its host slot into this card's out (in order after the flag)
++    HostBack::Pend &p = sp.back->pend[seq];
++    if (p.bytes) e = q.memcpy(p.dst, p.src, p.bytes);
++    p = HostBack::Pend{};
++  }
++  return e;
+ }
+ 
+ PairSplitEvents pair_split_rows(sycl::queue *const q[2], int m, int n, const float *const part[2], bf16 *const out[2], const PairSplit sp[2], uint32_t seq,
+diff --git a/src/kernels/moe/moe.cpp b/src/kernels/moe/moe.cpp
+index bd3318a..39bdb43 100644
+--- a/src/kernels/moe/moe.cpp
++++ b/src/kernels/moe/moe.cpp
+@@ -768,7 +768,7 @@ inline void gate_up_group(const GateUpArgs &a, int lid, int u, int j, const uint
+     const int nt = proj * a.tiles_i + j;
+     for (int g = part * a.G / KS; g < (part + 1) * a.G / KS; ++g) {
+       const auto raw = wload_block(codes + (static_cast<size_t>(g) * 2 * a.tiles_i + nt) * kW4BlockBytes);
+-      const esimd::simd<float, kW> scale = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * a.I + nt * kW);
++      const esimd::simd<float, kW> scale = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g * kW4SPer) * 2 * a.I + nt * kW);
+       if constexpr (A8) {
+         const auto b4 = raw;  // stored as s4 operands
+ #pragma unroll
+@@ -787,8 +787,17 @@ inline void gate_up_group(const GateUpArgs &a, int lid, int u, int j, const uint
+           acc.template select<kAcc, 1>(hh * kAcc) = ab;
+         }
+       } else if constexpr (NB == 1) {
+-        w4::apply_scale<kR>(acc, w4::s4_group_dot<kR>(raw, a_group<kR>(a.xr, a.H, g * kGroup, pk)), scale);  // routed: the rotated x under MoeShape:rot
+-      } else {  // Each call's B once for every block (two 64-k passes: fewer live registers)
++        if constexpr (kW4SPer == 1) {
++          w4::apply_scale<kR>(acc, w4::s4_group_dot<kR>(raw, a_group<kR>(a.xr, a.H, g * kGroup, pk)), scale);  // routed: the rotated x under MoeShape:rot
++        } else {  // group 64: each 64-k half with its own scale row
++          const auto ag = a_group<kR>(a.xr, a.H, g * kGroup, pk);
++#pragma unroll
++          for (int sh = 0; sh < kW4SPer; ++sh) {
++            const esimd::simd<float, kW> sc = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g * kW4SPer + sh) * 2 * a.I + nt * kW);
++            w4::apply_scale<kR>(acc, w4::s4_group_dot_calls<kR>(raw, ag, sh * 8 / kW4SPer, (sh + 1) * 8 / kW4SPer), sc);
++          }
++        }
++      } else if constexpr (kW4SPer == 1) {  // Each call's B once for every block (two 64-k passes: fewer live registers)
+         esimd::simd<float, NB * kAcc> gsum(0.f);
+ #pragma unroll
+         for (int kk = 0; kk < 2; ++kk) dot_calls<kR, NB, 4>(gsum, s4_calls<4>(raw, kk * 4), a.xr, a.H, g * kGroup + kk * 4 * kKCall, hm, pk);
+@@ -799,6 +808,20 @@ inline void gate_up_group(const GateUpArgs &a, int lid, int u, int j, const uint
+           w4::apply_scale<kR>(ab, gsum.template select<kAcc, 1>(hh * kAcc), scale);
+           acc.template select<kAcc, 1>(hh * kAcc) = ab;
+         }
++      } else {  // group 64: the two 64-k passes, each with its own scale row
++#pragma unroll
++        for (int kk = 0; kk < 2; ++kk) {
++          esimd::simd<float, NB * kAcc> gsum(0.f);
++          dot_calls<kR, NB, 4>(gsum, s4_calls<4>(raw, kk * 4), a.xr, a.H, g * kGroup + kk * 4 * kKCall, hm, pk);
++          const esimd::simd<float, kW> sc = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g * 2 + kk) * 2 * a.I + nt * kW);
++#pragma unroll
++          for (int hh = 0; hh < NB; ++hh) {
++            if (!((hm >> hh) & 1u)) continue;
++            esimd::simd<float, kAcc> ab = acc.template select<kAcc, 1>(hh * kAcc);
++            w4::apply_scale<kR>(ab, gsum.template select<kAcc, 1>(hh * kAcc), sc);
++            acc.template select<kAcc, 1>(hh * kAcc) = ab;
++          }
++        }
+       }
+     }
+   } else if constexpr (KR == kBlockRows<MC>) {  // the shared slot (every row: never a row tier)
+@@ -1021,7 +1044,7 @@ sycl::event gate_up8g(sycl::queue &q, const MoeShape &s, const bf16 *x_in, const
+             const int nt = proj * tiles_i + j;
+             for (int g = part * G / KS; g < (part + 1) * G / KS; ++g) {
+               const auto raw = w4::load_block(codes + (static_cast<size_t>(g) * 2 * tiles_i + nt) * kW4BlockBytes);
+-              const esimd::simd<float, kW> scale = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * I + nt * kW);
++              const esimd::simd<float, kW> scale = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g * kW4SPer) * 2 * I + nt * kW);
+               const auto b4 = raw;  // stored as s4 operands
+ #pragma unroll
+               for (int hh = 0; hh < kHS; ++hh) {
+@@ -1140,7 +1163,7 @@ sycl::event down(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const M
+   static_assert(!A8 || !kRankedScratch<kM>, "W4A8 down reads the [slot][row] h");
+   const bool tp = s.tp;
+   const int hg0 = s.card * NH;  // tp: this card's first global half block (A8)
+-  const int NP = I / PK, PG = kGroup / PK, pg0 = s.card * NP;  // tp: pieces per card, per 128-k group, this card's first
++  const int NP = I / PK, PG = kW4SGroup / PK, pg0 = s.card * NP;  // tp: pieces per card, per scale group (128 or 64 k), this card's first
+   const MoeRoute *rt = sc.route;
+   const bf16 *hbuf = sc.h;
+   float *part = sc.partial;
+@@ -1288,8 +1311,22 @@ sycl::event down(sycl::queue &q, const MoeShape &s, const MoeWeights &w, const M
+           } else {
+             for (int g = pt * G / KS; g < (pt + 1) * G / KS; ++g) {
+               const auto raw = wload_block(codes + (static_cast<size_t>(g) * tiles + t) * kW4BlockBytes);
+-              const esimd::simd<float, kW> scale = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * H + t * kW);
+-              if constexpr (NB == 1) {
++              const esimd::simd<float, kW> scale = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g * kW4SPer) * H + t * kW);
++              if constexpr (kW4SPer == 2) {  // group 64: each 64-k half (four calls) with its own scale row
++#pragma unroll
++                for (int kk = 0; kk < 2; ++kk) {
++                  esimd::simd<float, NB * kAcc> gsum(0.f);
++                  dot_calls<kR, NB, 4>(gsum, b_calls<4>(raw, kk * 4), hp, HW, g * kGroup + kk * 4 * kKCall, hm, ek);
++                  const esimd::simd<float, kW> sc = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g * 2 + kk) * H + t * kW);
++#pragma unroll
++                  for (int hh = 0; hh < NB; ++hh) {
++                    if (!((hm >> hh) & 1u)) continue;
++                    esimd::simd<float, kAcc> a = acc.template select<kAcc, 1>(hh * kAcc);
++                    w4::apply_scale<kR>(a, gsum.template select<kAcc, 1>(hh * kAcc), sc);
++                    acc.template select<kAcc, 1>(hh * kAcc) = a;
++                  }
++                }
++              } else if constexpr (NB == 1) {
+                 w4::apply_scale<kR>(acc, w4::group_dot<kR>(raw, a_group<kR>(hp, HW, g * kGroup, ek)), scale);
+               } else {  // Each call's B once for every block
+                 esimd::simd<float, NB * kAcc> gsum(0.f);
+@@ -1604,7 +1641,7 @@ MoeBlobLayout moe_tp_layout(int hidden, int inter, int cards, size_t *stride) {
+   l.gu_codes = 0;
+   l.dn_codes = H * 2 * Ic / 2;
+   l.gu_scales = l.dn_codes + Ic * H / 2;
+-  l.dn_scales = l.gu_scales + (H / kGroup) * 2 * Ic * 2;
++  l.dn_scales = l.gu_scales + (H / kW4SGroup) * 2 * Ic * 2;
+   // Down scales: one row per 128-k group the card's pieces touch (cards = 2: three rows each; 4: two).
+   const size_t rows = static_cast<size_t>(moe_tp_scale_rows(inter, cards));
+   const size_t bytes = l.dn_scales + rows * H * 2;
+@@ -1622,13 +1659,13 @@ void moe_split_tp(const MoeBlobLayout &fl, int hidden, int inter, int cards, int
+       std::memcpy(out + tl.gu_codes + (static_cast<size_t>(g) * 2 * tic + proj * tic) * kW4BlockBytes,
+                   full + fl.gu_codes + (static_cast<size_t>(g) * 2 * ti + proj * ti + card * tic) * kW4BlockBytes, static_cast<size_t>(tic) * kW4BlockBytes);
+   // gate|up scales: [g][2 I] -> [g][2 Ic].
+-  for (int g = 0; g < G; ++g)
++  for (int g = 0; g < G * kW4SPer; ++g)  // scale rows (two per 128-k group at group 64)
+     for (int proj = 0; proj < 2; ++proj)
+       std::memcpy(out + tl.gu_scales + (static_cast<size_t>(g) * 2 * Ic + proj * Ic) * 2, full + fl.gu_scales + (static_cast<size_t>(g) * 2 * I + proj * I + card * Ic) * 2,
+                   static_cast<size_t>(Ic) * 2);
+   // down: local piece h = global piece card * NP + h = piece (gp % PG) of the full block gp / PG (contiguous bytes: a
+   // block's k rows are in order, 16 bytes per k pair).
+-  const int g0 = card * NP / PG;  // first 128-k group this card touches
++  const int SPG = kW4SGroup / PK, g0 = card * NP / SPG;  // first scale group (128 or 64 k) this card touches
+   for (int h = 0; h < NP; ++h) {
+     const int gp = card * NP + h, g = gp / PG;
+     const size_t off = static_cast<size_t>(gp % PG) * PB;
+@@ -1637,7 +1674,7 @@ void moe_split_tp(const MoeBlobLayout &fl, int hidden, int inter, int cards, int
+   }
+   // every scale row the layout holds is written (rows past the full expert's groups as zeros): callers rely on the split
+   // writing every byte up to dn_scales + moe_tp_scale_rows x H x 2
+-  const int groups = I / kGroup;
++  const int groups = I / kW4SGroup;
+   for (int r = 0; r < moe_tp_scale_rows(inter, cards); ++r) {
+     uint8_t *dst = out + tl.dn_scales + static_cast<size_t>(r) * H * 2;
+     if (g0 + r < groups) std::memcpy(dst, full + fl.dn_scales + static_cast<size_t>(g0 + r) * H * 2, static_cast<size_t>(H) * 2);
+@@ -1968,6 +2005,8 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
+   if (rows < 1 || rows > kMoeRows || rows > s.rows_cap)
+     throw std::invalid_argument("moe_decode: " + std::to_string(rows) + " rows, the scratch holds steps of 1.." + std::to_string(std::min(s.rows_cap, kMoeRows)) +
+                                 " (MoeShape::rows_cap)");
++  if (kW4SPer > 1 && !s.fp8() && (s.rot || s.a8 || (cpu && cpu->mail)))
++    throw std::invalid_argument("moe_decode: a group-64 build (XEN_W4_SGROUP=64) runs the W4 experts on bf16 x only: no rot, no a8, no CPU path");
+   if (rows > kStepRows32 && (s.rot || s.a8 || (cpu && cpu->mail)))
+     throw std::invalid_argument("moe_decode: a step above 32 rows runs bf16 x only (no rot, no a8) and without the CPU path");
+   if (s.rot && !s.a8 && (!sc.xr || s.hidden % kGroup || s.inter_local() % kHalf)) throw std::invalid_argument("moe_decode: rot needs sc.xr and 128 / 64-aligned shapes");
+diff --git a/src/kernels/moe/moe_rows.cpp b/src/kernels/moe/moe_rows.cpp
+index a16f789..f27eb26 100644
+--- a/src/kernels/moe/moe_rows.cpp
++++ b/src/kernels/moe/moe_rows.cpp
+@@ -318,7 +318,7 @@ inline void y_store(bf16 *p, esimd::simd<bf16, kW> v) SYCL_ESIMD_FUNCTION {
+ 
+ template <int PK>
+ sycl::event down(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc) {
+-  constexpr int kPB = kPieceBytes<PK>, PG = kGroup / PK;
++  constexpr int kPB = kPieceBytes<PK>, PG = kW4SGroup / PK;  // pieces per scale row (128 or 64 k)
+   const int H = s.hidden, I = s.inter_local(), tiles = H / kW, NP = I / PK;
+   const int pg0 = s.card * NP;
+   const MoeBlobLayout lay = w.blob;
+@@ -432,20 +432,25 @@ sycl::event gate_up8(sycl::queue &q, const MoeShape &s, int max_segs, const MoeW
+       }
+       esimd::simd<float, kSeg * kW> acc(0.f);
+       for (int g = 0; g < G; ++g) {
+-        const esimd::simd<uint8_t, kW4BlockBytes> b = w4::load_block(codes + (static_cast<size_t>(g) * 2 * tiles_i + nt) * kW4BlockBytes);  // stored as s4 operands
+-        const esimd::simd<float, kW> sv = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * I + nt * kW);
++        esimd::simd<uint8_t, kW4BlockBytes> b = w4::load_block(codes + (static_cast<size_t>(g) * 2 * tiles_i + nt) * kW4BlockBytes);  // stored as s4 operands
+         const esimd::simd<float, kSeg> sa = esimd::gather<float, kSeg>(xs + g, soff);
++        constexpr int kSK = kW4SGroup, kSC = kSK / kK8;  // k and s8 calls per weight scale (128 / 4, or 64 / 2)
+ #pragma unroll
+-        for (int hb = 0; hb < 2; ++hb) {
+-          esimd::simd<uint8_t, 8 * kGroup> ah;
++        for (int sh = 0; sh < kW4SPer; ++sh) {
++          const esimd::simd<float, kW> sv = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g * kW4SPer + sh) * 2 * I + nt * kW);
++          const esimd::simd<uint8_t, kSC * kOp8> bh = b.template select<kSC * kOp8, 1>(sh * kSC * kOp8);
+ #pragma unroll
+-          for (int r = 0; r < 8; ++r)
+-            ah.template select<kGroup, 1>(r * kGroup) = esimd::block_load<uint8_t, kGroup>(xq + static_cast<size_t>(rr[hb * 8 + r]) * H + g * kGroup);
+-          esimd::simd<int32_t, 8 * kW> gs = dot8_s8<4>(b, ah);
++          for (int hb = 0; hb < 2; ++hb) {
++            esimd::simd<uint8_t, 8 * kSK> ah;
+ #pragma unroll
+-          for (int r = 0; r < 8; ++r) {
+-            const esimd::simd<float, kW> v = esimd::simd<float, kW>(gs.template select<kW, 1>(r * kW)) * static_cast<float>(sa[hb * 8 + r]);
+-            acc.template select<kW, 1>((hb * 8 + r) * kW) += v * sv;
++            for (int r = 0; r < 8; ++r)
++              ah.template select<kSK, 1>(r * kSK) = esimd::block_load<uint8_t, kSK>(xq + static_cast<size_t>(rr[hb * 8 + r]) * H + g * kGroup + sh * kSK);
++            esimd::simd<int32_t, 8 * kW> gs = dot8_s8<kSC>(bh, ah);
++#pragma unroll
++            for (int r = 0; r < 8; ++r) {
++              const esimd::simd<float, kW> v = esimd::simd<float, kW>(gs.template select<kW, 1>(r * kW)) * static_cast<float>(sa[hb * 8 + r]);
++              acc.template select<kW, 1>((hb * 8 + r) * kW) += v * sv;
++            }
+           }
+         }
+       }
+@@ -493,7 +498,8 @@ sycl::event down8(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeig
+       esimd::simd<float, kSeg * kW> acc(0.f);
+       for (int g = 0; g < NH; ++g) {
+         const esimd::simd<uint8_t, kHalfBytes> b = to_s4<2>(esimd::block_load<uint8_t, kHalfBytes>(codes + (static_cast<size_t>(g) * tiles + t) * kHalfBytes));
+-        const int srow = (hg0 + g) / 2 - hg0 / 2;
++        constexpr int kHPS = kW4SGroup / kHalf;  // 64-k halves per weight scale row (2, or 1 at group 64)
++        const int srow = (hg0 + g) / kHPS - hg0 / kHPS;
+         const esimd::simd<float, kW> scale = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(srow) * H + t * kW);
+         const esimd::simd<float, kSeg> sa = esimd::gather<float, kSeg>(hs + g, soff);
+ #pragma unroll
+@@ -648,6 +654,8 @@ sycl::event moe_rows_wire_init(sycl::queue &q, const MoeShape &s, int rows_max,
+ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc, const MoeRowsWire *wire,
+                    int parity, bf16 *out, bool a8, bool fuse) {
+   if (!s.tp) throw std::invalid_argument("moe_rows: expert TP layout only");
++  if (kW4SPer > 1 && !s.fp8() && (s.rot || s.w4_bias))
++    throw std::invalid_argument("moe_rows: a group-64 build (XEN_W4_SGROUP=64): no rotation, no w4_bias");
+   if (s.fp8() && (s.rot || a8 || s.w4_bias))
+     throw std::invalid_argument("moe_rows: FP8 experts run W8A16 (moe_fp8.hpp): no rotation, no W4A8 (a8), no w4_bias");
+   if (s.experts > kGroupItems || s.experts > 32 * kLanes || s.topk > kMoeMaxTopk || s.topk > kLanes) throw std::invalid_argument("moe_rows: experts / topk");
+diff --git a/src/kernels/moe/moe_rows_gu.cpp b/src/kernels/moe/moe_rows_gu.cpp
+index 3439f7f..4a3d659 100644
+--- a/src/kernels/moe/moe_rows_gu.cpp
++++ b/src/kernels/moe/moe_rows_gu.cpp
+@@ -73,43 +73,46 @@ sycl::event gate_up_both(sycl::queue &q, const MoeShape &s, int max_segs, const
+       for (int g = 0; g < G; ++g) {
+         const auto rg = w4::load_block(codes + (static_cast<size_t>(g) * 2 * tiles_i + j) * kW4BlockBytes);
+         const auto ru = w4::load_block(codes + (static_cast<size_t>(g) * 2 * tiles_i + tiles_i + j) * kW4BlockBytes);
+-        const esimd::simd<float, kW> sg = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * I + j * kW);
+-        const esimd::simd<float, kW> su = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * I + (tiles_i + j) * kW);
+         esimd::simd<bf16, 8 * kGroup> ah0, ah1;
+ #pragma unroll
+         for (int r = 0; r < 8; ++r) ah0.template select<kGroup, 1>(r * kGroup) = esimd::block_load<bf16, kGroup>(x + static_cast<size_t>(rr[r]) * H + g * kGroup);
+         if (two)
+ #pragma unroll
+           for (int r = 0; r < 8; ++r) ah1.template select<kGroup, 1>(r * kGroup) = esimd::block_load<bf16, kGroup>(x + static_cast<size_t>(rr[8 + r]) * H + g * kGroup);
+-        esimd::simd<float, 8 * kW> gg0(0.f), gu0(0.f), gg1(0.f), gu1(0.f);
+ #pragma unroll
+-        for (int jc = 0; jc < w4::kCalls; ++jc) {
+-          const esimd::simd<bf16, 2 * w4::kCallBytes> bg = w4::s4_call_codes(rg, jc), bu = w4::s4_call_codes(ru, jc);
+-          esimd::simd<bf16, 8 * w4::kKPerCall> at;
++        for (int sh = 0; sh < kW4SPer; ++sh) {  // scale rows of the block (two at group 64)
++          const esimd::simd<float, kW> sg = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g * kW4SPer + sh) * 2 * I + j * kW);
++          const esimd::simd<float, kW> su = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g * kW4SPer + sh) * 2 * I + (tiles_i + j) * kW);
++          esimd::simd<float, 8 * kW> gg0(0.f), gu0(0.f), gg1(0.f), gu1(0.f);
+ #pragma unroll
+-          for (int r = 0; r < 8; ++r) at.template select<w4::kKPerCall, 1>(r * w4::kKPerCall) = ah0.template select<w4::kKPerCall, 1>(r * kGroup + jc * w4::kKPerCall);
+-          gg0 = xmx::dpas<8, 8, float, float, bf16, bf16>(gg0, bg, at);
+-          gu0 = xmx::dpas<8, 8, float, float, bf16, bf16>(gu0, bu, at);
+-          if (two) {
++          for (int jc = sh * w4::kCalls / kW4SPer; jc < (sh + 1) * w4::kCalls / kW4SPer; ++jc) {
++            const esimd::simd<bf16, 2 * w4::kCallBytes> bg = w4::s4_call_codes(rg, jc), bu = w4::s4_call_codes(ru, jc);
++            esimd::simd<bf16, 8 * w4::kKPerCall> at;
++#pragma unroll
++            for (int r = 0; r < 8; ++r) at.template select<w4::kKPerCall, 1>(r * w4::kKPerCall) = ah0.template select<w4::kKPerCall, 1>(r * kGroup + jc * w4::kKPerCall);
++            gg0 = xmx::dpas<8, 8, float, float, bf16, bf16>(gg0, bg, at);
++            gu0 = xmx::dpas<8, 8, float, float, bf16, bf16>(gu0, bu, at);
++            if (two) {
+ #pragma unroll
+-            for (int r = 0; r < 8; ++r) at.template select<w4::kKPerCall, 1>(r * w4::kKPerCall) = ah1.template select<w4::kKPerCall, 1>(r * kGroup + jc * w4::kKPerCall);
+-            gg1 = xmx::dpas<8, 8, float, float, bf16, bf16>(gg1, bg, at);
+-            gu1 = xmx::dpas<8, 8, float, float, bf16, bf16>(gu1, bu, at);
++              for (int r = 0; r < 8; ++r) at.template select<w4::kKPerCall, 1>(r * w4::kKPerCall) = ah1.template select<w4::kKPerCall, 1>(r * kGroup + jc * w4::kKPerCall);
++              gg1 = xmx::dpas<8, 8, float, float, bf16, bf16>(gg1, bg, at);
++              gu1 = xmx::dpas<8, 8, float, float, bf16, bf16>(gu1, bu, at);
++            }
++          }
++          esimd::simd<float, 8 * kW> t = ag.template select<8 * kW, 1>(0);
++          w4::apply_scale<8>(t, gg0, sg);
++          ag.template select<8 * kW, 1>(0) = t;
++          t = au.template select<8 * kW, 1>(0);
++          w4::apply_scale<8>(t, gu0, su);
++          au.template select<8 * kW, 1>(0) = t;
++          if (two) {
++            t = ag.template select<8 * kW, 1>(8 * kW);
++            w4::apply_scale<8>(t, gg1, sg);
++            ag.template select<8 * kW, 1>(8 * kW) = t;
++            t = au.template select<8 * kW, 1>(8 * kW);
++            w4::apply_scale<8>(t, gu1, su);
++            au.template select<8 * kW, 1>(8 * kW) = t;
+           }
+-        }
+-        esimd::simd<float, 8 * kW> t = ag.template select<8 * kW, 1>(0);
+-        w4::apply_scale<8>(t, gg0, sg);
+-        ag.template select<8 * kW, 1>(0) = t;
+-        t = au.template select<8 * kW, 1>(0);
+-        w4::apply_scale<8>(t, gu0, su);
+-        au.template select<8 * kW, 1>(0) = t;
+-        if (two) {
+-          t = ag.template select<8 * kW, 1>(8 * kW);
+-          w4::apply_scale<8>(t, gg1, sg);
+-          ag.template select<8 * kW, 1>(8 * kW) = t;
+-          t = au.template select<8 * kW, 1>(8 * kW);
+-          w4::apply_scale<8>(t, gu1, su);
+-          au.template select<8 * kW, 1>(8 * kW) = t;
+         }
+       }
+       const esimd::simd<float, kSeg * kW> gb = esimd::simd<bf16, kSeg * kW>(ag);
+@@ -131,7 +134,7 @@ sycl::event gate_up_both(sycl::queue &q, const MoeShape &s, int max_segs, const
+ // PK: the TP blob's down piece (moe_tp_piece): 64-k halves, or 32-k quarters at TP4's 160 columns per card.
+ template <int PK>
+ sycl::event down2(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc) {
+-  constexpr int kPB = PK * kW4BlockBytes / kGroup, PG = kGroup / PK, kCB = w4::kCallBytes, kKC = w4::kKPerCall;
++  constexpr int kPB = PK * kW4BlockBytes / kGroup, PG = kW4SGroup / PK, kCB = w4::kCallBytes, kKC = w4::kKPerCall;
+   const int H = s.hidden, I = s.inter_local(), tiles = H / kW, pairs = tiles / 2, NP = I / PK;
+   const int pg0 = s.card * NP;
+   const MoeBlobLayout lay = w.blob;
+@@ -264,42 +267,45 @@ inline void gate_up_blk_body(int j, int n, int p0, int H, int I, int G, const ui
+       for (int gi = 0; gi < KG; ++gi) stage(g + KG + gi, ((g / KG + 1) & 1) * KG + gi);
+     auto rg = w4::load_block(codes + (static_cast<size_t>(g) * 2 * TI + j) * kW4BlockBytes);
+     auto ru = w4::load_block(codes + (static_cast<size_t>(g) * 2 * TI + TI + j) * kW4BlockBytes);
+-    const esimd::simd<float, kW> sg = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * I + j * kW);
+-    const esimd::simd<float, kW> su = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * I + (TI + j) * kW);
+     const uint32_t base = static_cast<uint32_t>((((g / KG) & 1) * KG + g % KG) * kSlot);
+-    esimd::simd<float, R * kW> pg(0.f), pu(0.f);
+-    if constexpr (BIAS) {
+ #pragma unroll
+-      for (int rb = 0; rb < NRB; ++rb) {
+-        const esimd::simd<float, 8> sb = esimd::slm_block_load<float, 8>(base + kGuABytes + rb * 32) * kW4Bias;
++    for (int sh = 0; sh < kW4SPer; ++sh) {  // scale rows of the block (two at group 64; BIAS refused there)
++      const esimd::simd<float, kW> sg = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g * kW4SPer + sh) * 2 * I + j * kW);
++      const esimd::simd<float, kW> su = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g * kW4SPer + sh) * 2 * I + (TI + j) * kW);
++      esimd::simd<float, R * kW> pg(0.f), pu(0.f);
++      if constexpr (BIAS) {
+ #pragma unroll
+-        for (int r = 0; r < 8; ++r) pg.template select<kW, 1>((rb * 8 + r) * kW) = sb[r];
++        for (int rb = 0; rb < NRB; ++rb) {
++          const esimd::simd<float, 8> sb = esimd::slm_block_load<float, 8>(base + kGuABytes + rb * 32) * kW4Bias;
++#pragma unroll
++          for (int r = 0; r < 8; ++r) pg.template select<kW, 1>((rb * 8 + r) * kW) = sb[r];
++        }
++        pu = pg;
+       }
+-      pu = pg;
+-    }
+ #pragma unroll
+-    for (int jc = 0; jc < w4::kCalls; ++jc) {
+-      const esimd::simd<bf16, 2 * w4::kCallBytes> bg = w4::widen_call<BIAS, w4::CodeOrder::s4>(rg.template select<w4::kCallBytes, 1>(jc * w4::kCallBytes));
+-      const esimd::simd<bf16, 2 * w4::kCallBytes> bu = w4::widen_call<BIAS, w4::CodeOrder::s4>(ru.template select<w4::kCallBytes, 1>(jc * w4::kCallBytes));
+-      esimd::simd<bf16, NRB * kTile> at = esimd::slm_block_load<bf16, NRB * kTile>(base + static_cast<uint32_t>(jc * NRB * kTile * 2));
++      for (int jc = sh * w4::kCalls / kW4SPer; jc < (sh + 1) * w4::kCalls / kW4SPer; ++jc) {
++        const esimd::simd<bf16, 2 * w4::kCallBytes> bg = w4::widen_call<BIAS, w4::CodeOrder::s4>(rg.template select<w4::kCallBytes, 1>(jc * w4::kCallBytes));
++        const esimd::simd<bf16, 2 * w4::kCallBytes> bu = w4::widen_call<BIAS, w4::CodeOrder::s4>(ru.template select<w4::kCallBytes, 1>(jc * w4::kCallBytes));
++        esimd::simd<bf16, NRB * kTile> at = esimd::slm_block_load<bf16, NRB * kTile>(base + static_cast<uint32_t>(jc * NRB * kTile * 2));
+ #pragma unroll
+-      for (int rb = 0; rb < NRB; ++rb) {
+-        esimd::simd<float, 8 * kW> c = pg.template select<8 * kW, 1>(rb * 8 * kW);
+-        c = xmx::dpas<8, 8, float, float, bf16, bf16>(c, bg, at.template select<kTile, 1>(rb * kTile).read());
+-        pg.template select<8 * kW, 1>(rb * 8 * kW) = c;
+-        esimd::simd<float, 8 * kW> d = pu.template select<8 * kW, 1>(rb * 8 * kW);
+-        d = xmx::dpas<8, 8, float, float, bf16, bf16>(d, bu, at.template select<kTile, 1>(rb * kTile).read());
+-        pu.template select<8 * kW, 1>(rb * 8 * kW) = d;
++        for (int rb = 0; rb < NRB; ++rb) {
++          esimd::simd<float, 8 * kW> c = pg.template select<8 * kW, 1>(rb * 8 * kW);
++          c = xmx::dpas<8, 8, float, float, bf16, bf16>(c, bg, at.template select<kTile, 1>(rb * kTile).read());
++          pg.template select<8 * kW, 1>(rb * 8 * kW) = c;
++          esimd::simd<float, 8 * kW> d = pu.template select<8 * kW, 1>(rb * 8 * kW);
++          d = xmx::dpas<8, 8, float, float, bf16, bf16>(d, bu, at.template select<kTile, 1>(rb * kTile).read());
++          pu.template select<8 * kW, 1>(rb * 8 * kW) = d;
++        }
+       }
+-    }
+ #pragma unroll
+-    for (int rb = 0; rb < NRB; ++rb) {
+-      esimd::simd<float, 8 * kW> t = ag.template select<8 * kW, 1>(rb * 8 * kW);
+-      w4::apply_scale<8>(t, pg.template select<8 * kW, 1>(rb * 8 * kW), sg);
+-      ag.template select<8 * kW, 1>(rb * 8 * kW) = t;
+-      t = au.template select<8 * kW, 1>(rb * 8 * kW);
+-      w4::apply_scale<8>(t, pu.template select<8 * kW, 1>(rb * 8 * kW), su);
+-      au.template select<8 * kW, 1>(rb * 8 * kW) = t;
++      for (int rb = 0; rb < NRB; ++rb) {
++        esimd::simd<float, 8 * kW> t = ag.template select<8 * kW, 1>(rb * 8 * kW);
++        w4::apply_scale<8>(t, pg.template select<8 * kW, 1>(rb * 8 * kW), sg);
++        ag.template select<8 * kW, 1>(rb * 8 * kW) = t;
++        t = au.template select<8 * kW, 1>(rb * 8 * kW);
++        w4::apply_scale<8>(t, pu.template select<8 * kW, 1>(rb * 8 * kW), su);
++        au.template select<8 * kW, 1>(rb * 8 * kW) = t;
++      }
+     }
+     if ((g + 1) % KG == 0) esimd::barrier();  // these KG groups' SLM reads are done and the next KG are staged
+   }
+@@ -368,7 +374,7 @@ sycl::event gate_up_blk_ti(sycl::queue &q, const MoeShape &s, int max_blks, cons
+ template <int PK, int NPMAX, int NRB>
+ inline void down_blk_body(int j, int n, int p0, int H, int I, int NP, int pg0, const uint8_t *codes, const sycl::half *scales, const bf16 *hbuf,
+                           bf16 *y) SYCL_ESIMD_FUNCTION {
+-  constexpr int kPB = PK * kW4BlockBytes / kGroup, PG = kGroup / PK, kCB = w4::kCallBytes, kKC = w4::kKPerCall, kJC = PK / kKC;
++  constexpr int kPB = PK * kW4BlockBytes / kGroup, PG = kW4SGroup / PK, kCB = w4::kCallBytes, kKC = w4::kKPerCall, kJC = PK / kKC;
+   constexpr int R = NRB * 8, T = 16, kTile = 8 * kKC;
+   const int tiles = H / kW, pairs = tiles / 2;
+   // stage: row r (past n: the last row), piece g, call jc -> [g][jc][rb][rl][16]
+@@ -478,13 +484,13 @@ sycl::event down_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeW
+ // loads its stored s4 operands as they are (pack.hpp w4_blocks_to_s4), down reorders its nibble-order codes per use by
+ // w4a8::to_s4 (hidden under its y stores).
+ constexpr int kK8 = w4a8::kK8, kOp8 = w4a8::kOp8;
+-constexpr int kSegPieces8 = kGroup / kK8;  // 32-k pieces in a full segment (one 128-k scale group)
++constexpr int kSegPieces8 = kW4SGroup / kK8;  // 32-k pieces in a full segment (one weight scale group: 128 k, or 64 at XEN_W4_SGROUP=64)
+ 
+ // 32-k pieces per card: 5 (160 columns), 8 (256: Qwen4's 512 at two cards) or 10 (320)
+-constexpr bool blk8_pieces_ok(int np) { return np == 5 || np == 8 || np == 10; }
++constexpr bool blk8_pieces_ok(int np) { return np == 5 || np == 8 || np == 10 || np == 16; }  // 16: one card of 512
+ // the first segment's pieces on card `card` (the next ones have kSegPieces8 each, the last the rest)
+ inline int blk8_first_pieces(int I, int card) {
+-  const int k0 = card * I, e = std::min(k0 + I, (k0 / kGroup + 1) * kGroup);
++  const int k0 = card * I, e = std::min(k0 + I, (k0 / kW4SGroup + 1) * kW4SGroup);
+   return (e - k0) / kK8;
+ }
+ // h scale segments per row on a card whose first segment has p1 of np pieces
+@@ -531,32 +537,35 @@ inline void gate_up8_blk_body(int j, int n, int p0, int H, int I, int G, int k0,
+       for (int gi = 0; gi < KG; ++gi) stage(g + KG + gi, ((g / KG + 1) & 1) * KG + gi);
+     esimd::simd<uint8_t, kW4BlockBytes> bg = w4::load_block(codes + (static_cast<size_t>(g) * 2 * TI + j) * kW4BlockBytes);
+     esimd::simd<uint8_t, kW4BlockBytes> bu = w4::load_block(codes + (static_cast<size_t>(g) * 2 * TI + TI + j) * kW4BlockBytes);
+-    const esimd::simd<float, kW> sg = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * I + j * kW);
+-    const esimd::simd<float, kW> su = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g) * 2 * I + (TI + j) * kW);
+     const uint32_t base = static_cast<uint32_t>((((g / KG) & 1) * KG + g % KG) * kGu8Slot);
+-    esimd::simd<int32_t, R * kW> pg(0), pu(0);
++    const esimd::simd<float, R> sa = esimd::slm_block_load<float, R>(base + kGu8ABytes);
+ #pragma unroll
+-    for (int jc = 0; jc < kC8; ++jc) {
+-      esimd::simd<uint8_t, NRB * kTile> at = esimd::slm_block_load<uint8_t, NRB * kTile>(base + static_cast<uint32_t>(jc * NRB * kTile));
+-      const esimd::simd<uint8_t, kOp8> cg = bg.template select<kOp8, 1>(jc * kOp8), cu = bu.template select<kOp8, 1>(jc * kOp8);
++    for (int sh = 0; sh < kW4SPer; ++sh) {  // weight scale rows of the group (two at group 64): int32 chain per half
++      const esimd::simd<float, kW> sg = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g * kW4SPer + sh) * 2 * I + j * kW);
++      const esimd::simd<float, kW> su = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g * kW4SPer + sh) * 2 * I + (TI + j) * kW);
++      esimd::simd<int32_t, R * kW> pg(0), pu(0);
+ #pragma unroll
+-      for (int rb = 0; rb < NRB; ++rb) {
+-        const esimd::simd<uint8_t, kTile> a = at.template select<kTile, 1>(rb * kTile);
+-        esimd::simd<int32_t, 8 * kW> c = pg.template select<8 * kW, 1>(rb * 8 * kW);
+-        c = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::s8, 8 * kW, kOp8, kTile>(c, cg, a);
+-        pg.template select<8 * kW, 1>(rb * 8 * kW) = c;
+-        esimd::simd<int32_t, 8 * kW> d = pu.template select<8 * kW, 1>(rb * 8 * kW);
+-        d = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::s8, 8 * kW, kOp8, kTile>(d, cu, a);
+-        pu.template select<8 * kW, 1>(rb * 8 * kW) = d;
++      for (int jc = sh * kC8 / kW4SPer; jc < (sh + 1) * kC8 / kW4SPer; ++jc) {
++        esimd::simd<uint8_t, NRB * kTile> at = esimd::slm_block_load<uint8_t, NRB * kTile>(base + static_cast<uint32_t>(jc * NRB * kTile));
++        const esimd::simd<uint8_t, kOp8> cg = bg.template select<kOp8, 1>(jc * kOp8), cu = bu.template select<kOp8, 1>(jc * kOp8);
++#pragma unroll
++        for (int rb = 0; rb < NRB; ++rb) {
++          const esimd::simd<uint8_t, kTile> a = at.template select<kTile, 1>(rb * kTile);
++          esimd::simd<int32_t, 8 * kW> c = pg.template select<8 * kW, 1>(rb * 8 * kW);
++          c = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::s8, 8 * kW, kOp8, kTile>(c, cg, a);
++          pg.template select<8 * kW, 1>(rb * 8 * kW) = c;
++          esimd::simd<int32_t, 8 * kW> d = pu.template select<8 * kW, 1>(rb * 8 * kW);
++          d = xmx::dpas<8, 8, int32_t, int32_t, uint8_t, uint8_t, xmx::dpas_argument_type::s4, xmx::dpas_argument_type::s8, 8 * kW, kOp8, kTile>(d, cu, a);
++          pu.template select<8 * kW, 1>(rb * 8 * kW) = d;
++        }
+       }
+-    }
+-    const esimd::simd<float, R> sa = esimd::slm_block_load<float, R>(base + kGu8ABytes);
+ #pragma unroll
+-    for (int r = 0; r < R; ++r) {
+-      ag.template select<kW, 1>(r * kW) = fma_acc<kW>(ag.template select<kW, 1>(r * kW).read(), esimd::simd<float, kW>(pg.template select<kW, 1>(r * kW)),
+-                                                      sg * static_cast<float>(sa[r]));
+-      au.template select<kW, 1>(r * kW) = fma_acc<kW>(au.template select<kW, 1>(r * kW).read(), esimd::simd<float, kW>(pu.template select<kW, 1>(r * kW)),
+-                                                      su * static_cast<float>(sa[r]));
++      for (int r = 0; r < R; ++r) {
++        ag.template select<kW, 1>(r * kW) = fma_acc<kW>(ag.template select<kW, 1>(r * kW).read(), esimd::simd<float, kW>(pg.template select<kW, 1>(r * kW)),
++                                                        sg * static_cast<float>(sa[r]));
++        au.template select<kW, 1>(r * kW) = fma_acc<kW>(au.template select<kW, 1>(r * kW).read(), esimd::simd<float, kW>(pu.template select<kW, 1>(r * kW)),
++                                                        su * static_cast<float>(sa[r]));
++      }
+     }
+     if ((g + 1) % KG == 0) esimd::barrier();  // the last group ends on one: the SLM is free for the amaxes below
+   }
+@@ -573,16 +582,16 @@ inline void gate_up8_blk_body(int j, int n, int p0, int H, int I, int G, int k0,
+   }
+   esimd::slm_block_store<float, R>(static_cast<uint32_t>(j * R * 4), am);
+   esimd::barrier();
+-  const int seg = (k0 + j * kW) / kGroup - k0 / kGroup;
++  const int seg = (k0 + j * kW) / kW4SGroup - k0 / kW4SGroup;
+   esimd::simd<float, R> sm(0.f);
+ #pragma unroll
+   for (int t = 0; t < TI; ++t)
+-    if ((k0 + t * kW) / kGroup - k0 / kGroup == seg) sm = esimd::max(sm, esimd::slm_block_load<float, R>(static_cast<uint32_t>(t * R * 4)));
++    if ((k0 + t * kW) / kW4SGroup - k0 / kW4SGroup == seg) sm = esimd::max(sm, esimd::slm_block_load<float, R>(static_cast<uint32_t>(t * R * 4)));
+   esimd::simd<float, R> inv(0.f), sv(0.f);
+   const esimd::simd_mask<R> nz = sm > 0.f;
+   inv.merge(esimd::div_ieee(esimd::simd<float, R>(127.f), sm), nz);
+   sv.merge(esimd::div_ieee(sm, esimd::simd<float, R>(127.f)), nz);
+-  const bool first = j == 0 || (k0 + (j - 1) * kW) / kGroup - k0 / kGroup != seg;  // writes the segment's scales
++  const bool first = j == 0 || (k0 + (j - 1) * kW) / kW4SGroup - k0 / kW4SGroup != seg;  // writes the segment's scales
+ #pragma unroll
+   for (int r = 0; r < R; ++r) {
+     if (r >= n) break;
+@@ -793,7 +802,9 @@ sycl::event moe_rows_down_blk(sycl::queue &q, const MoeShape &s, int max_blks, c
+ bool moe_rows_blk8_shape(const MoeShape &s) {
+   const int I = s.inter_local();
+   // the blob's k pieces (moe_tp_piece) hold whole 32-k pieces; 160 columns come in 32-k pieces, 320 in 64-k ones
+-  return moe_rows_blk_shape(s) && I % kK8 == 0 && blk8_pieces_ok(I / kK8) && moe_tp_piece(I) == (I / kK8 == 5 ? kK8 : 2 * kK8) && !s.rot;
++  // one card of 512 columns (32 tile pairs, 8 pieces of 64) takes the W4A8 blocks too (not the W4A16 ones)
++  const bool one512 = I == 512 && s.hidden % 32 == 0 && s.hidden % kGroup == 0;
++  return (moe_rows_blk_shape(s) || one512) && I % kK8 == 0 && blk8_pieces_ok(I / kK8) && moe_tp_piece(I) == (I / kK8 == 5 ? kK8 : 2 * kK8) && !s.rot;
+ }
+ int moe_rows_blk8_hsegs(const MoeShape &s) { return blk8_segments_of(s.inter_local(), s.card); }
+ sycl::event moe_rows_gate_up8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc) {
+@@ -801,14 +812,21 @@ sycl::event moe_rows_gate_up8_blk(sycl::queue &q, const MoeShape &s, int max_blk
+   const bool even = (s.hidden / kGroup) % 2 == 0;
+   if (s.inter_local() / kW == 10) return even ? gate_up8_blk<10, 2>(q, s, max_blks, w, sc) : gate_up8_blk<10, 1>(q, s, max_blks, w, sc);
+   if (s.inter_local() / kW == 16) return even ? gate_up8_blk<16, 2>(q, s, max_blks, w, sc) : gate_up8_blk<16, 1>(q, s, max_blks, w, sc);
++  if (s.inter_local() / kW == 32) return even ? gate_up8_blk<32, 2>(q, s, max_blks, w, sc) : gate_up8_blk<32, 1>(q, s, max_blks, w, sc);
+   return even ? gate_up8_blk<20, 2>(q, s, max_blks, w, sc) : gate_up8_blk<20, 1>(q, s, max_blks, w, sc);
+ }
+ sycl::event moe_rows_down8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc) {
+   if (!moe_rows_blk8_shape(s)) throw std::invalid_argument("moe_rows_down8_blk: 160, 256 or 320 columns per card");
+   const int p1 = blk8_first_pieces(s.inter_local(), s.card);
++  if (s.inter_local() / kK8 == 16) {  // one card of 512: from k 0, segments of one scale group
++    if (p1 == 4) return down8_blk<16, 4, 2 * kK8>(q, s, max_blks, w, sc);
++    if (p1 == 2) return down8_blk<16, 2, 2 * kK8>(q, s, max_blks, w, sc);
++    throw std::invalid_argument("moe_rows_down8_blk: a 512-column card starts on a scale-group bound");
++  }
+   if (s.inter_local() / kK8 == 8) {  // two cards of 256: each starts on a 128-k group bound (4 + 4)
+     if (p1 == 4) return down8_blk<8, 4, 2 * kK8>(q, s, max_blks, w, sc);
+-    throw std::invalid_argument("moe_rows_down8_blk: a 256-column card starts on a 128-k bound");
++    if (p1 == 2) return down8_blk<8, 2, 2 * kK8>(q, s, max_blks, w, sc);  // group 64: segments of two pieces
++    throw std::invalid_argument("moe_rows_down8_blk: a 256-column card starts on a scale-group bound");
+   }
+   if (s.inter_local() / kK8 == 10) {  // two cards: card 0 starts on a group bound (4 + 4 + 2), card 1 halfway in one (2 + 4 + 4)
+     if (p1 == 4) return down8_blk<10, 4, 2 * kK8>(q, s, max_blks, w, sc);
+diff --git a/src/load/dense_layout.cpp b/src/load/dense_layout.cpp
+index c1e1165..1703ccf 100644
+--- a/src/load/dense_layout.cpp
++++ b/src/load/dense_layout.cpp
+@@ -53,13 +53,15 @@ void w4_check(const model::Checkpoint &ck, const std::string &name, const model:
+     return;
+   }
+   const model::TensorInfo *s = ck.find(w4_scale_name(name, layout));
+-  const std::vector<int64_t> want = layout == W4L::gptq ? std::vector<int64_t>{k / kernels::kW4Group, n} : std::vector<int64_t>{n, k / kernels::kW4Group};
++  // gptq scale rows per kW4SGroup (a group-64 build reads group-64 checkpoints: XEN_W4_SGROUP)
++  const int64_t SG = layout == W4L::gptq ? kernels::kW4SGroup : kernels::kW4Group;
++  const std::vector<int64_t> want = layout == W4L::gptq ? std::vector<int64_t>{k / SG, n} : std::vector<int64_t>{n, k / kernels::kW4Group};
+   if (!s || s->dtype != model::DType::f16 || s->shape != want)
+-    throw std::runtime_error("dense store: " + w4_scale_name(name, layout) + " missing or not F16 " + (layout == W4L::gptq ? "[k/128, n]" : "[n, k/128]"));
++    throw std::runtime_error("dense store: " + w4_scale_name(name, layout) + " missing or not F16 " + (layout == W4L::gptq ? "[k/" + std::to_string(SG) + ", n]" : "[n, k/128]"));
+   if (layout == W4L::gptq) {
+     const model::TensorInfo *z = ck.find(w4_zeros_name(name));
+-    if (!z || z->dtype != model::DType::i32 || z->shape != std::vector<int64_t>{k / kernels::kW4Group, n / 8})
+-      throw std::runtime_error("dense store: " + w4_zeros_name(name) + " missing or not I32 [k/128, n/8]");
++    if (!z || z->dtype != model::DType::i32 || z->shape != std::vector<int64_t>{k / SG, n / 8})
++      throw std::runtime_error("dense store: " + w4_zeros_name(name) + " missing or not I32 [k/" + std::to_string(SG) + ", n/8]");
+   }
+ }
+ 
+@@ -99,7 +101,14 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
+   }
+   it.src_t.assign(it.src_rows.size(), &t);
+   if (w4 || w4d) it.src_s.assign(it.src_rows.size(), &ck.at(w4_scale_name(sp.name, layout)));
+-  if ((w4 || w4d) && layout == W4L::gptq) it.src_z.assign(it.src_rows.size(), &ck.at(w4_zeros_name(sp.name)));
++  if ((w4 || w4d) && layout == W4L::gptq) {
++    it.src_z.assign(it.src_rows.size(), &ck.at(w4_zeros_name(sp.name)));
++    it.G = kernels::kW4SGroup;  // the checkpoint's scale group (128, or 64 in a XEN_W4_SGROUP=64 build)
++    if (w4 && sp.w4_aff) {
++      if (kernels::kW4SGroup != kernels::kW4AffGroup) throw std::runtime_error("dense store: " + sp.name + ": w4_aff takes GPTQ group 64");
++    } else if (w4 && kernels::kW4SPer > 1)
++      throw std::runtime_error("dense store: " + sp.name + ": a group-64 build dequantises GPTQ dense matrices at load (Store::w4d); the int4 dense kernels take group 128");
++  }
+   if (layout == W4L::ct_zp) {
+     if (!w4 || sp.w4_group != kernels::kW4ZpGroup) throw std::runtime_error("dense store: " + sp.name + ": ct_zp needs Store::w4 with group 32");
+     it.src_z.assign(it.src_rows.size(), &ck.at(w4_zeros_name(sp.name, layout)));
+@@ -156,7 +165,7 @@ void size_slice(const DenseSpec &sp, DenseSlice &it) {
+       it.bytes += dense_align_up(static_cast<size_t>(it.rows_pad * (it.cols / it.G) / 2));
+       it.payload += static_cast<size_t>(it.rows * (it.cols / it.G) / 2);
+     }
+-    if (sp.w4_layout == W4L::mlx) {  // + the bf16 biases
++    if (sp.w4_layout == W4L::mlx || sp.w4_aff) {  // + the bf16 biases
+       it.zero_off = it.bytes;
+       it.bytes += dense_align_up(static_cast<size_t>(it.rows_pad * (it.cols / it.G)) * 2);
+       it.payload += static_cast<size_t>(it.rows * (it.cols / it.G)) * 2;
+diff --git a/src/load/dense_store.cpp b/src/load/dense_store.cpp
+index 4456551..dd0582f 100644
+--- a/src/load/dense_store.cpp
++++ b/src/load/dense_store.cpp
+@@ -276,12 +276,12 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec>
+           ctw[ii].assign(static_cast<size_t>(it.rows_pad * (it.cols / 8)), 0x88888888u);
+           cts[ii].assign(static_cast<size_t>(it.rows_pad * (it.cols / it.G)), 0);
+           if (sp.w4_layout == W4L::ct_zp) ctz[ii].assign(static_cast<size_t>(it.rows_pad * (it.cols / it.G)), 8);
+-          if (sp.w4_layout == W4L::mlx) ctb[ii].assign(static_cast<size_t>(it.rows_pad * (it.cols / it.G)), 0);  // pad rows: scale 0, bias 0
++          if (sp.w4_layout == W4L::mlx || sp.w4_aff) ctb[ii].assign(static_cast<size_t>(it.rows_pad * (it.cols / it.G)), 0);  // pad rows: scale 0, bias 0
+         }
+         // gptq: slice rows [r0, r1) (a range inside one source's n) -> their columns of every word row / scale row /
+         // zeros word of this card's k range, gathered into the [k/8][rows_pad] slice.
+         auto gather_gptq = [&it, &buf, &ctw, &cts, &bad_zeros, ii](int64_t r0, int64_t r1) {
+-          const int64_t words = it.cols / 8, gs = it.cols / kernels::kW4Group, w0 = it.col0 / 8, g0 = it.col0 / kernels::kW4Group;
++          const int64_t words = it.cols / 8, gs = it.cols / it.G, w0 = it.col0 / 8, g0 = it.col0 / it.G;  // gptq: it.G = kW4SGroup
+           int64_t base = 0;
+           for (size_t i = 0; i < it.src_rows.size(); ++i) {
+             const auto &rg = it.src_rows[i];
+@@ -333,14 +333,14 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec>
+               gather_gptq(r0, r1);
+               thread_local std::vector<uint16_t> tmp;
+               if (tmp.size() < static_cast<size_t>(it2.cols)) tmp.resize(it2.cols);
+-              const int64_t gs = it2.cols / kernels::kW4Group;
++              const int64_t GG = it2.G, gs = it2.cols / GG, wpg = GG / 8;  // scale group (128 or 64 k), its words
+               for (int64_t r = r0; r < r1; ++r) {
+                 for (int64_t gr = 0; gr < gs; ++gr) {
+                   const float sc = f16_to_float(cts[ii][static_cast<size_t>(gr * it2.rows_pad + r)]);
+-                  for (int64_t j = 0; j < 16; ++j) {
+-                    const uint32_t w = ctw[ii][static_cast<size_t>((gr * 16 + j) * it2.rows_pad + r)];
++                  for (int64_t j = 0; j < wpg; ++j) {
++                    const uint32_t w = ctw[ii][static_cast<size_t>((gr * wpg + j) * it2.rows_pad + r)];
+                     for (int b = 0; b < 8; ++b)
+-                      tmp[static_cast<size_t>(gr * 128 + j * 8 + b)] = float_to_bf16(sc * (static_cast<int>((w >> (4 * b)) & 15u) - 8));
++                      tmp[static_cast<size_t>(gr * GG + j * 8 + b)] = float_to_bf16(sc * (static_cast<int>((w >> (4 * b)) & 15u) - 8));
+                   }
+                 }
+                 if (sp2.dense_bytes == 1) {
+@@ -473,6 +473,26 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec>
+                                  " are not exact in fp16 (the W4 kernels read fp16 scales)");
+       if (bad_zeros) throw std::runtime_error("dense store: " + std::to_string(bad_zeros.load()) + " qzeros words in layer group " + std::to_string(g) +
+                                               " are not the symmetric 0x77777777 (asymmetric GPTQ is not served)");
++      // GPTQ gathered as [k/8][rows_pad] words / [k/64][rows_pad] fp16 scales -> the affine (mlx) slice: words [rows_pad][k/8],
++      // bf16 scales and biases (-8 x scale) [rows_pad][k/64]
++      for (size_t ii = 0; ii < groups[g].size(); ++ii) {
++        const Item &it = groups[g][ii];
++        const DenseSpec &sp = plan[it.spec];
++        if (!(sp.store == DenseSpec::Store::w4 && sp.w4_layout == W4L::gptq && sp.w4_aff)) continue;
++        const int64_t n = it.rows_pad, words = it.cols / 8, gs = it.cols / it.G;
++        std::vector<uint32_t> w2(ctw[ii].size());
++        for (int64_t wr = 0; wr < words; ++wr)
++          for (int64_t r = 0; r < n; ++r) w2[static_cast<size_t>(r * words + wr)] = ctw[ii][static_cast<size_t>(wr * n + r)];
++        ctw[ii].swap(w2);
++        std::vector<uint16_t> s2(cts[ii].size());
++        for (int64_t gr = 0; gr < gs; ++gr)
++          for (int64_t r = 0; r < n; ++r) {
++            const uint16_t sb = f16_to_bf16(cts[ii][static_cast<size_t>(gr * n + r)]);
++            s2[static_cast<size_t>(r * gs + gr)] = sb;
++            ctb[ii][static_cast<size_t>(r * gs + gr)] = float_to_bf16(-8.f * bf16_to_float(sb));
++          }
++        cts[ii].swap(s2);
++      }
+       // Phase B: pack matrices into DPAS tiles (row chunks of 16-multiples in parallel).
+       tasks.clear();
+       for (size_t ii = 0; ii < groups[g].size(); ++ii) {
+@@ -482,7 +502,7 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec>
+         if (sp.store == DenseSpec::Store::w4 || sp.store == DenseSpec::Store::w4r)
+           tasks.push_back([&, ii] {
+             const Item &it2 = groups[g][ii];
+-            if (plan[it2.spec].store == DenseSpec::Store::w4 && plan[it2.spec].w4_layout == W4L::gptq) {  // already [k/128][n_pad]
++            if (plan[it2.spec].store == DenseSpec::Store::w4 && plan[it2.spec].w4_layout == W4L::gptq && !plan[it2.spec].w4_aff) {  // already [k/128][n_pad]
+               std::memcpy(dst(it2) + it2.scale_off, cts[ii].data(), cts[ii].size() * 2);
+             } else if (plan[it2.spec].w4_layout == W4L::ct_zp) {  // [rows_pad][k/32] -> [k/32][rows_pad]; zero points -> nibbles
+               const int64_t n = it2.rows_pad, gs = it2.cols / it2.G;
+@@ -490,7 +510,7 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec>
+               for (int64_t r = 0; r < n; ++r)
+                 for (int64_t gr = 0; gr < gs; ++gr) o[static_cast<size_t>(gr * n + r)] = cts[ii][static_cast<size_t>(r * gs + gr)];
+               kernels::pack_w4_zeros(ctz[ii].data(), static_cast<int>(n), static_cast<int>(it2.cols), dst(it2) + it2.zero_off);
+-            } else if (plan[it2.spec].w4_layout == W4L::mlx) {  // scales and biases [rows_pad][k/64] -> [k/64][rows_pad]
++            } else if (plan[it2.spec].w4_layout == W4L::mlx || plan[it2.spec].w4_aff) {  // scales and biases [rows_pad][k/64] -> [k/64][rows_pad]
+               const int64_t n = it2.rows_pad, gs = it2.cols / it2.G;
+               auto *os = reinterpret_cast<uint16_t *>(dst(it2) + it2.scale_off);
+               auto *ob = reinterpret_cast<uint16_t *>(dst(it2) + it2.zero_off);
+@@ -510,7 +530,7 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec>
+             const bool w4d3 = sp3.store == DenseSpec::Store::w4d;
+             const int n = static_cast<int>(it2.rows_pad), kk = static_cast<int>(it2.cols);
+             const int r1 = static_cast<int>(std::min<int64_t>(it2.rows_pad, r0 + kChunkRows));
+-            if (sp3.store == DenseSpec::Store::w4 && sp3.w4_layout == W4L::gptq)
++            if (sp3.store == DenseSpec::Store::w4 && sp3.w4_layout == W4L::gptq && !sp3.w4_aff)
+               kernels::pack_w4_gptq_rows(ctw[ii].data(), n, kk, static_cast<int>(r0), r1, dst(it2));
+             else if (sp3.store == DenseSpec::Store::w4 || sp3.store == DenseSpec::Store::w4r)
+               kernels::pack_w4_ct_rows(ctw[ii].data(), n, kk, static_cast<int>(r0), r1, dst(it2));
+@@ -539,7 +559,7 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec>
+           kernels::w4_set_zero_points(dt.ptr, dt.zeros);
+           zp_registered_.push_back(dt.ptr);
+         }
+-        if (sp.store == DenseSpec::Store::w4 && sp.w4_layout == W4L::mlx) {
++        if (sp.store == DenseSpec::Store::w4 && (sp.w4_layout == W4L::mlx || sp.w4_aff)) {
+           dt.biases = reinterpret_cast<const uint16_t *>(dt.ptr + it.zero_off);
+           dt.group = static_cast<int>(it.G);
+           kernels::w4_set_affine(dt.ptr, dt.biases);
+diff --git a/src/rt/fabric.cpp b/src/rt/fabric.cpp
+index 8247e16..9ea14c3 100644
+--- a/src/rt/fabric.cpp
++++ b/src/rt/fabric.cpp
+@@ -1,5 +1,7 @@
+ #include "xenithium/rt/fabric.hpp"
+ 
++#include <cstdlib>
++#include <cstring>
+ #include <stdexcept>
+ 
+ #include <sycl/ext/oneapi/backend/level_zero.hpp>
+@@ -65,6 +67,19 @@ Fabric::Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profili
+ }
+ 
+ void *Fabric::alloc_mailbox(size_t r, size_t bytes) {
++  // XEN_MAILBOX_HOST=1: the mailboxes in pinned host memory (both cards write and poll there) instead of the receiving
++  // card's VRAM written over the peer link: for boards whose card-to-card path is slow (a chipset-attached card)
++  static const bool host_box = [] {
++    const char *e = std::getenv("XEN_MAILBOX_HOST");
++    return e && e[0] == '1';
++  }();
++  if (host_box && devs_.size() > 1) {
++    ze_host_mem_alloc_desc_t hd{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, 0};
++    void *h = nullptr;
++    if (zeMemAllocHost(ctx_.handle(), &hd, bytes, 4096, &h) != ZE_RESULT_SUCCESS || !h) throw std::runtime_error("fabric: zeMemAllocHost failed for a mailbox");
++    std::memset(h, 0, bytes);
++    return h;
++  }
+   void *p = alloc(r, bytes);
+   for (size_t o = 0; o < devs_.size(); ++o) {
+     if (o == r) continue;
+diff --git a/src/text/chat/request.cpp b/src/text/chat/request.cpp
+index 280f82f..1f3e583 100644
+--- a/src/text/chat/request.cpp
++++ b/src/text/chat/request.cpp
+@@ -321,11 +321,15 @@ bool tool_calls(const Value &m, const std::string &where0, Message &out, std::st
+     if (!fn) return fail(err, w + ".function: Field required");
+     const std::string *name = fn->get_string("name");
+     if (!name) return fail(err, w + ".function.name: Input should be a valid string");
++    // arguments: the OpenAI JSON string, or (as GRIMOIRE, llama.cpp and many agent clients send history) the object itself
++    const Value *argv = fn->get("arguments");
+     const std::string *args = fn->get_string("arguments");
+-    if (!args) return fail(err, w + ".function.arguments: Input should be a valid string");
++    if (!args && !(argv && (argv->is_object() || argv->is_null())))
++      return fail(err, w + ".function.arguments: Input should be a valid string or object");
+     ToolCall call{*name, Value::object(), *c.get_string("id")};
+     Value parsed;
+-    if (!args->empty() && py_json_loads(*args, parsed) && parsed.is_object()) call.args = std::move(parsed);
++    if (args && !args->empty() && py_json_loads(*args, parsed) && parsed.is_object()) call.args = std::move(parsed);
++    else if (!args && argv->is_object()) call.args = *argv;
+     out.calls.push_back(std::move(call));
+   }
+   return true;

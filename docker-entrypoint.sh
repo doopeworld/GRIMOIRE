@@ -36,6 +36,45 @@ if [ "${GRIMOIRE_XEN_ENGINE:-0}" = 1 ]; then
     cd /opt/xenithium || exit 2
 fi
 
+# GRIMOIRE_QWEN4=1 (v1.10.25): Qwen4-35B-A3B (urakozz W4A16 g64 + DFlash2 drafter) on Xenithium b088533 + GRIMOIRE's
+# group-64 / layer-split / host-wire changes (/grimoire/xen/qwen4).  GRIMOIRE_QWEN4_MODE = split (default: two B70s,
+# layers split 19/21, fastest prompts) | tp2 (two B70s, tensor parallel, fastest decode) | one (one card).
+# GRIMOIRE_QWEN4_SETTINGS = a settings file (default /grimoire/xen/qwen4/qwen4-<split|tp2>.env); extra args are passed on.
+if [ "${GRIMOIRE_QWEN4:-0}" = 1 ]; then
+    cd /opt/xenithium-qwen4 || exit 2
+    export PATH=/opt/xenithium-qwen4/build:$PATH LD_LIBRARY_PATH=/opt/xenithium-qwen4/build:$LD_LIBRARY_PATH
+    export ZE_FLAT_DEVICE_HIERARCHY=${ZE_FLAT_DEVICE_HIERARCHY:-FLAT} ZE_ENABLE_PCI_ID_DEVICE_ORDER=${ZE_ENABLE_PCI_ID_DEVICE_ORDER:-1} \
+           XEN_PLE_RESIDENT=${XEN_PLE_RESIDENT:-1} SYCL_CACHE_PERSISTENT=${SYCL_CACHE_PERSISTENT:-0}
+    mode=${GRIMOIRE_QWEN4_MODE:-split}
+    case "$mode" in
+        split) set_file=qwen4-split.env; tp="--tp 1 --card 0" ;;
+        one)   set_file=qwen4-one.env;   tp="--tp 1 --card 0" ;;
+        tp2)   set_file=qwen4-tp2.env;   tp="--tp 2"; export XEN_MAILBOX_HOST=${XEN_MAILBOX_HOST:-1} ;;
+        *) echo "GRIMOIRE_QWEN4_MODE=$mode: split | tp2 | one" >&2; exit 2 ;;
+    esac
+    settings="${GRIMOIRE_QWEN4_SETTINGS:-/grimoire/xen/qwen4/$set_file}"
+    # The PLE n-gram table is read in place a few rows per token: from a disk that costs ~35% of the decode speed.
+    # Unless XEN_PLE_DIR is given, copy the model's ple-int8-*.safetensors (~21 GB) into /dev/shm/ple-xen once
+    # (run the container with --shm-size=24g, or mount a host RAM folder at /dev/shm/ple-xen).
+    if [ -z "${XEN_PLE_DIR:-}" ] && [ "${GRIMOIRE_QWEN4_PLE_RAM:-1}" = 1 ]; then
+        model=$(sed -n 's/^XEN_MODEL=//p' "$settings" | tail -1); model=${XEN_MODEL:-$model}
+        need=$(du -sLk "$model"/ple-int8-*.safetensors 2>/dev/null | awk '{s+=$1} END {print s+0}')
+        have=$(du -sLk /dev/shm/ple-xen/ple-int8-*.safetensors 2>/dev/null | awk '{s+=$1} END {print s+0}')
+        free=$(df -k --output=avail /dev/shm | tail -1)
+        if [ "$need" -gt 0 ] && [ "$have" = "$need" ]; then
+            export XEN_PLE_DIR=/dev/shm/ple-xen
+        elif [ "$need" -gt 0 ] && [ "$free" -gt $((need + 1048576)) ]; then
+            echo "qwen4: copying the PLE table ($((need / 1048576)) GiB) into /dev/shm/ple-xen"
+            mkdir -p /dev/shm/ple-xen && cp -L "$model"/ple-int8-*.safetensors /dev/shm/ple-xen/ && export XEN_PLE_DIR=/dev/shm/ple-xen
+        elif [ "$need" -gt 0 ]; then
+            echo "qwen4: WARNING /dev/shm has $((free / 1048576)) GiB free, the PLE table needs $((need / 1048576)): it is read from disk (slower decode); use --shm-size=24g" >&2
+        fi
+    fi
+    [ "${1:-server}" = server ] && shift
+    # shellcheck disable=SC2086
+    exec /opt/xenithium-qwen4/build/xenithium-server --settings "$settings" $tp "$@"
+fi
+
 case "${1:-server}" in
     server)
         shift
