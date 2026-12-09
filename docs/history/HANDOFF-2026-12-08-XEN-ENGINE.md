@@ -46,6 +46,7 @@ batch engine, qwen38 model on both cards in one process, its kernels), linked in
 | + host mailbox (run77, opt-in) | 2,310 | 188.6 | 124.5 |
 | 12-09 run76 config again, cold cache, table on disk (run78) | 1,983 | 173.6 | 113.7 |
 | + PLE int8 table in RAM (run79) | 2,327 | 186.5 | 119.3 |
+| Xenithium clean, same day (run80) | 1,528 | 173.2 | 115.9 |
 
 Notes: llama-benchy's own pp_throughput is broken for these servers (millions tok/s): use e2e_ttft.
 The old Xenithium figure 150.9 / 105.4 had XEN_DEC_PROFILE=1 on: invalid.
@@ -53,8 +54,7 @@ The old Xenithium figure 150.9 / 105.4 had XEN_DEC_PROFILE=1 on: invalid.
 
 ## Next steps (in order)
 
-1. DONE 12-09 (0003): PLE table in RAM. Prose 119.3 in run79 is under Xenithium's 122.7 (12-08); prose-story 90.4 is
-   the outlier (others 119-140).
+1. DONE 12-09 (0003): PLE table in RAM. Same day vs Xenithium (run80): ahead on all three.
 2. Compare the remaining results with Xenithium: several users (c4 / c8), one card, long context.
 3. Release v1.10.24: image on Xenithium's runtime, AOT bmg (check G21 too), Xenithium W4A16 checkpoint documented,
    validation, upload.
