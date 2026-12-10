@@ -693,9 +693,9 @@ answers are not token-identical to the default, so treat it as a throughput opti
 ### 1. Get the image
 
 ```
-curl -fLO https://github.com/doopeworld/GRIMOIRE/releases/download/v1.10.17/grimoire-b70-v1.10.17.tar.gz
-docker load -i grimoire-b70-v1.10.17.tar.gz
-docker tag grimoire-b70:v1.10.17 grimoire-b70:latest    # the commands below use :latest
+curl -fLO https://github.com/doopeworld/GRIMOIRE/releases/download/v1.10.21/grimoire-b70-v1.10.21.tar.gz
+docker load -i grimoire-b70-v1.10.21.tar.gz
+docker tag grimoire-b70:v1.10.21 grimoire-b70:latest    # the commands below use :latest
 ```
 
 v1.10.15 ([above](#v11015-concurrent-qwen38-27b-serving)) updates concurrent serving and reply matching. v1.10.14 ([above](#v11014-inkling-2-mini-with-the-dflash2-drafter)) drafts Inkling 2 Mini with DFlash2 (BetterBench on
