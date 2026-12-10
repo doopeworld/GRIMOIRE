@@ -36,22 +36,41 @@ if [ "${GRIMOIRE_XEN_ENGINE:-0}" = 1 ]; then
     cd /opt/xenithium || exit 2
 fi
 
-# GRIMOIRE_QWEN4=1 (v1.10.25): Qwen4-35B-A3B (urakozz W4A16 g64 + DFlash2 drafter) on Xenithium b088533 + GRIMOIRE's
-# group-64 / layer-split / host-wire changes (/grimoire/xen/qwen4).  GRIMOIRE_QWEN4_MODE = split (default: two B70s,
-# layers split 19/21, fastest prompts) | tp2 (two B70s, tensor parallel, fastest decode) | one (one card).
-# GRIMOIRE_QWEN4_SETTINGS = a settings file (default /grimoire/xen/qwen4/qwen4-<split|tp2>.env); extra args are passed on.
+# Qwen4 on Xenithium b088533 with GRIMOIRE's group-64 changes and DFlash2.
+# GRIMOIRE_QWEN4_WEIGHTS=w8a16 selects the GPTQ INT8 checkpoint in split or tp2 mode.
+# GRIMOIRE_QWEN4_WEIGHTS=w4a16 (default) offers split, tp2, or one.
+# GRIMOIRE_QWEN4_SETTINGS overrides the preset. Extra args are passed on.
 if [ "${GRIMOIRE_QWEN4:-0}" = 1 ]; then
     cd /opt/xenithium-qwen4 || exit 2
     export PATH=/opt/xenithium-qwen4/build:$PATH LD_LIBRARY_PATH=/opt/xenithium-qwen4/build:$LD_LIBRARY_PATH
     export ZE_FLAT_DEVICE_HIERARCHY=${ZE_FLAT_DEVICE_HIERARCHY:-FLAT} ZE_ENABLE_PCI_ID_DEVICE_ORDER=${ZE_ENABLE_PCI_ID_DEVICE_ORDER:-1} \
            XEN_PLE_RESIDENT=${XEN_PLE_RESIDENT:-1} SYCL_CACHE_PERSISTENT=${SYCL_CACHE_PERSISTENT:-0}
-    mode=${GRIMOIRE_QWEN4_MODE:-split}
+    weights=${GRIMOIRE_QWEN4_WEIGHTS:-w4a16}
+    case "$weights" in
+        w4a16) mode=${GRIMOIRE_QWEN4_MODE:-split} ;;
+        w8a16)
+            mode=${GRIMOIRE_QWEN4_MODE:-split}
+            case "$mode" in
+                split|tp2) ;;
+                *) echo "qwen4: the W8A16 preset supports split or tp2" >&2; exit 2 ;;
+            esac ;;
+        *) echo "GRIMOIRE_QWEN4_WEIGHTS=$weights: w4a16 | w8a16" >&2; exit 2 ;;
+    esac
     case "$mode" in
         split) set_file=qwen4-split.env; tp="--tp 1 --card 0" ;;
         one)   set_file=qwen4-one.env;   tp="--tp 1 --card 0" ;;
         tp2)   set_file=qwen4-tp2.env;   tp="--tp 2"; export XEN_MAILBOX_HOST=${XEN_MAILBOX_HOST:-1} ;;
         *) echo "GRIMOIRE_QWEN4_MODE=$mode: split | tp2 | one" >&2; exit 2 ;;
     esac
+    if [ "$weights" = w8a16 ]; then
+        case "$mode" in
+            split)
+                set_file=qwen4-w8a16-split.env
+                export XEN_PIPE_SHARD_WEIGHTS=1 XEN_PIPE_SPLIT=${XEN_PIPE_SPLIT:-20} XEN_PIPE_FRONT=${XEN_PIPE_FRONT:-1}
+                ;;
+            tp2) set_file=qwen4-w8a16.env ;;
+        esac
+    fi
     settings="${GRIMOIRE_QWEN4_SETTINGS:-/grimoire/xen/qwen4/$set_file}"
     # The PLE n-gram table is read in place a few rows per token: from a disk that costs ~35% of the decode speed.
     # Unless XEN_PLE_DIR is given, copy the model's ple-int8-*.safetensors (~21 GB) into /dev/shm/ple-xen once

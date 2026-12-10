@@ -1,0 +1,12 @@
+# Build the engine from Xenithium b088533 plus the two patches in tools/xen/qwen4.
+# The default engine image tag corresponds to a -DXEN_W4_SGROUP=64 build.
+ARG XEN_QWEN4_ENGINE=xenithium:b088533-gptq8
+FROM ${XEN_QWEN4_ENGINE} AS engine
+FROM grimoire-b70:v1.10.26
+COPY --from=engine /opt/xenithium/build/xenithium-server /opt/xenithium-qwen4/build/
+COPY --from=engine /opt/xenithium/build/libxenithium_kernels_xl.so /opt/xenithium-qwen4/build/
+COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY tools/xen/qwen4 /grimoire/xen/qwen4
+RUN test -x /opt/xenithium-qwen4/build/xenithium-server
+LABEL org.opencontainers.image.version=v1.10.27 \
+      org.grimoire.branch=qwen4-w8a16

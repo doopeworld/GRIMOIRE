@@ -1,0 +1,2034 @@
+diff --git a/include/xenithium/arch/qwen38/arch.hpp b/include/xenithium/arch/qwen38/arch.hpp
+index e5890d3..2e77f01 100644
+--- a/include/xenithium/arch/qwen38/arch.hpp
++++ b/include/xenithium/arch/qwen38/arch.hpp
+@@ -67,7 +67,7 @@ struct Config {
+   //         scale per kernels::kFp8Block square), the trunk BF16; the W8A16 kernels (kernels/moe/moe_fp8.hpp) serve
+   //         it as the quality reference: tensor-parallel experts, no W4A8, no rotation, steps of at most 32 rows.
+   //   bf16  no quantization_config: fused BF16 experts, the bake's input (validate() checks the fused tensors).
+-  enum class ExpertFormat : uint8_t { int4, fp8, bf16 };
++  enum class ExpertFormat : uint8_t { int4, int8, fp8, bf16 };
+   ExpertFormat experts_format = ExpertFormat::int4;
+   int w_bits = 0, w_group = 0;  // int4: 4 / 128; fp8: 8 / kernels::kFp8Block (the group checks hold for both)
+   bool w_sym = false;
+@@ -76,6 +76,8 @@ struct Config {
+   // bake); 16 (absent) = bf16 activations (the GPTQ / AutoRound W4A16 export). Picks the decode MoE numerics by default.
+   int act_bits = 16;
+   bool w_rotate = false;  // quantization_config.xenithium_rotation == "hadamard-x128-h64"
++  bool int8_experts() const { return experts_format == ExpertFormat::int8; }
++  bool byte_experts() const { return fp8_experts() || int8_experts(); }
+   bool fp8_experts() const { return experts_format == ExpertFormat::fp8; }
+ 
+   int64_t bos = -1;
+diff --git a/include/xenithium/arch/qwen38/expert_store.hpp b/include/xenithium/arch/qwen38/expert_store.hpp
+index 810288b..3d3c30c 100644
+--- a/include/xenithium/arch/qwen38/expert_store.hpp
++++ b/include/xenithium/arch/qwen38/expert_store.hpp
+@@ -63,7 +63,7 @@ class ExpertStore {
+   // tp: every card holds its 1/cards of every expert (kernels::moe_tp_layout), hot or cold together.
+   // FP8 experts (Config::fp8_experts): each card's blob packed straight from the checkpoint's per-expert tensors
+   // (pack_expert_fp8, kernels::fp8_expert_layout); TP only, no prepacked native blobs.
+-  ExpertStore(Fabric &fabric, const Config &cfg, bool tp = false);
++  ExpertStore(Fabric &fabric, const Config &cfg, bool tp = false, int first_layer = 0, int end_layer = -1);
+   ExpertStore(const ExpertStore &) = delete;
+   ExpertStore &operator=(const ExpertStore &) = delete;
+   ~ExpertStore();
+@@ -80,6 +80,7 @@ class ExpertStore {
+   int per_card() const { return per_card_; }      // blobs each card holds per layer (EP: owned experts; TP: all)
+   bool tp() const { return tp_; }
+   size_t stride() const { return stride_; }       // bytes per blob on a card
++  bool has_layer(int layer) const { return layer >= first_layer_ && layer < end_layer_; }
+   int owner(int expert) const { return expert / per_card_; }
+   // Number of hot experts of (card, layer).
+   int hot_count(int card, int layer) const { return hot_[idx(card, layer)]; }
+@@ -112,8 +113,9 @@ class ExpertStore {
+   bool tp_ = false;
+   kernels::MoeBlobLayout tp_lay_;
+   bool fp8_ = false;                     // Config::fp8_experts
+-  kernels::Fp8ExpertLayout fp8_lay_;
++  kernels::ByteExpertLayout byte_lay_;
+   size_t stride_ = 0;
++  int first_layer_ = 0, end_layer_ = 0;
+   int cards_ = 0, layers_ = 0, experts_ = 0, per_card_ = 0;
+   std::vector<int> hot_;                 // [card][layer] hot count
+   std::vector<uint8_t> is_hot_;          // [layer][expert]
+diff --git a/include/xenithium/arch/qwen38/experts.hpp b/include/xenithium/arch/qwen38/experts.hpp
+index 27ff2fd..8a19cf2 100644
+--- a/include/xenithium/arch/qwen38/experts.hpp
++++ b/include/xenithium/arch/qwen38/experts.hpp
+@@ -42,6 +42,10 @@ std::vector<const model::TensorInfo *> expert_tensors(const model::Checkpoint &c
+ void pack_expert(const ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, int layer, int expert,
+                  uint8_t *out);
+ 
++std::vector<const model::TensorInfo *> expert_tensors_gptq(const model::Checkpoint &ck, const std::string &prefix, int expert);
++void pack_expert_int8(const kernels::ByteExpertLayout &lay, std::span<const model::TensorInfo *const, 9> tensors,
++                      std::span<const uint8_t *const, 9> data, int card, uint8_t *out);
++
+ std::string expert_name(int layer, int expert, const char *proj, const char *part);
+ 
+ // The host bytes the load's early expert reader holds for one MoE layer read ahead of its packing (every routed
+diff --git a/include/xenithium/arch/qwen38/model.hpp b/include/xenithium/arch/qwen38/model.hpp
+index bc6e348..c6b5214 100644
+--- a/include/xenithium/arch/qwen38/model.hpp
++++ b/include/xenithium/arch/qwen38/model.hpp
+@@ -167,6 +167,8 @@ struct ModelOptions {
+   // cards compute. The table's bytes either way.
+   bool ple_read_ahead = true;
+   bool verify_experts = false;        // hash every expert blob at load and verify after
++  int first_expert_layer = 0, end_expert_layer = -1;  // target layer range of a split stage
++  bool pipe_front_dflash = false;    // verify DFlash rows on the front, which does not load the drafter
+   std::vector<double> hot_rank;       // routing counts [layer][expert] for the hot placement; empty = even split
+   // The hot-expert ranking recorded while serving (model/route_record.hpp). Read at load when it exists (the placement,
+   // unless hot_rank is given), counted on the cards from the decode steps' routes and written every rank_every_s
+@@ -609,6 +611,8 @@ class Model {
+   void pipe_state_in(int slot, int split, const void *host, const Model &front);
+   void pipe_skip_ple(bool on) { pf_skip_ple_ = on; }
+   void *pipe_alloc_host(size_t bytes);
++  void set_pipe_decode_buffer(void *host) { pipe_decode_host_ = host; }
++  bool pipe_split_weights() const { return opt_.first_expert_layer != 0 || opt_.end_expert_layer >= 0; }
+   // Runs `rows` (1..4) tokens at the current position and waits for both cards. Throws when the
+   // capacity is exceeded.
+   void step(const int32_t *tokens, int rows);
+@@ -674,7 +678,8 @@ class Model {
+   // as prefill(tokens, n, {}, next_after) leaves it (bit for bit). Every part waits for both cards. Between the parts decode steps of
+   // OTHER slots may run; nothing else may (no other prefill, no step on this slot). prefill_abort()
+   // drops a pending call (the slot's state is then undefined: begin_sequence before reuse).
+-  void prefill_begin(const int32_t *tokens, int n, int32_t next_after = -1);
++  void prefill_begin(const int32_t *tokens, int n, int32_t next_after = -1,
++                     const std::function<void(int, int)> &on_rows = {});
+   bool prefill_advance(int layers);
+   bool prefill_pending() const { return pf_run_ != nullptr; }
+   void prefill_abort();
+@@ -1202,6 +1207,10 @@ class Model {
+   void *snap_stage_[kMaxCards] = {};
+   int32_t *fork_pages_[kMaxCards] = {};
+   std::vector<std::pair<void *, size_t>> pipe_pieces(int slot, int split) const;
++  void *pipe_decode_host_ = nullptr;
++  int first_layer() const { return opt_.first_expert_layer; }
++  int end_layer() const { return opt_.end_expert_layer < 0 ? cfg_.layers : opt_.end_expert_layer; }
++  bool owns_layer(int l) const { return first_layer() <= l && l < end_layer(); }
+   std::vector<std::pair<void *, size_t>> snap_pieces(int c, int slot) const;  // the slot's state buffers on card c
+   void snap_copy(int slot, SnapRec &r, bool save);
+   int pf_run_slot() const;  // prefill.cpp: the pending split call's slot, -1 = none
+diff --git a/include/xenithium/arch/qwen38/step_model.hpp b/include/xenithium/arch/qwen38/step_model.hpp
+index b54ec42..26aeb7f 100644
+--- a/include/xenithium/arch/qwen38/step_model.hpp
++++ b/include/xenithium/arch/qwen38/step_model.hpp
+@@ -64,7 +64,7 @@ class StepModelAdapter final : public core::StepModel {
+   // (serve.cpp prefill_part_ms 90), long prompts too, instead of the stall budget's calls.
+   bool prefill_long_parts() const override { return m_.cards() == 4; }
+   void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) override;
+-  bool prefill_advance(int layers) override { drain(); return m_.prefill_advance(layers); }
++  bool prefill_advance(int layers) override;
+   void prefill_abort() override { drain(); m_.prefill_abort(); }
+   // Prompt logprobs: the head runs on every 4-row slice of the prefill.
+   bool prompt_logprobs() const override { return true; }
+@@ -192,7 +192,11 @@ class StepModelAdapter final : public core::StepModel {
+   int64_t kv_pool_tokens() const override { return m_.kv_shared() ? m_.kv_pool_tokens() : 0; }
+   int64_t kv_free_tokens() const override { return m_.kv_free_tokens(); }
+   bool kv_reserve(int slot, int64_t tokens) override { drain(); return m_.kv_reserve(slot, tokens); }
+-  void kv_release(int slot) override { drain(); m_.kv_release(slot); }
++  void kv_release(int slot) override {
++    drain();
++    if (pipe_weights_) front_->kv_release(slot);
++    m_.kv_release(slot);
++  }
+   int idle_work(int budget) override {  // the snapshot ids' host buffers first, then KV lending's refills
+     drain();
+     const int p = m_.snap_prepin(1);
+@@ -212,7 +216,7 @@ class StepModelAdapter final : public core::StepModel {
+   void snap_restore(int slot, int id) override { drain(); m_.snap_restore(slot, id); }
+   void snap_fork(int dst, int src, int id) override { drain(); m_.snap_fork(dst, src, id); }
+   void snap_free(int id) override { m_.snap_free(id); }
+-  bool snap_live(int slot) const override { return m_.live_ok(slot); }
++  bool snap_live(int slot) const override { return !pipe_weights_ && m_.live_ok(slot); }
+   void resume(int slot) override { m_.use_slot(slot); }
+   void kv_trim(int slot, int64_t tokens) override { m_.kv_trim(slot, tokens); }
+   int kv_page_tokens() const override { return model::KvPages::kPageTokens; }
+@@ -221,7 +225,10 @@ class StepModelAdapter final : public core::StepModel {
+   int snap_align() const override { return 64; }
+   int rope_tiers() const override { return m_.rope_tiers(); }  // ModelOptions::yarn_tiers
+   int64_t rope_tier_limit(int t) const override { return m_.rope_tier_limit(t); }
+-  void set_rope_tier(int slot, int t) override { m_.set_rope_tier(slot, t); }
++  void set_rope_tier(int slot, int t) override {
++    if (pipe_weights_) front_->set_rope_tier(slot, t);
++    m_.set_rope_tier(slot, t);
++  }
+ 
+  // The two-card layer pipeline (XEN_PIPE_SPLIT): `front` (another card's whole model, no drafter) runs layers
+   // [0, split) of a fresh one-slot prompt's calls, this model the rest on its own thread; the next call's front layers
+@@ -241,6 +248,7 @@ class StepModelAdapter final : public core::StepModel {
+   Model &m_;
+   Model *front_ = nullptr;
+   int split_ = 0;
++  bool pipe_weights_ = false;
+   bool pipe_live_ = false;  // the slot's front state follows this model's (a fresh sequence, prompt calls only)
+   void *hbuf_[2] = {nullptr, nullptr};
+   Model::PipeHand hand_[2];
+@@ -249,6 +257,8 @@ class StepModelAdapter final : public core::StepModel {
+   void *shost_ = nullptr;
+   size_t shost_bytes_ = 0;
+   void pipe_prefill(int slot, const int32_t *tokens, int n, int32_t next);
++  void pipe_back(int slot, const int32_t *tokens, int n, int32_t next, int b, const EachFn &on_rows = {});
++  void pipe_each(int slot, const int32_t *tokens, int n, int32_t next, const EachFn &on_rows);
+   int last_ = 0;  // row of the last prefilled token in the prefill's last slice
+   bool dev_lp_ = true;
+   bool rows_lp_ = true;
+diff --git a/include/xenithium/kernels/moe/fp8_experts.hpp b/include/xenithium/kernels/moe/fp8_experts.hpp
+index d3e9844..d6948df 100644
+--- a/include/xenithium/kernels/moe/fp8_experts.hpp
++++ b/include/xenithium/kernels/moe/fp8_experts.hpp
+@@ -29,11 +29,18 @@ namespace xenithium::kernels {
+ inline constexpr int kFp8Block = 128;       // weight_block_size, both dimensions
+ inline constexpr int kFp8TileBytes = 2048;  // one (128-k group, 16-column tile) block
+ 
+-struct Fp8ExpertLayout {
++inline constexpr int kInt8ExpertGroup = 64;
++inline constexpr int kInt8ExpertTileBytes = kInt8ExpertGroup * 16;
++
++struct ByteExpertLayout {
+   int hidden = 0, inter = 0, cards = 1, inter_c = 0;
+   size_t gu_codes = 0, dn_codes = 0, gu_scales = 0, dn_scales = 0;  // section offsets
+   size_t bytes = 0, stride = 0;
+ };
++using Fp8ExpertLayout = ByteExpertLayout;
++// INT8 GPTQ uses the same byte tile order, with a scale for every 64 inputs and output column.
++ByteExpertLayout int8_expert_layout(int hidden, int inter, int cards);
++
+ // Throws unless hidden and inter / cards are multiples of 128.
+ Fp8ExpertLayout fp8_expert_layout(int hidden, int inter, int cards);
+ 
+diff --git a/include/xenithium/kernels/moe/moe.hpp b/include/xenithium/kernels/moe/moe.hpp
+index ae33417..df8d91c 100644
+--- a/include/xenithium/kernels/moe/moe.hpp
++++ b/include/xenithium/kernels/moe/moe.hpp
+@@ -58,7 +58,7 @@ inline constexpr int kMoeMaskBits = 32;                      // rows per word of
+ inline constexpr int kMoeMaskWords = kMoeRows / kMoeMaskBits;  // words of a slot's row mask at the capacity
+ 
+ // The routed experts' weight format (MoeShape::format).
+-enum class MoeWeightFormat : uint8_t { w4, fp8 };
++enum class MoeWeightFormat : uint8_t { w4, fp8, int8 };
+ 
+ struct MoeShape {
+   int hidden = 0, inter = 0, experts = 0, topk = 0, shared_inter = 0;
+@@ -103,7 +103,8 @@ struct MoeShape {
+   // with 128 x 128 block scales (moe_fp8.hpp: fp8_experts.hpp's TP blobs, W8A16), which needs tp and none of rot, a8,
+   // w4_bias, the CPU path or steps past 32 rows (moe_decode and moe_rows refuse them).
+   MoeWeightFormat format = MoeWeightFormat::w4;
+-  bool fp8() const { return format == MoeWeightFormat::fp8; }
++  bool byte_weights() const { return format != MoeWeightFormat::w4; }
++  bool int8_weights() const { return format == MoeWeightFormat::int8; }
+   int per_card() const { return tp ? experts : experts / cards; }  // blob table entries per layer
+   int inter_local() const { return tp ? inter / cards : inter; }  // routed h columns on this card
+   int slots() const { return rows_cap * topk; }  // routed slots at the capacity (a launch's static grid: shape x topk)
+diff --git a/include/xenithium/load/dense_layout.hpp b/include/xenithium/load/dense_layout.hpp
+index 89c03ae..45d4536 100644
+--- a/include/xenithium/load/dense_layout.hpp
++++ b/include/xenithium/load/dense_layout.hpp
+@@ -22,7 +22,7 @@ inline constexpr size_t kDenseAlign = 4096;
+ std::vector<std::pair<int64_t, int64_t>> slice_rows(int64_t d0, const std::vector<int64_t> &sections, int card, int cards);
+ 
+ // The logical k (input columns) of a packed int4 tensor in its layout.
+-[[nodiscard]] int64_t w4_k(const model::TensorInfo &t, model::DenseSpec::W4Layout layout);
++[[nodiscard]] int64_t w4_k(const model::TensorInfo &t, model::DenseSpec::W4Layout layout, int gptq_bits = 4);
+ 
+ // One tensor's slice on one card: where its rows come from and what it takes there.
+ struct DenseSlice {
+diff --git a/include/xenithium/model/arch.hpp b/include/xenithium/model/arch.hpp
+index 0db6807..7552cff 100644
+--- a/include/xenithium/model/arch.hpp
++++ b/include/xenithium/model/arch.hpp
+@@ -123,6 +123,7 @@ struct DenseSpec {
+   Split split = Split::replicate;
+   Store store = Store::raw;
+   W4Layout w4_layout = W4Layout::ct;
++  int gptq_bits = 4;  // 8 for symmetric group-64 GPTQ matrices dequantised at load
+   int w4_group = 128;  // k per scale (ct_zp: the checkpoint's group size)
+   std::vector<int64_t> sections;  // empty = one section (the whole leading dim)
+   // Tensors whose rows follow this one's in the same device matrix (same columns and dtype),
+diff --git a/src/arch/qwen38/arch.cpp b/src/arch/qwen38/arch.cpp
+index 3e67e4d..3495b46 100644
+--- a/src/arch/qwen38/arch.cpp
++++ b/src/arch/qwen38/arch.cpp
+@@ -120,6 +120,7 @@ Config Config::parse(const ModelConfig &mc) {
+   } else if (q) {
+     c.w_bits = as_int(ModelConfig::need_int(*q, "bits"), "quantization_config.bits");
+     c.w_group = as_int(ModelConfig::need_int(*q, "group_size"), "quantization_config.group_size");
++    if (c.w_bits == 8) c.experts_format = Config::ExpertFormat::int8;
+     c.w_sym = ModelConfig::need_bool(*q, "sym");
+     c.w_packing = ModelConfig::str_or(*q, "packing_format", "");
+     const std::string rot = ModelConfig::str_or(*q, "xenithium_rotation", "");
+@@ -146,8 +147,10 @@ Config Config::parse(const ModelConfig &mc) {
+   if (c.q_heads % c.kv_heads) invariant("num_attention_heads not a multiple of num_key_value_heads");
+   if (c.lin_v_heads % c.lin_k_heads) invariant("linear value heads not a multiple of key heads");
+   if (c.output_gate != "sigmoid") invariant("output_gate_type '" + c.output_gate + "' (only sigmoid is implemented)");
+-  if (!c.fp8_experts() && (c.w_bits != 4 || c.w_group != kernels::kW4SGroup || !c.w_sym))
+-    invariant("experts must be symmetric int4, group " + std::to_string(kernels::kW4SGroup) + " (this build's XEN_W4_SGROUP; or FP8 128 x 128 blocks)");
++  if (c.int8_experts() && (c.w_group != kernels::kInt8ExpertGroup || !c.w_sym || c.act_bits != 16 || c.w_rotate))
++    invariant("GPTQ int8 experts need symmetric group 64 and 16-bit activations without rotation");
++  if (!c.byte_experts() && (c.w_bits != 4 || c.w_group != kernels::kW4SGroup || !c.w_sym))
++    invariant("int4 experts must be symmetric, group " + std::to_string(kernels::kW4SGroup) + " (this build's XEN_W4_SGROUP)");
+   if (!c.fp8_experts() && c.w_packing != "auto_round:auto_gptq") invariant("packing_format '" + c.w_packing + "' (want auto_round:auto_gptq)");
+   if (const json::Value *n = t.get("norm_topk_prob"); n && n->is_bool() && !n->b) invariant("norm_topk_prob false (the router renormalises its top-k)");
+   if (c.hidden % c.w_group || c.moe_inter % c.w_group) invariant("hidden / moe_intermediate_size not multiples of the group");
+@@ -262,7 +265,9 @@ class Qwen38 final : public model::Arch {
+         // a GPTQ int4 trunk matrix (dense_plan dequantises it at load): qweight I32 [in/8][out]
+         const std::string qn = name.substr(0, name.size() - 7) + ".qweight";
+         if (const model::TensorInfo *qt = ck.find(qn)) {
+-          if (qt->dtype != DType::i32 || qt->shape != std::vector<int64_t>{shape[1] / 8, shape[0]}) bad.push_back(qn + ": want I32 [in/8, out]");
++          const int pack = c_.int8_experts() ? 4 : 8;
++          if (qt->dtype != DType::i32 || qt->shape != std::vector<int64_t>{shape[1] / pack, shape[0]})
++            bad.push_back(qn + ": want I32 [in/" + std::to_string(pack) + ", out]");
+           return;
+         }
+       }
+@@ -419,6 +424,7 @@ class Qwen38 final : public model::Arch {
+           want(p + "down_proj.weight_scale_inv", DType::f32, {(H + B - 1) / B, (I + B - 1) / B});
+         }
+         return;
++      case Config::ExpertFormat::int8:
+       case Config::ExpertFormat::int4:  // GPTQ: qweight / qzeros / scales, k-major
+         for (int e = 0; e < c_.experts; ++e) {
+           const std::string p = prefix + std::to_string(e) + ".";
+@@ -506,6 +512,7 @@ class Qwen38 final : public model::Arch {
+         sp.dense_bytes = store == S::Store::bf16 ? 2 : 1;
+         sp.store = S::Store::w4d;
+         sp.w4_layout = S::W4Layout::gptq;
++        sp.gptq_bits = c_.int8_experts() ? 8 : 4;
+         name = qname(name);
+       } else {
+         if (!ck.find(name)) throw std::runtime_error("qwen38 dense plan: missing " + name);
+diff --git a/src/arch/qwen38/drafter.cpp b/src/arch/qwen38/drafter.cpp
+index 10aa98f..886571c 100644
+--- a/src/arch/qwen38/drafter.cpp
++++ b/src/arch/qwen38/drafter.cpp
+@@ -97,6 +97,23 @@ void pack_mtp_experts_fp8(const model::Checkpoint &ck, const Config &cfg, int ca
+   });
+ }
+ 
++void pack_mtp_experts_int8(const model::Checkpoint &ck, const Config &cfg, int cards, int threads,
++                          std::vector<std::vector<uint8_t>> &host) {
++  const auto lay = k::int8_expert_layout(cfg.hidden, cfg.moe_inter, cards);
++  parallel_for_n(cfg.experts, threads, [&](int e) {
++    const auto ts = expert_tensors_gptq(ck, mtp_experts_prefix(), e);
++    std::array<std::vector<uint8_t>, 9> raw;
++    std::array<const uint8_t *, 9> bytes{};
++    for (size_t i = 0; i < raw.size(); ++i) {
++      raw[i] = read_tensor(ck, *ts[i]);
++      bytes[i] = raw[i].data();
++    }
++    for (int c = 0; c < cards; ++c)
++      pack_expert_int8(lay, std::span<const model::TensorInfo *const, 9>(ts.data(), raw.size()), bytes,
++                       c, host[c].data() + static_cast<size_t>(e) * lay.stride);
++  });
++}
++
+ }  // namespace
+ 
+ kernels::MoeShape Model::mtp_moe_shape(int c) const {
+@@ -319,8 +336,8 @@ void Model::load_mtp(const std::string &dir) {
+   const int per = ms_.shape.per_card();
+   size_t stride = lay.stride;
+   k::MoeBlobLayout tl;
+-  if (tp) tl = k::moe_tp_layout(H, cfg_.moe_inter, nc_, &stride);
+-  if (cfg_.fp8_experts()) expert_card_layout(cfg_, nc_, tp, &stride);  // FP8: the target's FP8 TP blob (TP only)
++  if (cfg_.byte_experts()) expert_card_layout(cfg_, nc_, tp, &stride);
++  else if (tp) tl = k::moe_tp_layout(H, cfg_.moe_inter, nc_, &stride);
+   std::vector<std::vector<uint8_t>> host(static_cast<size_t>(nc_), std::vector<uint8_t>(static_cast<size_t>(per) * stride, 0));
+   std::atomic<int64_t> inexact{0};
+   std::mutex em;
+@@ -334,7 +351,10 @@ void Model::load_mtp(const std::string &dir) {
+     throw std::runtime_error(std::string("qwen38 mtp: the drafter's experts are ") + (drafter_fp8 ? "FP8" : "int4") + ", the target's " +
+                              (cfg_.fp8_experts() ? "FP8" : "int4") + ": the MTP layer runs on the target's expert kernels, so they must match "
+                              "(--mtp self, or a drafter baked like the target)");
+-  if (cfg_.fp8_experts()) pack_mtp_experts_fp8(ck, cfg_, nc_, opt_.threads, stride, host);
++  if (cfg_.int8_experts() && (!gptq || M->rot))
++    throw std::runtime_error("qwen38 mtp: an INT8 GPTQ target requires symmetric group-64 INT8 GPTQ MTP experts");
++  if (cfg_.int8_experts()) pack_mtp_experts_int8(ck, cfg_, nc_, opt_.threads, host);
++  else if (cfg_.fp8_experts()) pack_mtp_experts_fp8(ck, cfg_, nc_, opt_.threads, stride, host);
+   else parallel_for_n(E, opt_.threads, [&](int e) {
+     W4Rows m[3];
+     const char *proj[3] = {"gate_proj", "up_proj", "down_proj"};
+diff --git a/src/arch/qwen38/expert_store.cpp b/src/arch/qwen38/expert_store.cpp
+index a9dd9d3..852f984 100644
+--- a/src/arch/qwen38/expert_store.cpp
++++ b/src/arch/qwen38/expert_store.cpp
+@@ -66,9 +66,11 @@ void ExpertStore::start_reads(const model::Checkpoint &ck, const model::BulkOpti
+   const model::BulkOptions ropt = reader_->pool.options(read);
+   const int E = experts_;
+   const bool fp8 = fp8_;
++  const int first_layer = first_layer_;
+   reader_->seq = std::make_unique<model::SeqReader>(
+-      layers_, ahead,
+-      [&ck, ropt, E, fp8](int l) {
++      end_layer_ - first_layer_, ahead,
++      [&ck, ropt, E, fp8, first_layer](int j) {
++        const int l = first_layer + j;
+         std::vector<const model::TensorInfo *> ts;
+         ts.reserve(static_cast<size_t>(E) * 9);
+         for (int e = 0; e < E; ++e)
+@@ -91,19 +93,25 @@ uint64_t blob_hash(const uint8_t *p, size_t n) {
+   return h;
+ }
+ 
+-ExpertStore::ExpertStore(Fabric &fabric, const Config &cfg, bool tp) : fab_(fabric), cfg_(cfg), lay_(ExpertLayout::of(cfg)), tp_(tp) {
++ExpertStore::ExpertStore(Fabric &fabric, const Config &cfg, bool tp, int first_layer, int end_layer)
++    : fab_(fabric), cfg_(cfg), lay_(ExpertLayout::of(cfg)), tp_(tp), first_layer_(first_layer),
++      end_layer_(end_layer < 0 ? cfg.layers : end_layer) {
++  if (first_layer_ < 0 || first_layer_ >= end_layer_ || end_layer_ > cfg.layers)
++    throw std::invalid_argument("expert store: invalid layer range");
+   cards_ = static_cast<int>(fab_.size());
+   layers_ = cfg.layers;
+   experts_ = cfg.experts;
+   if (experts_ % cards_) throw std::runtime_error("expert store: experts do not split over the cards");
+   per_card_ = tp_ ? experts_ : experts_ / cards_;
+   stride_ = lay_.stride;
+-  if (tp_) tp_lay_ = kernels::moe_tp_layout(cfg.hidden, cfg.moe_inter, cards_, &stride_);
+   fp8_ = cfg.fp8_experts();
+-  if (fp8_) {
+-    if (!tp_) throw std::runtime_error("expert store: FP8 experts need the expert TP layout (moe_tp)");
+-    fp8_lay_ = kernels::fp8_expert_layout(cfg.hidden, cfg.moe_inter, cards_);
+-    stride_ = fp8_lay_.stride;
++  if (cfg.byte_experts()) {
++    if (!tp_) throw std::runtime_error("expert store: 8-bit experts need the expert TP layout (moe_tp)");
++    byte_lay_ = fp8_ ? kernels::fp8_expert_layout(cfg.hidden, cfg.moe_inter, cards_)
++                     : kernels::int8_expert_layout(cfg.hidden, cfg.moe_inter, cards_);
++    stride_ = byte_lay_.stride;
++  } else if (tp_) {
++    tp_lay_ = kernels::moe_tp_layout(cfg.hidden, cfg.moe_inter, cards_, &stride_);
+   }
+   hot_.assign(static_cast<size_t>(cards_) * layers_, 0);
+   dev_.assign(hot_.size(), nullptr);
+@@ -127,6 +135,10 @@ int64_t ExpertStore::hot_total(int card) const {
+ 
+ const uint8_t *ExpertStore::blob(int layer, int expert, bool *hot, int card) const {
+   const int c = tp_ ? card : owner(expert);
++  if (!has_layer(layer)) {
++    if (hot) *hot = false;
++    return nullptr;
++  }
+   if (hot) *hot = is_hot_[static_cast<size_t>(layer) * experts_ + expert] != 0;
+   return loc_[loc_idx(c, layer, expert)];
+ }
+@@ -143,18 +155,18 @@ void ExpertStore::place(int64_t want, const std::vector<double> *rank) {
+   if (rank && rank->size() != LE) throw std::runtime_error("expert store: routing counts must be [layers][experts]");
+   is_hot_.assign(LE, 0);
+   // EP: each card ranks its own experts; TP: one ranking over all experts, shared by the cards.
+-  const int base_of = tp_ ? 0 : per_card_;
++  const int base_of = tp_ ? 0 : per_card_, count = end_layer_ - first_layer_;
+   for (int c = 0; c < (tp_ ? 1 : cards_); ++c) {
+     if (!rank) {  // even split per layer, the lowest local ids
+-      for (int l = 0; l < layers_; ++l) {
+-        const int h = std::min(static_cast<int>(want / layers_ + (l < want % layers_ ? 1 : 0)), per_card_);
++      for (int l = first_layer_; l < end_layer_; ++l) {
++        const int h = std::min(static_cast<int>(want / count + (l - first_layer_ < want % count ? 1 : 0)), per_card_);
+         for (int i = 0; i < h; ++i) is_hot_[static_cast<size_t>(l) * experts_ + c * base_of + i] = 1;
+       }
+       continue;
+     }
+     std::vector<std::pair<int, int>> pairs;  // (layer, global expert) of this card
+-    pairs.reserve(static_cast<size_t>(layers_) * per_card_);
+-    for (int l = 0; l < layers_; ++l)
++    pairs.reserve(static_cast<size_t>(count) * per_card_);
++    for (int l = first_layer_; l < end_layer_; ++l)
+       for (int i = 0; i < per_card_; ++i) pairs.emplace_back(l, c * base_of + i);
+     std::stable_sort(pairs.begin(), pairs.end(), [&](const auto &a, const auto &b) {
+       return (*rank)[static_cast<size_t>(a.first) * experts_ + a.second] > (*rank)[static_cast<size_t>(b.first) * experts_ + b.second];
+@@ -180,8 +192,8 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
+   const size_t S = stride_;
+ 
+   // ---- placement (policy: see header) ----
+-  const int64_t want = opt.hot_per_card < 0 ? static_cast<int64_t>(per_card_) * layers_
+-                                            : std::min<int64_t>(opt.hot_per_card, static_cast<int64_t>(per_card_) * layers_);
++  const int64_t want = opt.hot_per_card < 0 ? static_cast<int64_t>(per_card_) * (end_layer_ - first_layer_)
++                                            : std::min<int64_t>(opt.hot_per_card, static_cast<int64_t>(per_card_) * (end_layer_ - first_layer_));
+   place(want, opt.rank);
+   int max_hot = 0;
+   for (const int h : hot_) max_hot = std::max(max_hot, h);
+@@ -189,7 +201,7 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
+   const auto t_alloc = clock_t_::now();
+   // ---- memory: hot per (card, layer) in VRAM, cold in pinned host, 2 staging slots per card ----
+   for (int c = 0; c < cards_; ++c)
+-    for (int l = 0; l < layers_; ++l) {
++    for (int l = first_layer_; l < end_layer_; ++l) {
+       const int h = hot_[idx(c, l)], cold = per_card_ - h;
+       if (h) dev_[idx(c, l)] = static_cast<uint8_t *>(fab_.alloc(c, static_cast<size_t>(h) * S));
+       if (cold) {
+@@ -208,7 +220,7 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
+   loc_.assign(static_cast<size_t>(cards_) * layers_ * experts_, nullptr);
+   moved_ = false;
+   for (int c = 0; c < cards_; ++c)
+-    for (int l = 0; l < layers_; ++l)
++    for (int l = first_layer_; l < end_layer_; ++l)
+       for (int e = 0; e < experts_; ++e) {
+         if (!tp_ && owner(e) != c) continue;
+         const size_t k = static_cast<size_t>(l) * experts_ + e;
+@@ -219,7 +231,8 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
+ 
+   std::vector<int> inflight(static_cast<size_t>(cards_), -1);  // staging slot of the copy in flight
+   if (!opt.native_dir.empty()) {
+-    if (fp8_) throw std::runtime_error("expert store: prepacked native blobs are int4; FP8 experts pack from the checkpoint");
++    if (first_layer_ != 0 || end_layer_ != layers_) throw std::invalid_argument("expert store: native loading requires the full layer range");
++    if (cfg_.byte_experts()) throw std::runtime_error("expert store: 8-bit experts pack directly from the checkpoint");
+     if (!tp_ || cards_ != 2) throw std::runtime_error("expert store: native blobs are TP over 2 cards");
+     stats_.native = true;
+     reader_.reset();
+@@ -228,11 +241,11 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
+   try {
+     // the reader (started early by start_reads, else here); its buffers are reused across layers
+     if (!reader_) start_reads(ck, opt.read, opt.read_ahead);
+-    for (int l = 0; l < layers_; ++l) {
++    for (int l = first_layer_; l < end_layer_; ++l) {
+       auto t0 = clock_t_::now();
+-      model::BulkBuffer buf = reader_->seq->take(l);
++      model::BulkBuffer buf = reader_->seq->take(l - first_layer_);
+       stats_.read_wait_s += secs(t0);
+-      if (l == 0) stats_.first_read_s = secs(t0);
++      if (l == first_layer_) stats_.first_read_s = secs(t0);
+       stats_.read_bytes += buf.stats().read_bytes;
+ 
+       const int s = l % 2;
+@@ -254,10 +267,21 @@ void ExpertStore::load(const model::Checkpoint &ck, const ExpertStoreOptions &op
+           if (opt.hash) hash_[k] = blob_hash(dst, S);
+           return;
+         }
++        if (cfg_.int8_experts()) {
++          const auto ts = expert_tensors(ck, l, e);
++          std::array<const uint8_t *, 9> raw{};
++          for (size_t j = 0; j < raw.size(); ++j) raw[j] = buf.data(*ts[j]);
++          for (int c = 0; c < cards_; ++c) {
++            uint8_t *dst = dst_of(c);
++            pack_expert_int8(byte_lay_, std::span<const model::TensorInfo *const, 9>(ts.data(), raw.size()), raw, c, dst);
++            if (opt.hash) hash_[k * cards_ + c] = blob_hash(dst, S);
++          }
++          return;
++        }
+         if (fp8_) {  // FP8: each card's blob straight from the checkpoint tensors
+           for (int c = 0; c < cards_; ++c) {
+             uint8_t *dst = dst_of(c);
+-            pack_expert_fp8(fp8_lay_, ck, buf, layer_experts_prefix(l), e, c, dst);
++            pack_expert_fp8(byte_lay_, ck, buf, layer_experts_prefix(l), e, c, dst);
+             if (opt.hash) hash_[k * cards_ + c] = blob_hash(dst, S);
+           }
+           return;
+@@ -422,7 +446,7 @@ void ExpertStore::load_native(const ExpertStoreOptions &opt, std::vector<uint8_t
+       }
+       const double rs = secs(t0);
+       stats_.read_wait_s += rs;
+-      if (l == 0) stats_.first_read_s = rs;
++      if (l == first_layer_) stats_.first_read_s = rs;
+       stats_.read_bytes += file_bytes;
+       if (opt.hash) {
+         t0 = clock_t_::now();
+@@ -470,7 +494,7 @@ int64_t ExpertStore::verify(int threads) const {
+   std::atomic<int64_t> bad{0};
+   std::vector<uint8_t> back;
+   for (int c = 0; c < cards_; ++c)
+-    for (int l = 0; l < layers_; ++l) {
++    for (int l = first_layer_; l < end_layer_; ++l) {
+       const int h = hot_[idx(c, l)], cold = per_card_ - h;
+       if (h) {
+         back.resize(static_cast<size_t>(h) * S);
+diff --git a/src/arch/qwen38/experts.cpp b/src/arch/qwen38/experts.cpp
+index 389c37f..59ef222 100644
+--- a/src/arch/qwen38/experts.cpp
++++ b/src/arch/qwen38/experts.cpp
+@@ -37,7 +37,9 @@ std::string expert_name(int layer, int expert, const char *proj, const char *par
+ }
+ 
+ double expert_read_bytes_per_layer(const Config &c) {
+-  const double each = c.fp8_experts() ? 3.0 * c.hidden * c.moe_inter : static_cast<double>(ExpertLayout::of(c).stride);
++  const double weights = 3.0 * c.hidden * c.moe_inter;
++  const double each = c.int8_experts() ? weights * (1.0 + (2.0 + 1.0) / k::kInt8ExpertGroup)
++                     : c.fp8_experts() ? weights : static_cast<double>(ExpertLayout::of(c).stride);
+   return static_cast<double>(c.experts) * each;
+ }
+ 
+@@ -59,9 +61,14 @@ std::optional<std::string> native_blob_dir(const std::string &model_dir) {
+ }
+ 
+ std::vector<const model::TensorInfo *> expert_tensors(const model::Checkpoint &ck, int layer, int expert) {
++  return expert_tensors_gptq(ck, layer_experts_prefix(layer), expert);
++}
++
++std::vector<const model::TensorInfo *> expert_tensors_gptq(const model::Checkpoint &ck, const std::string &prefix, int expert) {
+   std::vector<const model::TensorInfo *> v;
+-  for (const char *proj : {"gate_proj", "up_proj", "down_proj"})
+-    for (const char *part : {"qweight", "qzeros", "scales"}) v.push_back(&ck.at(expert_name(layer, expert, proj, part)));
++  const std::string p = prefix + std::to_string(expert) + ".";
++  for (const char *proj : {"gate_proj.", "up_proj.", "down_proj."})
++    for (const char *part : {"qweight", "qzeros", "scales"}) v.push_back(&ck.at(p + proj + part));
+   return v;
+ }
+ 
+@@ -100,6 +107,56 @@ k::Fp8ExpertSrc fp8_expert_src(std::span<const uint8_t *const, 6> bytes) {
+   return {.gate = bytes[0], .up = bytes[2], .down = bytes[4], .gate_s = f32(bytes[1]), .up_s = f32(bytes[3]), .down_s = f32(bytes[5])};
+ }
+ 
++void pack_expert_int8(const k::ByteExpertLayout &lay, std::span<const model::TensorInfo *const, 9> tensors,
++                      std::span<const uint8_t *const, 9> data, int card, uint8_t *out) {
++  constexpr int G = k::kInt8ExpertGroup, W = 16, J = 4;  // GPTQ codes per I32
++  const int H = lay.hidden, I = lay.inter, IC = lay.inter_c;
++  if (card < 0 || card >= lay.cards) throw std::invalid_argument("int8 expert: invalid card");
++  for (int p = 0; p < 3; ++p) {
++    const bool down = p == 2;
++    const int n = down ? H : I, k_full = down ? I : H;
++    const int local_n = down ? H : IC, local_k = down ? IC : H;
++    const int n0 = down ? 0 : card * IC, k0 = down ? card * IC : 0;
++    const int pitch = down ? H : 2 * IC, col = down ? 0 : p * IC;
++    const size_t codes_off = down ? lay.dn_codes : lay.gu_codes;
++    const size_t scales_off = down ? lay.dn_scales : lay.gu_scales;
++    const auto &qw = *tensors[3 * p], &qz = *tensors[3 * p + 1], &sc = *tensors[3 * p + 2];
++    if (qw.dtype != model::DType::i32 || qw.shape != std::vector<int64_t>{k_full / J, n})
++      throw std::runtime_error(qw.name + ": invalid INT8 GPTQ qweight");
++    if (qz.dtype != model::DType::i32 || qz.shape != std::vector<int64_t>{k_full / G, n / J})
++      throw std::runtime_error(qz.name + ": invalid INT8 GPTQ qzeros");
++    if (sc.dtype != model::DType::f16 || sc.shape != std::vector<int64_t>{k_full / G, n})
++      throw std::runtime_error(sc.name + ": invalid INT8 GPTQ scales");
++    for (int g = 0; g < local_k / G; ++g) {
++      const int sg = k0 / G + g;
++      const auto *zeros = data[3 * p + 1] + (static_cast<size_t>(sg) * n + n0);
++      for (int j = 0; j < local_n; j += J) {
++        uint32_t z;
++        std::memcpy(&z, zeros + j, sizeof z);
++        if (z != 0x7f7f7f7fu) throw std::runtime_error(qz.name + ": expected GPTQ symmetric zero 127");
++      }
++      std::memcpy(out + scales_off + (static_cast<size_t>(g) * pitch + col) * 2,
++                  data[3 * p + 2] + (static_cast<size_t>(sg) * n + n0) * 2, local_n * 2);
++      for (int j = 0; j < local_n; j += W) {
++        uint8_t *tile = out + codes_off + (static_cast<size_t>(g) * pitch + col + j) * G;
++        for (int k = 0; k < G; k += J) {
++          const size_t word_row = static_cast<size_t>((k0 + g * G + k) / J) * n;
++          const auto *src = data[3 * p] + (word_row + n0 + j) * 4;
++          for (int lane = 0; lane < W; ++lane) {
++            uint32_t w;
++            std::memcpy(&w, src + lane * 4, sizeof w);
++            w ^= 0x80808080u;  // GPTQ unsigned offset binary -> signed INT8, preserving every code.
++            const uint16_t lo = static_cast<uint16_t>(w), hi = static_cast<uint16_t>(w >> 16);
++            std::memcpy(tile + k * W + lane * 2, &lo, sizeof lo);
++            std::memcpy(tile + k * W + 2 * W + lane * 2, &hi, sizeof hi);
++          }
++        }
++      }
++    }
++  }
++  std::memset(out + lay.bytes, 0, lay.stride - lay.bytes);
++}
++
+ void pack_expert(const ExpertLayout &lay, const model::Checkpoint &ck, const model::BulkBuffer &buf, int layer, int expert,
+                  uint8_t *out) {
+   const int H = lay.hidden, I = lay.inter;
+diff --git a/src/arch/qwen38/model.cpp b/src/arch/qwen38/model.cpp
+index eda388d..1d0e605 100644
+--- a/src/arch/qwen38/model.cpp
++++ b/src/arch/qwen38/model.cpp
+@@ -99,11 +99,14 @@ struct Model::Graphs {
+ };
+ 
+ std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt, int cards) {
+-  if (!cfg.fp8_experts()) return std::nullopt;
+-  const std::string fp8 = "FP8 experts run the W8A16 kernels only";
++  if (!cfg.byte_experts()) return std::nullopt;
++  const std::string fp8 = cfg.int8_experts() ? "INT8 GPTQ experts run the W8A16 kernels only" : "FP8 experts run the W8A16 kernels only";
++  const int group = cfg.w_group;
++  if (opt.calib) return fp8 + ": calibration requires int4 experts";
++  if (opt.moe_cpu.mode != "off") return fp8 + ": the CPU expert path requires int4";
+   if (!opt.moe_tp) return fp8 + ": they need the expert TP layout (moe_tp), not EP";
+-  if (cards < 1 || cfg.moe_inter % cards || (cfg.moe_inter / cards) % kernels::kFp8Block)
+-    return fp8 + ": each card's moe_intermediate_size slice must be whole " + std::to_string(kernels::kFp8Block) + "-column scale blocks (" +
++  if (cards < 1 || cfg.moe_inter % cards || (cfg.moe_inter / cards) % group)
++    return fp8 + ": each card's moe_intermediate_size slice must be whole " + std::to_string(group) + "-column scale blocks (" +
+            std::to_string(cfg.moe_inter) + " over " + std::to_string(cards) + " cards)";
+   if (opt.prefill_moe_a8) return fp8 + ", not the W4A8 prefill experts (--prefill-moe w4a8; take auto or w4a16)";
+   if (opt.prefill_moe_bias) return fp8 + ", not the int4 widen's offset form (--prefill-moe w4a16-fast; take auto or w4a16)";
+@@ -186,7 +189,7 @@ DensePlan dense_plan_of(const model::Checkpoint &ck, const model::Arch &arch, co
+   out.bf16_overrides = to_bf16(plan, opt.bf16_tensors);
+   if (opt.gdn_w4 & (kGdnW4Qkvz | kGdnW4Out))  // a checkpoint that already holds them as GPTQ (w4d: dequantised at load) keeps them int4
+     for (auto &sp : plan) {
+-      if (sp.store != model::DenseSpec::Store::w4d || !gdn_w4_takes(sp.key, opt.gdn_w4)) continue;
++      if (sp.store != model::DenseSpec::Store::w4d || sp.gptq_bits != 4 || !gdn_w4_takes(sp.key, opt.gdn_w4)) continue;
+       sp.store = model::DenseSpec::Store::w4;
+       sp.w4_aff = k::kW4SPer > 1;  // group 64: the affine g64 kernels (the int4 dense kernels take group 128)
+       ++out.w4_overrides;
+@@ -235,6 +238,11 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
+   const auto mc = model::ModelConfig::load(dir);
+   const auto arch = model::open_arch(mc);
+   cfg_ = Config::parse(mc);
++  if (pipe_split_weights() &&
++      (nc_ != 1 || !cfg_.int8_experts() || !opt.moe_tp || opt.slots != 1 || opt.calib || first_layer() < 0 ||
++       end_layer() > cfg_.layers || first_layer() >= end_layer() || !opt.mtp_dir.empty() ||
++       opt.snap_gib > 0 || opt.exchange || !opt.rank_file.empty() || !opt.hot_rank.empty()))
++    throw std::invalid_argument("qwen38 model: split weight placement requires two single-slot INT8 stages without MTP, snapshots or expert exchange");
+   if (const auto why = experts_option_conflict(cfg_, opt, nc_)) throw std::invalid_argument("qwen38 model: " + *why);
+   cap_ = slot_capacity(opt);
+   // with the DFlash drafter a sequence's segment carries up to 8 rows (the 7 drafts' verify): the GDN
+@@ -284,7 +292,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
+     const util::HostMem hm = util::host_mem();
+     const double layer_bytes = expert_read_bytes_per_layer(cfg_);
+     const int ahead = hm.ok ? std::clamp(static_cast<int>(static_cast<double>(hm.available) / 4 / layer_bytes), 1, kExpertReadAhead) : 2;
+-    experts_ = std::make_unique<ExpertStore>(fab, cfg_, opt.moe_tp);
++    experts_ = std::make_unique<ExpertStore>(fab, cfg_, opt.moe_tp, first_layer(), end_layer());
+     experts_->start_reads(ck_, model::BulkOptions{}, ahead, dense_read.get_future().share());
+     dense_->set_reads(kDenseReadAhead, [&dense_read] { dense_read.set_value(); });
+   }
+@@ -786,6 +794,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
+       if (j < 0) continue;
+       const int at = l + 1 - opt.dflash_feat_shift;
+       if (at < 1 || at >= L) throw std::runtime_error("qwen38 model: a DFlash feature layer has no attention mixer after it");
++      if (!owns_layer(at)) throw std::invalid_argument("qwen38 model: split must keep the DFlash feature layers on its back card");
+       df_feat_at_[static_cast<size_t>(at)] = j;
+     }
+     const auto &dc = dflash_->config();
+@@ -815,7 +824,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
+   // ---- the KV pool's pages: after everything but the routed experts, so an auto pool (kv_pool_fill) takes the VRAM
+   // every expert leaves ----
+   // Blobs per card: EP = the card's experts; TP = its 1/2 of every expert (half the bytes each).
+-  const int64_t per_total = static_cast<int64_t>(L) * cfg_.experts / (opt.moe_tp ? 1 : 2);
++  const int64_t per_total = static_cast<int64_t>(end_layer() - first_layer()) * cfg_.experts / (opt.moe_tp ? 1 : 2);
+   size_t stride = 0;
+   expert_card_layout(cfg_, nc_, opt.moe_tp, &stride);
+   if (opt.gdn_w4 && k::kW4SPer > 1)  // affine g64 GDN projections (dense_plan_of): their many-row GEMMs' row sums
+@@ -891,6 +900,9 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
+     // Some experts stay cold: the prefill's cold-expert stage, the live exchange's spare blobs and the prefill's
+     // layer-ahead fetch buffers, out of the hot experts (allocated now, so the count below sees them). The exchange and
+     // the fetch run only without the MoE CPU path.
++    if (pipe_split_weights() && (opt.hot >= 0 ? std::min(opt.hot, fit) : fit) < per_total)
++      throw std::runtime_error("qwen38 model: split stage needs " + std::to_string(per_total) + " local experts, VRAM fits " +
++                               std::to_string(fit) + "; reduce the context or prefill chunk size");
+     if ((opt.hot >= 0 ? std::min(opt.hot, fit) : fit) < per_total && opt.moe_tp) {
+       const int per = cfg_.experts;
+       const ColdBytes cz = cold_bytes(cfg_, opt, nc_);  // the cold experts' set-aside (cold_vram counts the same)
+@@ -940,7 +952,7 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
+     so.hot_per_card = opt.hot >= 0 ? std::min(opt.hot, fit) : fit;
+     if (opt.hot >= 0 && so.hot_per_card < std::min(opt.hot, per_total)) ls_.hot_asked = opt.hot;
+   }
+-  if (!experts_) experts_ = std::make_unique<ExpertStore>(fab, cfg_, opt.moe_tp);
++  if (!experts_) experts_ = std::make_unique<ExpertStore>(fab, cfg_, opt.moe_tp, first_layer(), end_layer());
+   {  // the cold experts are pinned (never swapped): a plan past the host's RAM gets the process OOM-killed mid-load
+     const util::HostMem hm = util::host_mem();
+     const double need = static_cast<double>(per_total - so.hot_per_card) * static_cast<double>(stride) * nc_;  // a blob per card
+@@ -1564,14 +1576,15 @@ void Model::commit_batch(const std::vector<int> &n, const std::vector<const int
+     auto &q = fab_.compute(c);
+     Card &K = *cards_[static_cast<size_t>(c)];
+     std::vector<k::QsaCache> qc;
+-    for (int l : qs_.layers) qc.push_back(K.qc[static_cast<size_t>(l)]);
++    for (int l : qs_.layers)
++      if (owns_layer(l)) qc.push_back(K.qc[static_cast<size_t>(l)]);
+     for (size_t i = 0; i < ns; ++i) {
+       if (!moves[i]) continue;
+       k::QsaMove mv;
+       mv.n = n[i];
+       for (int x = 0; x < n[i]; ++x) mv.from[x] = paths[i][x];
+       k::qsa_kv_move(q, qs_.shape_of(c), qc.data(), static_cast<int>(qc.size()), run_slots_[i], static_cast<int>(p0[i]), row0[i], mv);
+-      k::ple_move(q, ps_.shape, K.ple_st, run_slots_[i], static_cast<int>(p0[i]), paths[i], n[i]);  // a leading chain: nothing
++      if (owns_layer(ps_.layer)) k::ple_move(q, ps_.shape, K.ple_st, run_slots_[i], static_cast<int>(p0[i]), paths[i], n[i]);  // a leading chain: nothing
+     }
+   }
+   if (dflash_ && any_off_chain) {  // the verify's feature rows in path order
+@@ -1615,7 +1628,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
+   bool any_tree = false;
+   for (const auto &g : segs) {
+     if (!g.parent) continue;
+-    if (!drafts_trees() || !cards_[0]->tree_S) throw std::invalid_argument("qwen38 model: tree rows need the DFlash drafter's trees (ModelOptions::dflash_tree)");
++    if ((!drafts_trees() && !(opt_.pipe_front_dflash && opt_.dflash_tree > 0)) || !cards_[0]->tree_S) throw std::invalid_argument("qwen38 model: tree rows need the DFlash drafter's trees (ModelOptions::dflash_tree)");
+     if (g.rows > k::kGdnMaxRows || g.parent[0] != -1) throw std::invalid_argument("qwen38 model: a tree segment holds 1..8 rows from its root");
+     for (int r = 1; r < g.rows; ++r) {
+       bool up = false;  // the parent is row r - 1 or one of its ancestors
+@@ -1629,7 +1642,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
+   // not enter it). The rows themselves are read from the drive after the step is submitted, while its first layers
+   // run (the PLE layer's kernels::ple_wait_rows waits for them).
+   int32_t tokens[Head::kRows];
+-  const int heads = ple_tab_->heads();
++  const int heads = owns_layer(ps_.layer) ? ple_tab_->heads() : 0;
+   std::vector<int64_t> ple_ids(static_cast<size_t>(rows) * heads);
+   for (int i = 0, r0 = 0; i < ns; r0 += segs[static_cast<size_t>(i)].rows, ++i) {
+     const auto &g = segs[static_cast<size_t>(i)];
+@@ -1638,6 +1651,7 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
+       toks[r] = g.tokens[r];
+       tokens[r0 + r] = g.tokens[r];
+     }
++    if (!heads) continue;
+     if (!g.parent) {
+       kernels::PleContext ctx = seqs_[static_cast<size_t>(g.slot)].ple_ctx;
+       ple_tab_->ids(toks, g.rows, ctx, ple_ids.data() + static_cast<size_t>(r0) * heads);
+@@ -1655,8 +1669,14 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
+       std::copy_n(path_ids.data() + static_cast<size_t>(n - 1) * heads, heads, ple_ids.data() + static_cast<size_t>(r0 + r) * heads);
+     }
+   }
+-  const uint32_t ple_n = ++ple_seq_;
+-  __atomic_store_n(&ple_words_[0], ple_n, __ATOMIC_RELEASE);  // the step's number, before the submission
++  const bool async_ple = heads && !pipe_split_weights();
++  auto read_ple = [&] {
++    std::vector<uint8_t> codes(ple_ids.size() * ple_tab_->row_bytes());
++    ple_tab_->read(ple_ids.data(), rows, codes.data());
++    ple_tab_->dequant(codes.data(), rows, ple_pinned_);
++  };
++  const uint32_t ple_n = async_ple ? ++ple_seq_ : 0;
++  if (async_ple) __atomic_store_n(&ple_words_[0], ple_n, __ATOMIC_RELEASE);
+   const auto t1 = std::chrono::steady_clock::now();
+   // Segment records (rows.hpp): position, accept, GDN parity, slot.
+   int64_t need = 0;
+@@ -1688,6 +1708,18 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
+   // to the cards.
+   std::memcpy(seg_pin_, seg_words_, sizeof(seg_words_));
+   head_->set_ids(tokens, rows);
++  if (pipe_split_weights()) {
++    // Each stage overwrites its input at the start of a step. With half the
++    // layers, its ping-pong indices no longer track the full model's parity.
++    auto &st = head_->state(0);
++    st.cur = 0;
++    st.lcur = 0;
++  }
++  if (heads && !async_ple) {
++    const auto start = std::chrono::steady_clock::now();
++    read_ple();
++    t_.ple_read = since_ms(start);
++  }
+   t_.replayed = opt_.graphs && !profiling_;
+   t_.record = 0;
+   // the step's shape key carries the GDN accept bound (wide: the 8-row core; only with 8-row logs) and p1, every accept
+@@ -1706,12 +1738,10 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
+   else
+     submit_step(rows, sk, static_cast<int>(need));
+   const auto t2 = std::chrono::steady_clock::now();
+-  {  // the rows while the step runs; published even when the read fails (the step then ends, the error follows)
++  if (async_ple) {  // publish the rows even when the read fails so the step can drain before throwing
+     std::exception_ptr err;
+     try {
+-      std::vector<uint8_t> codes(ple_ids.size() * ple_tab_->row_bytes());
+-      ple_tab_->read(ple_ids.data(), rows, codes.data());
+-      ple_tab_->dequant(codes.data(), rows, ple_pinned_);
++      read_ple();
+     } catch (...) {
+       err = std::current_exception();
+     }
+@@ -1724,9 +1754,10 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
+     }
+   }
+   head_->wait();
+-  for (int c = 0; c < nc_; ++c)
+-    if (__atomic_load_n(&ple_words_[32 + 16 * c], __ATOMIC_ACQUIRE) != 0u)
+-      throw std::runtime_error("qwen38 model: card " + std::to_string(c) + " timed out waiting for the step's PLE rows");
++  if (async_ple)
++    for (int c = 0; c < nc_; ++c)
++      if (__atomic_load_n(&ple_words_[32 + 16 * c], __ATOMIC_ACQUIRE) != 0u)
++        throw std::runtime_error("qwen38 model: card " + std::to_string(c) + " timed out waiting for the step's PLE rows");
+   dec_finish();  // XEN_DEC_PROFILE: the replayed step's stamps
+   t_.submit = std::chrono::duration<double, std::milli>(t2 - t1).count();
+   t_.wait = since_ms(t2);
+@@ -1966,10 +1997,24 @@ void Model::submit_step(int rows, int seg_key, int bound) {
+     if (profiling_ && c == 0) marks_.push_back({part, first, last});
+   };
+   for (int c = 0; c < nc_; ++c) dec_stamp(c, -1);  // the step's start (after the records' copy)
+-  head_->embed(rows);
+-  mark(0, StepProfile::embed, head_->events(0).embed, head_->events(0).embed);
++  if (first_layer() == 0) {
++    head_->embed(rows);
++    mark(0, StepProfile::embed, head_->events(0).embed, head_->events(0).embed);
++  } else {
++    if (!pipe_decode_host_) throw std::logic_error("qwen38 model: missing decode pipeline buffer");
++    auto &q = fab_.compute(0);
++    auto &st = head_->state(0);
++    st.lora_ld = hs_.mlp[0][first_layer() - 1].down.n;
++    const size_t rb = static_cast<size_t>(rows) * hs_.shape.width() * sizeof(bf16);
++    const size_t yb = static_cast<size_t>(rows) * cfg_.hidden * sizeof(bf16);
++    const size_t lb = static_cast<size_t>(rows) * st.lora_ld * sizeof(float);
++    const auto *p = static_cast<const char *>(pipe_decode_host_);
++    q.memcpy(st.residual(), p, rb);
++    q.memcpy(cards_[0]->ym, p + rb, yb);
++    q.memcpy(st.lora[st.lcur], p + rb + yb, lb);
++  }
+   for (int c = 0; c < nc_; ++c) dec_stamp(c, StepProfile::embed);
+-  for (int l = 0; l < L; ++l) {
++  for (int l = first_layer(); l < end_layer(); ++l) {
+     for (int c = 0; c < nc_; ++c) {
+       auto &q = fab_.compute(c);
+       auto &st = head_->state(c);
+@@ -1982,10 +2027,15 @@ void Model::submit_step(int rows, int seg_key, int bound) {
+           dec_stamp(c, StepProfile::hc);
+           blk = nullptr;
+         }
+-        // the rows are published by the host while the first layers run (verify_batch)
+-        k::PleWait pw;
+-        pw.want = ple_words_, pw.word = ple_words_ + 16, pw.error = ple_words_ + 32 + 16 * c;
+-        const auto w = k::ple_wait_rows(q, pw, rows, ps_.shape.emb, reinterpret_cast<const bf16 *>(ple_pinned_), K.ple_sc.emb);
++        sycl::event w;
++        if (pipe_split_weights()) {
++          // The front stage prepares the table rows before submission.
++          w = q.memcpy(K.ple_sc.emb, ple_pinned_, static_cast<size_t>(rows) * ps_.shape.emb * sizeof(bf16));
++        } else {
++          k::PleWait pw;
++          pw.want = ple_words_, pw.word = ple_words_ + 16, pw.error = ple_words_ + 32 + 16 * c;
++          w = k::ple_wait_rows(q, pw, rows, ps_.shape.emb, reinterpret_cast<const bf16 *>(ple_pinned_), K.ple_sc.emb);
++        }
+         auto e = k::ple_decode(q, ps_.shape, rows, nullptr, ps_.w[c], K.ple_st, K.seg, K.ple_sc, st.residual(), 0, k::kSegRec, seg_rows, tree);
+         e.up = w;
+         mark(c, StepProfile::ple, e.up, e.conv);
+@@ -2057,12 +2107,25 @@ void Model::submit_step(int rows, int seg_key, int bound) {
+     }
+     moe_parity_ ^= 1;
+   }
+-  dec_final_mix(rows);
+-  mark(0, StepProfile::hc, head_->events(0).norm, head_->events(0).mix);
+-  for (int c = 0; c < nc_; ++c) dec_stamp(c, StepProfile::hc);
+-  head_->lm_pick(rows);
+-  mark(0, StepProfile::head, head_->events(0).lm, head_->events(0).pick);
+-  for (int c = 0; c < nc_; ++c) dec_stamp(c, StepProfile::head);
++  if (end_layer() == L) {
++    dec_final_mix(rows);
++    mark(0, StepProfile::hc, head_->events(0).norm, head_->events(0).mix);
++    for (int c = 0; c < nc_; ++c) dec_stamp(c, StepProfile::hc);
++    head_->lm_pick(rows);
++    mark(0, StepProfile::head, head_->events(0).lm, head_->events(0).pick);
++    for (int c = 0; c < nc_; ++c) dec_stamp(c, StepProfile::head);
++  } else {
++    if (!pipe_decode_host_) throw std::logic_error("qwen38 model: missing decode pipeline buffer");
++    auto &q = fab_.compute(0);
++    const auto &st = head_->state(0);
++    const size_t rb = static_cast<size_t>(rows) * hs_.shape.width() * sizeof(bf16);
++    const size_t yb = static_cast<size_t>(rows) * cfg_.hidden * sizeof(bf16);
++    const size_t lb = static_cast<size_t>(rows) * st.lora_ld * sizeof(float);
++    auto *p = static_cast<char *>(pipe_decode_host_);
++    q.memcpy(p, st.residual(), rb);
++    q.memcpy(p + rb, cards_[0]->ym, yb);
++    q.memcpy(p + rb + yb, st.lora[st.lcur], lb);
++  }
+   step_parity_ ^= 1;
+ }
+ 
+@@ -2650,7 +2713,7 @@ void Model::setup_moe_cpu(const ModelOptions &opt) {
+   if (o.mode != "auto" && o.mode != "avx512" && o.mode != "avx2") throw std::invalid_argument("qwen38 model: moe_cpu mode must be off, auto, avx512 or avx2");
+   if (!opt.moe_tp) return refuse("needs the expert TP layout");
+   if (ms_.shape.rot || ms_.shape.a8) return refuse("needs the W4A16 decode experts without rotation");
+-  if (ms_.shape.fp8()) return refuse("its kernels read int4 experts, not FP8");
++  if (ms_.shape.byte_weights()) return refuse("its kernels require int4 experts");
+   // the CPU kernels read 64-k half blocks; TP4's 160 columns per card come in 32-k quarters (cold
+   // experts then stream over PCIe as at moe_cpu off)
+   if (k::moe_tp_piece(cfg_.moe_inter / nc_) != 64) return refuse("its kernels read 64-column halves; TP4's experts are in 32-column quarters");
+diff --git a/src/arch/qwen38/moe.cpp b/src/arch/qwen38/moe.cpp
+index 6e28be9..d7f198b 100644
+--- a/src/arch/qwen38/moe.cpp
++++ b/src/arch/qwen38/moe.cpp
+@@ -18,6 +18,12 @@ kernels::MoeBlobLayout moe_blob_layout(const ExpertLayout &lay) {
+ }
+ 
+ kernels::MoeBlobLayout expert_card_layout(const Config &cfg, int cards, bool tp, size_t *stride) {
++  if (cfg.int8_experts()) {
++    if (!tp) throw std::runtime_error("qwen38 moe: INT8 GPTQ experts need tensor parallel placement");
++    const auto l = kernels::int8_expert_layout(cfg.hidden, cfg.moe_inter, cards);
++    if (stride) *stride = l.stride;
++    return {.gu_codes = l.gu_codes, .dn_codes = l.dn_codes, .gu_scales = l.gu_scales, .dn_scales = l.dn_scales};
++  }
+   if (cfg.fp8_experts()) {
+     if (!tp) throw std::runtime_error("qwen38 moe: FP8 experts run the expert TP layout only (moe_tp)");
+     return kernels::moe_fp8_blob(cfg.hidden, cfg.moe_inter, cards, stride);
+@@ -30,7 +36,8 @@ kernels::MoeBlobLayout expert_card_layout(const Config &cfg, int cards, bool tp,
+ kernels::MoeShape moe_shape(const Config &cfg, int cards, bool tp) {
+   kernels::MoeShape s{cfg.hidden, cfg.moe_inter, cfg.experts, cfg.topk, cfg.shared_inter, cards, 0};
+   s.tp = tp;
+-  s.format = cfg.fp8_experts() ? kernels::MoeWeightFormat::fp8 : kernels::MoeWeightFormat::w4;  // FP8: W8A16 (kernels/moe/moe_fp8.hpp)
++  if (cfg.int8_experts()) s.format = kernels::MoeWeightFormat::int8;
++  if (cfg.fp8_experts()) s.format = kernels::MoeWeightFormat::fp8;
+   return s;
+ }
+ 
+diff --git a/src/arch/qwen38/prefill.cpp b/src/arch/qwen38/prefill.cpp
+index 3d283c4..59e627a 100644
+--- a/src/arch/qwen38/prefill.cpp
++++ b/src/arch/qwen38/prefill.cpp
+@@ -84,7 +84,7 @@ void Model::prefill_logprobs(const int32_t *tokens, int n, int32_t next_after, c
+   pf_lp_ = nullptr;
+ }
+ 
+-void Model::prefill_begin(const int32_t *tokens, int n, int32_t next_after) {
++void Model::prefill_begin(const int32_t *tokens, int n, int32_t next_after, const std::function<void(int, int)> &on_rows) {
+   if (pf_run_) throw std::logic_error("qwen38 model: prefill_begin while a split prefill call is pending");
+   const Seq &sq = seqs_[static_cast<size_t>(slot_)];
+   if (sq.pending) throw std::logic_error("qwen38 model: prefill while a verify waits for its commit");
+@@ -94,7 +94,7 @@ void Model::prefill_begin(const int32_t *tokens, int n, int32_t next_after) {
+     throw std::logic_error("qwen38 model: a prefill after a tree step that kept a branch (step one row first)");
+   if (n < 1 || n > opt_.prefill_chunk) throw std::invalid_argument("qwen38 model: prefill_begin takes 1..prefill_chunk tokens");
+   if (sq.pos + n > cap_) throw std::runtime_error("qwen38 model: the prompt outgrew the KV capacity");
+-  pf_start(tokens, n, 0, {}, next_after);
++  pf_start(tokens, n, 0, on_rows, next_after);
+ }
+ 
+ bool Model::prefill_advance(int layers) {
+@@ -367,7 +367,7 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
+       st.res[i] = K.pf.res[i];
+       st.lora[i] = K.pf.lora[i];
+     }
+-    embed_rows(q, c, K.pf.ids, m, hs_.shape.streams, st.residual());
++    if (first_layer() == 0) embed_rows(q, c, K.pf.ids, m, hs_.shape.streams, st.residual());
+   }
+   if (pf_dprof()) R.dmarks.push_back({-1, fab_.compute(0).ext_oneapi_submit_barrier()});
+   if (pf_sprof()) {
+diff --git a/src/arch/qwen38/runtime_vram.cpp b/src/arch/qwen38/runtime_vram.cpp
+index 7b60dda..3659916 100644
+--- a/src/arch/qwen38/runtime_vram.cpp
++++ b/src/arch/qwen38/runtime_vram.cpp
+@@ -75,7 +75,7 @@ ModelVram card_vram(const Config &cfg, const ModelOptions &opt, const ModelDims
+ 
+ // ---- the sizes a load derives ----------------------------------------------------------------------------------
+ 
+-int seg_rows_max_of(const ModelOptions &opt) { return opt.dflash_dir.empty() || opt.calib ? k::kGdnRows : k::kGdnMaxRows; }
++int seg_rows_max_of(const ModelOptions &opt) { return (opt.dflash_dir.empty() && !opt.pipe_front_dflash) || opt.calib ? k::kGdnRows : k::kGdnMaxRows; }
+ 
+ int prefill_buffer_rows(const ModelOptions &opt) { return opt.prefill_chunk + kPfSliceRows; }
+ 
+@@ -144,7 +144,7 @@ DecodeBytes decode_bytes(const Config &cfg, const ModelOptions &opt, const Model
+   const kernels::MoeShape msh = on_card(d.moe, card);
+   const kernels::GdnShape gsh = on_card(d.gdn, card);
+   const kernels::QsaShape qsh = on_card(d.qsa, card);
+-  const bool trees = !opt.dflash_dir.empty() && opt.dflash_tree > 0 && !opt.calib;
++  const bool trees = (!opt.dflash_dir.empty() || opt.pipe_front_dflash) && opt.dflash_tree > 0 && !opt.calib;
+   DecodeBytes z;
+   z.gdn_layers = d.gdn_layers, z.qsa_layers = d.qsa_layers;
+   z.act = R8 * H * 2;
+diff --git a/src/arch/qwen38/serve.cpp b/src/arch/qwen38/serve.cpp
+index 1c83813..15c0380 100644
+--- a/src/arch/qwen38/serve.cpp
++++ b/src/arch/qwen38/serve.cpp
+@@ -56,7 +56,7 @@ int step_rows_cap_of(const serve::Options &o) {
+ // one form, W8A16 (experts_option_conflict refuses the int4 forms).
+ std::string_view prefill_moe_of(const serve::Options &o, const Config &c) {
+   if (o.prefill_moe != "auto") return o.prefill_moe;
+-  return o.tp == 4 && !c.fp8_experts() ? "w4a8" : "w4a16";
++  return o.tp == 4 && !c.byte_experts() ? "w4a8" : "w4a16";
+ }
+ 
+ // --mtp DIR, or self: the MTP layer shipped in the model's own checkpoint (Qwen4: mtp.*, in the target's expert format),
+@@ -225,6 +225,8 @@ memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, st
+   oo.hot_rank.clear();  // the ranking does not move the counts
+   const ModelOptions mo = model_options(oo, cfg);
+   const auto c = Config::parse(cfg);
++  const int pipe = util::env_flag("XEN_PIPE_SHARD_WEIGHTS") ? util::env_int_or("XEN_PIPE_SPLIT", 0) : 0;
++  const int model_layers = pipe > 0 && pipe < c.layers ? std::max(pipe, c.layers - pipe) : c.layers;
+   const auto ck = model::Checkpoint::open(o.model_dir);
+   const auto arch = model::open_arch(cfg);
+   model::DeployParams p;
+@@ -284,8 +286,8 @@ memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, st
+                  // a pool of a set size: the load books it with the rest, the reserve kept free
+                  .first_check_keep_gib = o.reserve_gib,
+                  .grown_keep_gib = Model::pool_fill_keep_gib((o.context + kPage - 1) / kPage * kPage)},
+-          .experts = memory::ExpertDemand{.total = static_cast<int64_t>(c.layers) * c.experts,
+-                                          .moe_layers = c.layers,
++          .experts = memory::ExpertDemand{.total = static_cast<int64_t>(model_layers) * c.experts,
++                                          .moe_layers = model_layers,
+                                           .card_bytes_each = static_cast<double>(stride),
+                                           .host_bytes_each = static_cast<double>(stride) * cards,
+                                           .pinned_hot = mo.hot >= 0 ? std::optional<int64_t>(mo.hot) : std::nullopt,
+@@ -309,7 +311,15 @@ class Backend final : public serve::Backend {
+                                "--mtp-depth takes 1.." + std::to_string(StepModelAdapter::kDepth) + " (the MTP depth of one decoding sequence)");
+     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
+     const auto cards = serve::cards_for(*loader_, o_.tp, o_.card, "qwen38", true, true);  // TP2 + EP2, TP1 or TP4
+-    const ModelOptions mo = model_options(o_, cfg);
++    ModelOptions mo = model_options(o_, cfg);
++    const int pipe = util::env_int_or("XEN_PIPE_SPLIT", 0);
++    const int front_card = util::env_int_or("XEN_PIPE_FRONT", 0);
++    const bool split_weights = util::env_flag("XEN_PIPE_SHARD_WEIGHTS");
++    if (split_weights &&
++        (o_.tp != 1 || front_card == o_.card || pipe <= Config::parse(cfg).ple_layer ||
++         pipe >= Config::parse(cfg).layers || vision_plan(o_, cfg).on))
++      throw std::invalid_argument("qwen38: split weights need two distinct cards, a split after PLE and text-only serving");
++    if (split_weights) mo.first_expert_layer = pipe;
+     // queue profiling only for XEN_PF_PROFILE (its phase splits read event times)
+     fab_ = std::make_unique<Fabric>(*loader_, cards, util::env_flag("XEN_PF_PROFILE"));
+     model_ = std::make_unique<Model>(*loader_, *fab_, o_.model_dir, mo);
+@@ -345,7 +355,8 @@ class Backend final : public serve::Backend {
+     if (m.has_dflash())  // --drafter-feature
+       std::fprintf(stderr, "server: the DFlash drafter reads the target's %s (--drafter-feature %s)\n",
+                    o_.drafter_feature == "attention-input" ? "attention inputs (the HC mix)" : "streams' mean", o_.drafter_feature.c_str());
+-    const std::string_view pf_moe = m.config().fp8_experts() ? "w8a16 (FP8 experts)" : prefill_moe_of(o_, m.config());
++    const std::string_view pf_moe = m.config().int8_experts() ? "w8a16 (INT8 GPTQ experts)"
++                                     : m.config().fp8_experts() ? "w8a16 (FP8 experts)" : prefill_moe_of(o_, m.config());
+     std::fprintf(stderr, "server: prompt reads run the experts %.*s (--prefill-moe %s)\n", static_cast<int>(pf_moe.size()), pf_moe.data(),
+                  o_.prefill_moe.c_str());
+     if (ls.prefill_fetch > 0)  // --prefill-fetch
+@@ -358,16 +369,26 @@ class Backend final : public serve::Backend {
+     adapter_ = std::make_unique<StepModelAdapter>(*model_);
+     // XEN_PIPE_SPLIT=S (with --tp 1 --card B): a second whole model on card XEN_PIPE_FRONT (default 0) runs layers
+     // [0, S) of a fresh prompt, this card the rest (step_model.hpp set_pipe)
+-    if (const int split = util::env_int_or("XEN_PIPE_SPLIT", 0); split > 0) {
++    if (pipe > 0) {
+       if (o_.tp != 1) throw serve::OptionError(backend_rule(BackendRule::mtp_depth), "XEN_PIPE_SPLIT runs with --tp 1");
+-      const int fc = util::env_int_or("XEN_PIPE_FRONT", 0);
++      const int split = pipe, fc = front_card;
+       ModelOptions fo = mo;
++      fo.first_expert_layer = 0;
++      if (split_weights) {
++        fo.end_expert_layer = split;
++        fo.pipe_front_dflash = !mo.dflash_dir.empty();
++      }
+       fo.dflash_dir.clear();
+       fo.mtp_dir.clear();
+       front_fab_ = std::make_unique<Fabric>(*loader_, serve::cards_for(*loader_, 1, fc, "qwen38", true, true), util::env_flag("XEN_PF_PROFILE"));
+       front_ = std::make_unique<Model>(*loader_, *front_fab_, o_.model_dir, fo);
+       adapter_->set_pipe(front_.get(), split);
+-      std::fprintf(stderr, "server: layer pipeline: card %d runs layers 0-%d of fresh prompts (loaded in %.1f s, hot experts %lld), card %d layers %d-%d, the head, the drafter and decode\n",
++      if (split_weights)
++        std::fprintf(stderr, "server: split weights: card %d owns layers 0-%d (%lld experts), card %d owns layers %d-%d (%lld experts); both stages run during decode\n",
++                     fc, split - 1, static_cast<long long>(front_->load_stats().hot[0]), o_.card, split,
++                     m.config().layers - 1, static_cast<long long>(ls.hot[0]));
++      else
++        std::fprintf(stderr, "server: layer pipeline: card %d runs layers 0-%d of fresh prompts (loaded in %.1f s, hot experts %lld), card %d layers %d-%d, the head, the drafter and decode\n",
+                    fc, split - 1, front_->load_stats().total_s, static_cast<long long>(front_->load_stats().hot[0]), o_.card, split, m.config().layers - 1);
+     }
+     adapter_->set_depth(o_.mtp_depth);
+diff --git a/src/arch/qwen38/step_model.cpp b/src/arch/qwen38/step_model.cpp
+index e22c39a..b3389bc 100644
+--- a/src/arch/qwen38/step_model.cpp
++++ b/src/arch/qwen38/step_model.cpp
+@@ -55,6 +55,37 @@ void StepModelAdapter::set_pipe(Model *front, int split) {
+   front_ = front;
+   split_ = split;
+   for (auto &h : hbuf_) h = front->pipe_alloc_host(front->pipe_host_bytes(m_.prefill_chunk()));
++  pipe_weights_ = m_.pipe_split_weights();
++  if (pipe_weights_) {
++    if (!front->pipe_split_weights()) throw std::logic_error("qwen38 adapter: split weights require both stages");
++    void *host = front->pipe_alloc_host(front->pipe_host_bytes(m_.step_rows_cap()));
++    front->set_pipe_decode_buffer(host);
++    m_.set_pipe_decode_buffer(host);
++  }
++}
++
++void StepModelAdapter::pipe_back(int slot, const int32_t *tokens, int n, int32_t next, int b, const EachFn &on_rows) {
++  m_.use_slot(slot);
++  m_.pipe_skip_ple(true);
++  try {
++    m_.prefill_begin(tokens, n, next, on_rows);
++    m_.pipe_back_in(split_, hbuf_[b], hand_[b]);
++    m_.prefill_advance(m_.config().layers);
++  } catch (...) {
++    m_.pipe_skip_ple(false);
++    m_.prefill_abort();
++    throw;
++  }
++  m_.pipe_skip_ple(false);
++}
++
++void StepModelAdapter::pipe_each(int slot, const int32_t *tokens, int n, int32_t next, const EachFn &on_rows) {
++  drain();
++  front_->use_slot(slot);
++  front_->prefill_begin(tokens, n, next);
++  front_->pipe_front(split_, hbuf_[0], hand_[0]);
++  pipe_back(slot, tokens, n, next, 0, on_rows);
++  last_ = (n - 1) % kernels::kDecodeRows;
+ }
+ 
+ void StepModelAdapter::pipe_prefill(int slot, const int32_t *tokens, int n, int32_t next) {
+@@ -68,17 +99,11 @@ void StepModelAdapter::pipe_prefill(int slot, const int32_t *tokens, int n, int3
+   const std::shared_future<void> prev = job_;
+   job_ = std::async(std::launch::async, [this, slot, tk = std::move(tk), n, next, b, prev]() {
+            if (prev.valid()) prev.get();
+-           m_.use_slot(slot);
+-           m_.pipe_skip_ple(true);
+-           m_.prefill_begin(tk.data(), n, next);
+-           m_.pipe_back_in(split_, hbuf_[b], hand_[b]);
+-           while (!m_.prefill_advance(m_.config().layers)) {
+-           }
+-           m_.pipe_skip_ple(false);
++           pipe_back(slot, tk.data(), n, next, b);
+          }).share();
+   jb_[b] = job_;
+   last_ = (n - 1) % kernels::kDecodeRows;
+-  if (next < 0) {  // the prompt's last call: the front's state of its layers to this model; decode runs here
++  if (next < 0 && !pipe_weights_) {  // the prompt's last call: the front's state of its layers to this model; decode runs here
+     drain();
+     const size_t need = front_->pipe_state_bytes(slot, split_);
+     if (need > shost_bytes_) {
+@@ -92,7 +117,7 @@ void StepModelAdapter::pipe_prefill(int slot, const int32_t *tokens, int n, int3
+ }
+ 
+ void StepModelAdapter::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
+-  if (front_ && pipe_live_) {
++  if (pipe_weights_ || (front_ && pipe_live_)) {
+     pipe_prefill(slot, tokens, n, next);
+     return;
+   }
+@@ -104,6 +129,10 @@ void StepModelAdapter::prefill(int slot, const int32_t *tokens, int n, int32_t n
+ }
+ 
+ void StepModelAdapter::prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) {
++  if (pipe_weights_) {
++    pipe_prefill(slot, tokens, n, next);
++    return;
++  }
+   drain();
+   pipe_live_ = false;
+   m_.use_slot(slot);
+@@ -111,7 +140,19 @@ void StepModelAdapter::prefill_begin(int slot, const int32_t *tokens, int n, int
+   last_ = (n - 1) % kernels::kDecodeRows;
+ }
+ 
++bool StepModelAdapter::prefill_advance(int layers) {
++  drain();
++  return pipe_weights_ || m_.prefill_advance(layers);
++}
++
+ void StepModelAdapter::prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, const RowsFn &on_rows) {
++  if (pipe_weights_) {
++    pipe_each(slot, tokens, n, next, [&](int row0, int rows) {
++      m_.logits(rows, rows_);
++      on_rows(row0, rows, rows_.data());
++    });
++    return;
++  }
+   drain();
+   pipe_live_ = false;
+   m_.use_slot(slot);
+@@ -126,6 +167,10 @@ void StepModelAdapter::prefill_rows(int slot, const int32_t *tokens, int n, int3
+ }
+ 
+ void StepModelAdapter::prefill_each(int slot, const int32_t *tokens, int n, int32_t next, const EachFn &on_rows) {
++  if (pipe_weights_) {
++    pipe_each(slot, tokens, n, next, on_rows);
++    return;
++  }
+   drain();
+   pipe_live_ = false;
+   m_.use_slot(slot);
+@@ -158,7 +203,7 @@ void StepModelAdapter::row_logprobs(int rows, const int32_t *targets, int top_n,
+ }
+ 
+ bool StepModelAdapter::prefill_row_logprobs(int slot, const int32_t *tokens, int n, int32_t next, const int32_t *targets, int top_n, core::TokenLogprob *out) {
+-  if (!rows_lp_ || !m_.pf_logprob_rows()) return false;
++  if (pipe_weights_ || !rows_lp_ || !m_.pf_logprob_rows()) return false;
+   drain();
+   pipe_live_ = false;
+   m_.use_slot(slot);
+@@ -233,6 +278,7 @@ void StepModelAdapter::verify(const std::vector<SpecSeg> &segs) {
+     s.push_back({g.slot, g.tokens, g.rows, g.parent});  // a tree's parent rows (DFlash trees)
+     vr_.push_back(g.rows);
+   }
++  if (pipe_weights_) front_->verify_batch(s);
+   m_.verify_batch(s);
+   vsegs_ = static_cast<int>(segs.size());
+ }
+@@ -272,6 +318,10 @@ std::vector<std::vector<int32_t>> StepModelAdapter::accept_dflash(const std::vec
+   std::vector<const int *> paths;
+   bool any = false;
+   for (const auto &x : a) paths.push_back(x.path), any |= x.path != nullptr;
++  if (pipe_weights_) {
++    if (any) front_->commit_batch(keep, paths);
++    else front_->commit_batch(keep);
++  }
+   if (any) m_.commit_batch(keep, paths);
+   else m_.commit_batch(keep);
+   auto out = m_.dflash_after_commit(keep, anchor.data(), depth);
+@@ -336,6 +386,7 @@ void StepModelAdapter::step(const std::vector<int> &slots, const int32_t *tokens
+   std::vector<Model::SeqRows> segs;
+   segs.reserve(slots.size());
+   for (size_t i = 0; i < slots.size(); ++i) segs.push_back({slots[i], tokens + i, 1});
++  if (pipe_weights_) front_->step_batch(segs);
+   m_.step_batch(segs);
+ }
+ 
+diff --git a/src/kernels/moe/fp8_experts.cpp b/src/kernels/moe/fp8_experts.cpp
+index 65bd2bd..4e9a13f 100644
+--- a/src/kernels/moe/fp8_experts.cpp
++++ b/src/kernels/moe/fp8_experts.cpp
+@@ -118,6 +118,21 @@ void check_card(const Fp8ExpertLayout &lay, int card, const char *who) {
+ 
+ }  // namespace
+ 
++ByteExpertLayout int8_expert_layout(int hidden, int inter, int cards) {
++  constexpr int G = kInt8ExpertGroup;
++  if (cards < 1 || hidden < 1 || inter < 1 || inter % cards || hidden % G || (inter / cards) % G)
++    throw std::invalid_argument("int8_expert_layout: hidden and inter / cards must be positive multiples of 64");
++  ByteExpertLayout l;
++  l.hidden = hidden, l.inter = inter, l.cards = cards, l.inter_c = inter / cards;
++  const size_t h = hidden, i = l.inter_c;
++  l.dn_codes = h * 2 * i;
++  l.gu_scales = l.dn_codes + i * h;
++  l.dn_scales = l.gu_scales + h / G * 2 * i * 2;
++  l.bytes = l.dn_scales + i / G * h * 2;
++  l.stride = (l.bytes + 1023) / 1024 * 1024;
++  return l;
++}
++
+ Fp8ExpertLayout fp8_expert_layout(int hidden, int inter, int cards) {
+   if (cards < 1 || inter % cards || hidden % kFp8Block || (inter / cards) % kFp8Block)
+     throw std::invalid_argument("fp8_expert_layout: hidden and inter / cards must be multiples of 128 (hidden " + std::to_string(hidden) + ", inter " +
+diff --git a/src/kernels/moe/moe.cpp b/src/kernels/moe/moe.cpp
+index 39bdb43..a3562aa 100644
+--- a/src/kernels/moe/moe.cpp
++++ b/src/kernels/moe/moe.cpp
+@@ -1928,7 +1928,7 @@ MoeEvents decode_shape(sycl::queue &q, const MoeShape &s, int rows, const bf16 *
+     e.gate_up = gate_up_ks<kM, true>(q, s, x, x, w, sc, ks);
+     rot_quant<kHalf>(q, s.rot, hrows, s.inter_local(), HW, sc.h, sc.hq, sc.hs);
+     e.down = down_ks<kM, true>(q, s, w, sc, dks);
+-  } else if (s.fp8()) {  // FP8 experts (moe_fp8.hpp): the shared slot by this path's launches (no routed slot), the routed by the FP8 pair
++  } else if (s.byte_weights()) {  // 8-bit experts (moe_fp8.hpp): the shared slot by this path's launches (no routed slot), the routed by the FP8 pair
+     const int live = std::min(rows, kM) * s.topk;
+     e.gate_up = gate_up_ks<kM, false>(q, s, x, x, w, sc, ks, 0);
+     moe_fp8_gate_up(q, s, kM, live, x, w, sc, ks);
+@@ -2005,7 +2005,7 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
+   if (rows < 1 || rows > kMoeRows || rows > s.rows_cap)
+     throw std::invalid_argument("moe_decode: " + std::to_string(rows) + " rows, the scratch holds steps of 1.." + std::to_string(std::min(s.rows_cap, kMoeRows)) +
+                                 " (MoeShape::rows_cap)");
+-  if (kW4SPer > 1 && !s.fp8() && (s.rot || s.a8 || (cpu && cpu->mail)))
++  if (kW4SPer > 1 && !s.byte_weights() && (s.rot || s.a8 || (cpu && cpu->mail)))
+     throw std::invalid_argument("moe_decode: a group-64 build (XEN_W4_SGROUP=64) runs the W4 experts on bf16 x only: no rot, no a8, no CPU path");
+   if (rows > kStepRows32 && (s.rot || s.a8 || (cpu && cpu->mail)))
+     throw std::invalid_argument("moe_decode: a step above 32 rows runs bf16 x only (no rot, no a8) and without the CPU path");
+@@ -2039,8 +2039,8 @@ MoeEvents moe_decode(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x,
+       (!s.tp || s.rot || s.a8 || !w.cold || !cpu->x || !cpu->y || !cpu->state || s.inter_local() > kWaitHMax || s.inter_local() % kHalf || s.hidden % 64 ||
+        kMoeCpuRows * s.topk > kMoeCpuMax))
+     throw std::invalid_argument("moe_decode: the CPU path needs tp, no rot / a8, MoeWeights::cold, the link's buffers, inter_local <= 1024 and 8 x topk <= kMoeCpuMax");
+-  if (s.fp8() && (!s.tp || s.rot || s.a8 || (cpu && cpu->mail) || rows > kStepRows32))
+-    throw std::invalid_argument("moe_decode: FP8 experts need tp, no rot / a8, no CPU path and steps of <= 32 rows");
++  if (s.byte_weights() && (!s.tp || s.rot || s.a8 || (cpu && cpu->mail) || rows > kStepRows32))
++    throw std::invalid_argument("moe_decode: 8-bit experts need tp, no rot / a8, no CPU path and steps of <= 32 rows");
+   const int sh = row_shape(rows);
+   if (sh == 4) return decode_shape<4>(q, s, rows, x, w, sc, wire, parity, out, gu_ksplit, dn_ksplit, cpu);
+   if (sh == 8) return decode_shape<8>(q, s, rows, x, w, sc, wire, parity, out, gu_ksplit, dn_ksplit, cpu);
+diff --git a/src/kernels/moe/moe_fp8.cpp b/src/kernels/moe/moe_fp8.cpp
+index 510021c..92e7fdc 100644
+--- a/src/kernels/moe/moe_fp8.cpp
++++ b/src/kernels/moe/moe_fp8.cpp
+@@ -1,4 +1,4 @@
+-// Xenithium · FP8 E4M3 routed experts (moe_fp8.hpp): the decode slot pair and the moe_rows segment pair.
++// Xenithium · FP8 E4M3 and GPTQ INT8 routed experts (moe_fp8.hpp): the decode slot pair and the moe_rows segment pair.
+ #include "xenithium/kernels/moe/moe_fp8.hpp"
+ 
+ #include <algorithm>
+@@ -16,16 +16,22 @@ namespace esimd = sycl::ext::intel::esimd;
+ using bf16 = moe_bf16;
+ 
+ constexpr int kW = 16;      // columns per tile
+-constexpr int kGroup = 128;  // k per block (= the scale block)
++template <bool Int8>
++inline constexpr int kGroup = Int8 ? kInt8ExpertGroup : kFp8Block;
++template <bool Int8>
++inline constexpr int kTileBytes = kGroup<Int8> * kW;
+ constexpr int kR = 8;       // rows per DPAS chain
+ constexpr int kAcc = kR * kW;
+ constexpr int kSeg = kMoeSegRows;
+ constexpr float kWiden = fp8t::kWidenScale;  // widen gives w x 2^-8
+ 
+-template <int KS>
++template <int KS, bool Int8>
+ class Fp8GateUpK;
++template <bool Int8>
+ class Fp8DownK;
++template <bool Int8>
+ class Fp8RowsGateUpK;
++template <bool Int8>
+ class Fp8RowsDownK;
+ 
+ template <int N>
+@@ -48,37 +54,72 @@ inline int mask_rows(uint32_t mask, int skip, int (&rows)[kR]) SYCL_ESIMD_FUNCTI
+   return total - skip;
+ }
+ 
+-// kR rows of a bf16 matrix (row r at p + rows[r] * ld) -> one 128-k A operand.
+-inline esimd::simd<bf16, kR * kGroup> a_rows(const bf16 *p, size_t ld, const int (&rows)[kR]) SYCL_ESIMD_FUNCTION {
+-  esimd::simd<bf16, kR * kGroup> a;
++// Gather the kR activation rows for one input group.
++template <bool Int8>
++inline esimd::simd<bf16, kR * kGroup<Int8>> a_rows(const bf16 *p, size_t ld, const int (&rows)[kR]) SYCL_ESIMD_FUNCTION {
++  esimd::simd<bf16, kR * kGroup<Int8>> a;
+ #pragma unroll
+-  for (int r = 0; r < kR; ++r) a.template select<kGroup, 1>(r * kGroup) = esimd::block_load<bf16, kGroup>(p + static_cast<size_t>(rows[r]) * ld);
++  for (int r = 0; r < kR; ++r) a.template select<kGroup<Int8>, 1>(r * kGroup<Int8>) = esimd::block_load<bf16, kGroup<Int8>>(p + static_cast<size_t>(rows[r]) * ld);
+   return a;
+ }
+ 
++// Each INT8 code is exactly representable in BF16. Apply the original group scale to
++// the FP32 DPAS result, using a distinct scale for each output column.
++template <bool Int8>
++inline void accum_group(esimd::simd<float, kAcc> &acc, const uint8_t *codes, const uint8_t *scales,
++                        size_t scale_row, int n, int tile, esimd::simd<bf16, kR * kGroup<Int8>> a) SYCL_ESIMD_FUNCTION {
++  if constexpr (Int8) {
++    constexpr int K = w4::kKPerCall, E = bf16t::kCallElems;
++    esimd::simd<float, kAcc> sum(0.f);
++#pragma unroll
++    for (int j = 0; j < kGroup<true> / K; ++j) {
++      const auto raw = esimd::block_load<int8_t, E>(reinterpret_cast<const int8_t *>(codes) + j * E);
++      const esimd::simd<float, E> as_float = raw;
++      const esimd::simd<bf16, E> w = as_float;
++      esimd::simd<bf16, kR * K> x;
++#pragma unroll
++      for (int row = 0; row < kR; ++row)
++        x.template select<K, 1>(row * K) = a.template select<K, 1>(row * kGroup<true> + j * K);
++      sum = esimd::xmx::dpas<8, kR, float, float, bf16, bf16>(sum, w, x);
++    }
++    const auto *s = reinterpret_cast<const sycl::half *>(scales) + scale_row * n + tile * kW;
++    const esimd::simd<float, kW> scale = esimd::block_load<sycl::half, kW>(s);
++#pragma unroll
++    for (int row = 0; row < kR; ++row) {
++      const esimd::simd<float, kW> value = sum.template select<kW, 1>(row * kW);
++      acc.template select<kW, 1>(row * kW) += value * scale;
++    }
++  } else {
++    const float s = reinterpret_cast<const float *>(scales)[scale_row * (n / kFp8Block) + tile * kW / kFp8Block];
++    acc += fp8t::dot<kR>(codes, a) * (s * kWiden);
++  }
++}
++
+ struct Geo {
+-  int H, I, TI, G, CB, HB, T, HW;
++  int H, I, TI, G, IG, T, HW;
+ };
++template <bool Int8>
+ Geo geo_of(const MoeShape &s) {
+   Geo g;
+-  g.H = s.hidden, g.I = s.inter_local(), g.TI = g.I / kW, g.G = g.H / kGroup, g.CB = g.I / kGroup, g.HB = g.H / kGroup, g.T = g.H / kW;
++  g.H = s.hidden, g.I = s.inter_local(), g.TI = g.I / kW, g.G = g.H / kGroup<Int8>, g.IG = g.I / kGroup<Int8>, g.T = g.H / kW;
+   g.HW = std::max(s.inter, s.shared_inter);
+   return g;
+ }
+ void check(const MoeShape &s, const char *who) {
+-  if (!s.tp || s.hidden % kGroup || s.inter_local() % kGroup || s.rot || s.a8)
+-    throw std::invalid_argument(std::string(who) + ": FP8 experts need the TP layout, 128-multiple hidden and per-card inter, no rot / a8");
++  const int group = s.int8_weights() ? kInt8ExpertGroup : kFp8Block;
++  if (!s.tp || s.hidden % group || s.inter_local() % group || s.rot || s.a8)
++    throw std::invalid_argument(std::string(who) + ": 8-bit experts need TP with complete scale groups and no rotation or int8 activations");
+ }
+ 
+ // ---- decode gate_up: a work-group per (slot, 8-row block, tile), KS items over the k groups -------------------
+-template <int KS>
++template <int KS, bool Int8>
+ sycl::event gate_up_dec(sycl::queue &q, const MoeShape &s, int shape, int live, const bf16 *x, const MoeWeights &w, const MoeScratch &sc) {
+-  const Geo gm = geo_of(s);
++  const Geo gm = geo_of<Int8>(s);
+   const int nb = (shape + kR - 1) / kR;
+   const MoeRoute *rt = sc.route;
+   bf16 *hbuf = sc.h;
+   const MoeBlobLayout lay = w.blob;
+-  return q.parallel_for<Fp8GateUpK<KS>>(
++  return q.parallel_for<Fp8GateUpK<KS, Int8>>(
+       sycl::nd_range<2>({static_cast<size_t>(live) * nb, static_cast<size_t>(gm.TI) * KS}, {1, static_cast<size_t>(KS)}),
+       [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+         esimd::slm_init<2 * KS * kAcc * sizeof(float)>();
+@@ -91,15 +132,13 @@ sycl::event gate_up_dec(sycl::queue &q, const MoeShape &s, int shape, int live,
+         const int n = mask_rows(rt->mask[u], b * kR, rows);
+         if (n <= 0) return;
+         const uint8_t *codes = blob + lay.gu_codes;
+-        const float *scl = reinterpret_cast<const float *>(blob + lay.gu_scales);
+-        const int cb = j * kW / kGroup;
++        const uint8_t *scl = blob + lay.gu_scales;
+         esimd::simd<float, kAcc> ag(0.f), au(0.f);
+         for (int g = part * gm.G / KS; g < (part + 1) * gm.G / KS; ++g) {
+-          const esimd::simd<bf16, kR * kGroup> a = a_rows(x + static_cast<size_t>(g) * kGroup, gm.H, rows);
+-          const uint8_t *bg = codes + (static_cast<size_t>(g) * 2 * gm.TI + j) * kFp8TileBytes;
+-          const float sg = scl[g * 2 * gm.CB + cb] * kWiden, su = scl[g * 2 * gm.CB + gm.CB + cb] * kWiden;
+-          ag += fp8t::dot<kR>(bg, a) * sg;
+-          au += fp8t::dot<kR>(bg + static_cast<size_t>(gm.TI) * kFp8TileBytes, a) * su;
++          const esimd::simd<bf16, kR * kGroup<Int8>> a = a_rows<Int8>(x + static_cast<size_t>(g) * kGroup<Int8>, gm.H, rows);
++          const uint8_t *bg = codes + (static_cast<size_t>(g) * 2 * gm.TI + j) * kTileBytes<Int8>;
++          accum_group<Int8>(ag, bg, scl, g, 2 * gm.I, j, a);
++          accum_group<Int8>(au, bg + static_cast<size_t>(gm.TI) * kTileBytes<Int8>, scl, g, 2 * gm.I, gm.TI + j, a);
+         }
+         if constexpr (KS > 1) {
+           esimd::slm_block_store<float, kAcc>(static_cast<uint32_t>(2 * part * kAcc * sizeof(float)), ag);
+@@ -127,8 +166,9 @@ sycl::event gate_up_dec(sycl::queue &q, const MoeShape &s, int shape, int live,
+ }
+ 
+ // ---- decode down: an item per (slot, 8-row block, output tile) ----------------------------------------------------
++template <bool Int8>
+ sycl::event down_dec(sycl::queue &q, const MoeShape &s, int shape, int live, const MoeWeights &w, const MoeScratch &sc) {
+-  const Geo gm = geo_of(s);
++  const Geo gm = geo_of<Int8>(s);
+   const int nb = (shape + kR - 1) / kR;
+   const MoeRoute *rt = sc.route;
+   const bf16 *hbuf = sc.h;
+@@ -137,7 +177,7 @@ sycl::event down_dec(sycl::queue &q, const MoeShape &s, int shape, int live, con
+   const bool round_y = s.down_bf16;
+   constexpr int kWg = 16;
+   const size_t tiles = static_cast<size_t>((gm.T + kWg - 1) / kWg * kWg);
+-  return q.parallel_for<Fp8DownK>(sycl::nd_range<2>({static_cast<size_t>(live) * nb, tiles}, {1, kWg}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
++  return q.parallel_for<Fp8DownK<Int8>>(sycl::nd_range<2>({static_cast<size_t>(live) * nb, tiles}, {1, kWg}), [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+     const int g0 = static_cast<int>(it.get_group(0)), u = g0 / nb, b = g0 % nb;
+     const int t = static_cast<int>(it.get_global_id(1));
+     if (t >= gm.T || u >= rt->count) return;
+@@ -147,13 +187,12 @@ sycl::event down_dec(sycl::queue &q, const MoeShape &s, int shape, int live, con
+     const int n = mask_rows(rt->mask[u], b * kR, rows);
+     if (n <= 0) return;
+     const uint8_t *codes = blob + lay.dn_codes;
+-    const float *scl = reinterpret_cast<const float *>(blob + lay.dn_scales);
++    const uint8_t *scl = blob + lay.dn_scales;
+     const bf16 *hp = hbuf + static_cast<size_t>(u) * shape * gm.HW;
+-    const int cb = t * kW / kGroup;
+     esimd::simd<float, kAcc> acc(0.f);
+-    for (int g = 0; g < gm.CB; ++g) {
+-      const esimd::simd<bf16, kR * kGroup> a = a_rows(hp + static_cast<size_t>(g) * kGroup, gm.HW, rows);
+-      acc += fp8t::dot<kR>(codes + (static_cast<size_t>(g) * gm.T + t) * kFp8TileBytes, a) * (scl[g * gm.HB + cb] * kWiden);
++    for (int g = 0; g < gm.IG; ++g) {
++      const esimd::simd<bf16, kR * kGroup<Int8>> a = a_rows<Int8>(hp + static_cast<size_t>(g) * kGroup<Int8>, gm.HW, rows);
++      accum_group<Int8>(acc, codes + (static_cast<size_t>(g) * gm.T + t) * kTileBytes<Int8>, scl, g, gm.H, t, a);
+     }
+     if (round_y) acc = esimd::simd<bf16, kAcc>(acc);
+     float *pp = part + static_cast<size_t>(u) * shape * gm.H + t * kW;
+@@ -188,31 +227,38 @@ sycl::event moe_fp8_gate_up(sycl::queue &q, const MoeShape &s, int shape, int li
+   check(s, "moe_fp8_gate_up");
+   if (shape < 1 || shape > kStepRows32 || live < 0) throw std::invalid_argument("moe_fp8_gate_up: shape 1..32 rows");
+   if (live == 0) return sycl::event{};
+-  return ksplit >= 8   ? gate_up_dec<8>(q, s, shape, live, x, w, sc)
+-         : ksplit >= 4 ? gate_up_dec<4>(q, s, shape, live, x, w, sc)
+-         : ksplit >= 2 ? gate_up_dec<2>(q, s, shape, live, x, w, sc)
+-                       : gate_up_dec<1>(q, s, shape, live, x, w, sc);
++  if (s.int8_weights()) {
++    if (ksplit >= 8) return gate_up_dec<8, true>(q, s, shape, live, x, w, sc);
++    if (ksplit >= 4) return gate_up_dec<4, true>(q, s, shape, live, x, w, sc);
++    if (ksplit >= 2) return gate_up_dec<2, true>(q, s, shape, live, x, w, sc);
++    return gate_up_dec<1, true>(q, s, shape, live, x, w, sc);
++  }
++  return ksplit >= 8   ? gate_up_dec<8, false>(q, s, shape, live, x, w, sc)
++         : ksplit >= 4 ? gate_up_dec<4, false>(q, s, shape, live, x, w, sc)
++         : ksplit >= 2 ? gate_up_dec<2, false>(q, s, shape, live, x, w, sc)
++                       : gate_up_dec<1, false>(q, s, shape, live, x, w, sc);
+ }
+ 
+ sycl::event moe_fp8_down(sycl::queue &q, const MoeShape &s, int shape, int live, const MoeWeights &w, const MoeScratch &sc) {
+   check(s, "moe_fp8_down");
+   if (shape < 1 || shape > kStepRows32 || live < 0) throw std::invalid_argument("moe_fp8_down: shape 1..32 rows");
+   if (live == 0) return sycl::event{};
+-  return down_dec(q, s, shape, live, w, sc);
++  return s.int8_weights() ? down_dec<true>(q, s, shape, live, w, sc) : down_dec<false>(q, s, shape, live, w, sc);
+ }
+ 
+ // ---- moe_rows: an item per (segment, 8-row half, tile) --------------------------------------------------------
+-sycl::event moe_rows_fp8_gate_up(sycl::queue &q, const MoeShape &s, int max_segs, const bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc) {
++template <bool Int8>
++static sycl::event rows_gate_up(sycl::queue &q, const MoeShape &s, int max_segs, const bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc) {
+   check(s, "moe_rows_fp8_gate_up");
+   static_assert(kSeg == 2 * kR, "a segment is two 8-row halves");
+-  const Geo gm = geo_of(s);
++  const Geo gm = geo_of<Int8>(s);
+   const MoeBlobLayout lay = w.blob;
+   const uint8_t *const *blobs = w.blobs;
+   const int32_t *seg = sc.seg, *seg_n = sc.seg_n, *row = sc.row;
+   bf16 *hbuf = sc.h;
+   const size_t per_seg = 2 * static_cast<size_t>(gm.TI), items = static_cast<size_t>(max_segs) * per_seg;
+   constexpr int kWg = 8;
+-  return q.parallel_for<Fp8RowsGateUpK>(sycl::nd_range<1>((items + kWg - 1) / kWg * kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
++  return q.parallel_for<Fp8RowsGateUpK<Int8>>(sycl::nd_range<1>((items + kWg - 1) / kWg * kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+     const size_t gid = it.get_global_id(0);
+     const int sid = static_cast<int>(gid / per_seg), hb = static_cast<int>(gid % per_seg) / gm.TI, j = static_cast<int>(gid % gm.TI);
+     if (sid >= seg_n[0]) return;
+@@ -225,14 +271,13 @@ sycl::event moe_rows_fp8_gate_up(sycl::queue &q, const MoeShape &s, int max_segs
+     for (int r = 0; r < kR; ++r) rows[r] = row[pos[r]];
+     const uint8_t *blob = blobs[e];
+     const uint8_t *codes = blob + lay.gu_codes;
+-    const float *scl = reinterpret_cast<const float *>(blob + lay.gu_scales);
+-    const int cb = j * kW / kGroup;
++    const uint8_t *scl = blob + lay.gu_scales;
+     esimd::simd<float, kAcc> ag(0.f), au(0.f);
+     for (int g = 0; g < gm.G; ++g) {
+-      const esimd::simd<bf16, kR * kGroup> a = a_rows(x + static_cast<size_t>(g) * kGroup, gm.H, rows);
+-      const uint8_t *bg = codes + (static_cast<size_t>(g) * 2 * gm.TI + j) * kFp8TileBytes;
+-      ag += fp8t::dot<kR>(bg, a) * (scl[g * 2 * gm.CB + cb] * kWiden);
+-      au += fp8t::dot<kR>(bg + static_cast<size_t>(gm.TI) * kFp8TileBytes, a) * (scl[g * 2 * gm.CB + gm.CB + cb] * kWiden);
++      const esimd::simd<bf16, kR * kGroup<Int8>> a = a_rows<Int8>(x + static_cast<size_t>(g) * kGroup<Int8>, gm.H, rows);
++      const uint8_t *bg = codes + (static_cast<size_t>(g) * 2 * gm.TI + j) * kTileBytes<Int8>;
++      accum_group<Int8>(ag, bg, scl, g, 2 * gm.I, j, a);
++      accum_group<Int8>(au, bg + static_cast<size_t>(gm.TI) * kTileBytes<Int8>, scl, g, 2 * gm.I, gm.TI + j, a);
+     }
+     const esimd::simd<float, kAcc> gb = esimd::simd<bf16, kAcc>(ag);
+     const esimd::simd<float, kAcc> ub = esimd::simd<bf16, kAcc>(au);
+@@ -246,9 +291,10 @@ sycl::event moe_rows_fp8_gate_up(sycl::queue &q, const MoeShape &s, int max_segs
+   });
+ }
+ 
+-sycl::event moe_rows_fp8_down(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc) {
++template <bool Int8>
++static sycl::event rows_down(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc) {
+   check(s, "moe_rows_fp8_down");
+-  const Geo gm = geo_of(s);
++  const Geo gm = geo_of<Int8>(s);
+   const MoeBlobLayout lay = w.blob;
+   const uint8_t *const *blobs = w.blobs;
+   const int32_t *seg = sc.seg, *seg_n = sc.seg_n;
+@@ -256,7 +302,7 @@ sycl::event moe_rows_fp8_down(sycl::queue &q, const MoeShape &s, int max_segs, c
+   bf16 *y = sc.y;
+   const size_t per_seg = 2 * static_cast<size_t>(gm.T), items = static_cast<size_t>(max_segs) * per_seg;
+   constexpr int kWg = 8;
+-  return q.parallel_for<Fp8RowsDownK>(sycl::nd_range<1>((items + kWg - 1) / kWg * kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
++  return q.parallel_for<Fp8RowsDownK<Int8>>(sycl::nd_range<1>((items + kWg - 1) / kWg * kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+     const size_t gid = it.get_global_id(0);
+     const int sid = static_cast<int>(gid / per_seg), hb = static_cast<int>(gid % per_seg) / gm.T, t = static_cast<int>(gid % gm.T);
+     if (sid >= seg_n[0]) return;
+@@ -267,12 +313,11 @@ sycl::event moe_rows_fp8_down(sycl::queue &q, const MoeShape &s, int max_segs, c
+     if (m <= 0) return;
+     const uint8_t *blob = blobs[e];
+     const uint8_t *codes = blob + lay.dn_codes;
+-    const float *scl = reinterpret_cast<const float *>(blob + lay.dn_scales);
+-    const int cb = t * kW / kGroup;
++    const uint8_t *scl = blob + lay.dn_scales;
+     esimd::simd<float, kAcc> acc(0.f);
+-    for (int g = 0; g < gm.CB; ++g) {
+-      const esimd::simd<bf16, kR * kGroup> a = a_rows(hbuf + static_cast<size_t>(g) * kGroup, gm.I, pos);
+-      acc += fp8t::dot<kR>(codes + (static_cast<size_t>(g) * gm.T + t) * kFp8TileBytes, a) * (scl[g * gm.HB + cb] * kWiden);
++    for (int g = 0; g < gm.IG; ++g) {
++      const esimd::simd<bf16, kR * kGroup<Int8>> a = a_rows<Int8>(hbuf + static_cast<size_t>(g) * kGroup<Int8>, gm.I, pos);
++      accum_group<Int8>(acc, codes + (static_cast<size_t>(g) * gm.T + t) * kTileBytes<Int8>, scl, g, gm.H, t, a);
+     }
+     esimd::simd<bf16, kAcc> yb = acc;  // y in bf16, as the int4 rows path
+ #pragma unroll
+@@ -284,4 +329,13 @@ sycl::event moe_rows_fp8_down(sycl::queue &q, const MoeShape &s, int max_segs, c
+   });
+ }
+ 
++sycl::event moe_rows_fp8_gate_up(sycl::queue &q, const MoeShape &s, int max_segs, const bf16 *x,
++                                 const MoeWeights &w, const MoeRowsScratch &sc) {
++  return s.int8_weights() ? rows_gate_up<true>(q, s, max_segs, x, w, sc) : rows_gate_up<false>(q, s, max_segs, x, w, sc);
++}
++
++sycl::event moe_rows_fp8_down(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc) {
++  return s.int8_weights() ? rows_down<true>(q, s, max_segs, w, sc) : rows_down<false>(q, s, max_segs, w, sc);
++}
++
+ }  // namespace xenithium::kernels
+diff --git a/src/kernels/moe/moe_rows.cpp b/src/kernels/moe/moe_rows.cpp
+index f27eb26..44ddafc 100644
+--- a/src/kernels/moe/moe_rows.cpp
++++ b/src/kernels/moe/moe_rows.cpp
+@@ -654,10 +654,10 @@ sycl::event moe_rows_wire_init(sycl::queue &q, const MoeShape &s, int rows_max,
+ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc, const MoeRowsWire *wire,
+                    int parity, bf16 *out, bool a8, bool fuse) {
+   if (!s.tp) throw std::invalid_argument("moe_rows: expert TP layout only");
+-  if (kW4SPer > 1 && !s.fp8() && (s.rot || s.w4_bias))
++  if (kW4SPer > 1 && !s.byte_weights() && (s.rot || s.w4_bias))
+     throw std::invalid_argument("moe_rows: a group-64 build (XEN_W4_SGROUP=64): no rotation, no w4_bias");
+-  if (s.fp8() && (s.rot || a8 || s.w4_bias))
+-    throw std::invalid_argument("moe_rows: FP8 experts run W8A16 (moe_fp8.hpp): no rotation, no W4A8 (a8), no w4_bias");
++  if (s.byte_weights() && (s.rot || a8 || s.w4_bias))
++    throw std::invalid_argument("moe_rows: 8-bit experts run W8A16 (moe_fp8.hpp): no rotation, no W4A8 (a8), no w4_bias");
+   if (s.experts > kGroupItems || s.experts > 32 * kLanes || s.topk > kMoeMaxTopk || s.topk > kLanes) throw std::invalid_argument("moe_rows: experts / topk");
+   if (s.hidden % kCombineCols || s.inter_local() % kQuarter || s.shared_inter % kW) throw std::invalid_argument("moe_rows: shape");
+   // W4A8 on the block list (160, 256 or 320 columns per card): the block kernels with per-segment h scales; without it the
+@@ -738,7 +738,11 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
+       else quant_rows<kHalf>(q, m * s.topk, s.inter_local(), sc.h, sc.hq, sc.hs);
+       ev.down = down8(q, s, max_segs, ws, sc);
+     }
+-  } else if (s.fp8()) {
++  } else if (s.int8_weights() && sc.blk && sc.blk_n && moe_rows_blk_shape(s)) {
++    const int max_blks = moe_rows_max_blks(s, m);
++    ev.gate_up = moe_rows_gate_up_blk(q, s, max_blks, x, ws, sc);
++    ev.down = moe_rows_down_blk(q, s, max_blks, ws, sc);
++  } else if (s.byte_weights()) {
+     ev.gate_up = moe_rows_fp8_gate_up(q, s, max_segs, x, ws, sc);
+     ev.down = moe_rows_fp8_down(q, s, max_segs, ws, sc);
+   } else {
+diff --git a/src/kernels/moe/moe_rows_gu.cpp b/src/kernels/moe/moe_rows_gu.cpp
+index 4a3d659..68d1469 100644
+--- a/src/kernels/moe/moe_rows_gu.cpp
++++ b/src/kernels/moe/moe_rows_gu.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include <sycl/ext/intel/esimd.hpp>
+ 
++#include "xenithium/kernels/moe/fp8_experts.hpp"
+ #include "xenithium/kernels/moe/moe_rows.hpp"
+ #include "xenithium/kernels/pack.hpp"
+ #include "xenithium/kernels/tile/w4_tile.hpp"
+@@ -229,13 +230,35 @@ inline constexpr float kW4Bias = -(128.f + kW4Zero);  // BIAS: the operand is (q
+ // same bits (BIAS false). BIAS: the stager also writes each row's group sum beside the tiles, the chain start.
+ inline constexpr int kGuABytes = kMoeBlkRows * kGroup * 2;
+ 
++template <int N>
++inline esimd::simd<bf16, N> widen_int8(esimd::simd<uint8_t, N> bytes) SYCL_ESIMD_FUNCTION {
++  const esimd::simd<int8_t, N> signed_codes = bytes.template bit_cast_view<int8_t>();
++  const esimd::simd<float, N> codes = signed_codes;
++  return codes;
++}
++
++template <bool Int8, int N>
++inline esimd::simd<uint8_t, N> load_down_codes(const uint8_t *p) SYCL_ESIMD_FUNCTION {
++  if constexpr (Int8) {
++    esimd::simd<uint8_t, N> codes;
++    codes.template select<N / 2, 1>(0) = esimd::block_load<uint8_t, N / 2>(p);
++    codes.template select<N / 2, 1>(N / 2) = esimd::block_load<uint8_t, N / 2>(p + N / 2);
++    return codes;
++  } else {
++    return esimd::block_load<uint8_t, N>(p);
++  }
++}
++
+ template <bool BIAS>
+ inline constexpr int kGuSlot = kGuABytes + (BIAS ? kMoeBlkRows * 4 : 0);  // one group's A tiles (+ the rows' sums)
+ 
+-template <int TI, int NRB, bool BIAS, int KG>
++template <int TI, int NRB, bool BIAS, int KG, bool Int8>
+ inline void gate_up_blk_body(int j, int n, int p0, int H, int I, int G, const uint8_t *codes, const sycl::half *scales, const int32_t *row,
+                              const bf16 *x, bf16 *hbuf) SYCL_ESIMD_FUNCTION {
+   constexpr int R = NRB * 8, kMine = (R + TI - 1) / TI, kTile = 8 * w4::kKPerCall, kSlot = kGuSlot<BIAS>;
++  constexpr int groups_per_tile = Int8 ? kGroup / kInt8ExpertGroup : kW4SPer;
++  constexpr int call_bytes = w4::kCallBytes * (Int8 ? 2 : 1);
++  static_assert(!Int8 || !BIAS);
+   int rr[kMine];  // this thread's staged rows r = j, j + TI... below R (past n: the last row)
+ #pragma unroll
+   for (int i = 0; i < kMine; ++i) {
+@@ -265,13 +288,16 @@ inline void gate_up_blk_body(int j, int n, int p0, int H, int I, int G, const ui
+     if (g % KG == 0 && g + KG < G)  // the next KG groups into the other half of the slots
+ #pragma unroll
+       for (int gi = 0; gi < KG; ++gi) stage(g + KG + gi, ((g / KG + 1) & 1) * KG + gi);
+-    auto rg = w4::load_block(codes + (static_cast<size_t>(g) * 2 * TI + j) * kW4BlockBytes);
+-    auto ru = w4::load_block(codes + (static_cast<size_t>(g) * 2 * TI + TI + j) * kW4BlockBytes);
++    esimd::simd<uint8_t, kW4BlockBytes> rg, ru;
++    if constexpr (!Int8) {
++      rg = w4::load_block(codes + (static_cast<size_t>(g) * 2 * TI + j) * kW4BlockBytes);
++      ru = w4::load_block(codes + (static_cast<size_t>(g) * 2 * TI + TI + j) * kW4BlockBytes);
++    }
+     const uint32_t base = static_cast<uint32_t>((((g / KG) & 1) * KG + g % KG) * kSlot);
+ #pragma unroll
+-    for (int sh = 0; sh < kW4SPer; ++sh) {  // scale rows of the block (two at group 64; BIAS refused there)
+-      const esimd::simd<float, kW> sg = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g * kW4SPer + sh) * 2 * I + j * kW);
+-      const esimd::simd<float, kW> su = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g * kW4SPer + sh) * 2 * I + (TI + j) * kW);
++    for (int sh = 0; sh < groups_per_tile; ++sh) {  // scale rows of the block (two at group 64; BIAS refused there)
++      const esimd::simd<float, kW> sg = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g * groups_per_tile + sh) * 2 * I + j * kW);
++      const esimd::simd<float, kW> su = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(g * groups_per_tile + sh) * 2 * I + (TI + j) * kW);
+       esimd::simd<float, R * kW> pg(0.f), pu(0.f);
+       if constexpr (BIAS) {
+ #pragma unroll
+@@ -283,9 +309,17 @@ inline void gate_up_blk_body(int j, int n, int p0, int H, int I, int G, const ui
+         pu = pg;
+       }
+ #pragma unroll
+-      for (int jc = sh * w4::kCalls / kW4SPer; jc < (sh + 1) * w4::kCalls / kW4SPer; ++jc) {
+-        const esimd::simd<bf16, 2 * w4::kCallBytes> bg = w4::widen_call<BIAS, w4::CodeOrder::s4>(rg.template select<w4::kCallBytes, 1>(jc * w4::kCallBytes));
+-        const esimd::simd<bf16, 2 * w4::kCallBytes> bu = w4::widen_call<BIAS, w4::CodeOrder::s4>(ru.template select<w4::kCallBytes, 1>(jc * w4::kCallBytes));
++      for (int jc = sh * w4::kCalls / groups_per_tile; jc < (sh + 1) * w4::kCalls / groups_per_tile; ++jc) {
++        esimd::simd<bf16, 2 * w4::kCallBytes> bg, bu;
++        if constexpr (Int8) {
++          const size_t t = static_cast<size_t>(g * groups_per_tile + sh) * 2 * TI + j;
++          const size_t off = (jc % (w4::kCalls / groups_per_tile)) * call_bytes;
++          bg = widen_int8(esimd::block_load<uint8_t, call_bytes>(codes + t * kInt8ExpertTileBytes + off));
++          bu = widen_int8(esimd::block_load<uint8_t, call_bytes>(codes + (t + TI) * kInt8ExpertTileBytes + off));
++        } else {
++          bg = w4::widen_call<BIAS, w4::CodeOrder::s4>(rg.template select<w4::kCallBytes, 1>(jc * w4::kCallBytes));
++          bu = w4::widen_call<BIAS, w4::CodeOrder::s4>(ru.template select<w4::kCallBytes, 1>(jc * w4::kCallBytes));
++        }
+         esimd::simd<bf16, NRB * kTile> at = esimd::slm_block_load<bf16, NRB * kTile>(base + static_cast<uint32_t>(jc * NRB * kTile * 2));
+ #pragma unroll
+         for (int rb = 0; rb < NRB; ++rb) {
+@@ -323,9 +357,9 @@ inline void gate_up_blk_body(int j, int n, int p0, int H, int I, int G, const ui
+   }
+ }
+ 
+-template <int TI, bool BIAS, int KG>
++template <int TI, bool BIAS, int KG, bool Int8>
+ class MrGateUpBlkT;
+-template <int TI, bool BIAS, int KG>
++template <int TI, bool BIAS, int KG, bool Int8 = false>
+ sycl::event gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc) {
+   const int H = s.hidden, I = s.inter_local(), G = H / kGroup;
+   const MoeBlobLayout lay = w.blob;
+@@ -333,7 +367,7 @@ sycl::event gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const b
+   const int32_t *blk = sc.blk, *blk_n = sc.blk_n, *row = sc.row;
+   bf16 *hbuf = sc.h;
+   return q.submit([&](sycl::handler &cgh) {
+-    cgh.parallel_for<MrGateUpBlkT<TI, BIAS, KG>>(sycl::nd_range<1>(static_cast<size_t>(max_blks) * TI, TI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
++    cgh.parallel_for<MrGateUpBlkT<TI, BIAS, KG, Int8>>(sycl::nd_range<1>(static_cast<size_t>(max_blks) * TI, TI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+       esimd::slm_init<2 * KG * kGuSlot<BIAS>>();
+       const int b = static_cast<int>(it.get_group(0)), j = static_cast<int>(it.get_local_id(0));
+       if (b >= blk_n[0]) return;  // the whole work-group
+@@ -343,10 +377,10 @@ sycl::event gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const b
+       const uint8_t *codes = blob + lay.gu_codes;
+       const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.gu_scales);
+       switch ((n + 7) / 8) {  // uniform over the work-group
+-        case 1: gate_up_blk_body<TI, 1, BIAS, KG>(j, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
+-        case 2: gate_up_blk_body<TI, 2, BIAS, KG>(j, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
+-        case 3: gate_up_blk_body<TI, 3, BIAS, KG>(j, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
+-        default: gate_up_blk_body<TI, 4, BIAS, KG>(j, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
++        case 1: gate_up_blk_body<TI, 1, BIAS, KG, Int8>(j, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
++        case 2: gate_up_blk_body<TI, 2, BIAS, KG, Int8>(j, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
++        case 3: gate_up_blk_body<TI, 3, BIAS, KG, Int8>(j, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
++        default: gate_up_blk_body<TI, 4, BIAS, KG, Int8>(j, n, p0, H, I, G, codes, scales, row, x, hbuf); break;
+       }
+     });
+   });
+@@ -371,10 +405,12 @@ sycl::event gate_up_blk_ti(sycl::queue &q, const MoeShape &s, int max_blks, cons
+ // piece's codes loading meanwhile. Each (row, column) keeps down2's chain (per k piece: its calls from zero,
+ // w4:apply_scale with the piece's group scale) and its bf16 store: the same bits. NPMAX: the most k pieces per card
+ // (NP = I / PK at run time).
+-template <int PK, int NPMAX, int NRB>
++template <int PK, int NPMAX, int NRB, bool Int8>
+ inline void down_blk_body(int j, int n, int p0, int H, int I, int NP, int pg0, const uint8_t *codes, const sycl::half *scales, const bf16 *hbuf,
+                           bf16 *y) SYCL_ESIMD_FUNCTION {
+-  constexpr int kPB = PK * kW4BlockBytes / kGroup, PG = kW4SGroup / PK, kCB = w4::kCallBytes, kKC = w4::kKPerCall, kJC = PK / kKC;
++  constexpr int kPB = Int8 ? kInt8ExpertTileBytes : PK * kW4BlockBytes / kGroup;
++  constexpr int PG = (Int8 ? kInt8ExpertGroup : kW4SGroup) / PK, kCB = w4::kCallBytes * (Int8 ? 2 : 1);
++  constexpr int kKC = w4::kKPerCall, kJC = PK / kKC;
+   constexpr int R = NRB * 8, T = 16, kTile = 8 * kKC;
+   const int tiles = H / kW, pairs = tiles / 2;
+   // stage: row r (past n: the last row), piece g, call jc -> [g][jc][rb][rl][16]
+@@ -393,13 +429,13 @@ inline void down_blk_body(int j, int n, int p0, int H, int I, int NP, int pg0, c
+   for (int pr = j; pr < pairs; pr += T) {
+     const int t0 = pr * 2;
+     esimd::simd<float, R * kW> acc0(0.f), acc1(0.f);
+-    esimd::simd<uint8_t, kPB> nx0 = esimd::block_load<uint8_t, kPB>(codes + static_cast<size_t>(t0) * kPB);
+-    esimd::simd<uint8_t, kPB> nx1 = esimd::block_load<uint8_t, kPB>(codes + static_cast<size_t>(t0 + 1) * kPB);
++    esimd::simd<uint8_t, kPB> nx0 = load_down_codes<Int8, kPB>(codes + static_cast<size_t>(t0) * kPB);
++    esimd::simd<uint8_t, kPB> nx1 = load_down_codes<Int8, kPB>(codes + static_cast<size_t>(t0 + 1) * kPB);
+     for (int g = 0; g < NP; ++g) {
+       esimd::simd<uint8_t, kPB> raw0 = nx0, raw1 = nx1;
+       if (g + 1 < NP) {  // the next piece's codes
+-        nx0 = esimd::block_load<uint8_t, kPB>(codes + (static_cast<size_t>(g + 1) * tiles + t0) * kPB);
+-        nx1 = esimd::block_load<uint8_t, kPB>(codes + (static_cast<size_t>(g + 1) * tiles + t0 + 1) * kPB);
++        nx0 = load_down_codes<Int8, kPB>(codes + (static_cast<size_t>(g + 1) * tiles + t0) * kPB);
++        nx1 = load_down_codes<Int8, kPB>(codes + (static_cast<size_t>(g + 1) * tiles + t0 + 1) * kPB);
+       }
+       const int srow = (pg0 + g) / PG - pg0 / PG;
+       const esimd::simd<float, kW> sc0 = esimd::block_load<sycl::half, kW>(scales + static_cast<size_t>(srow) * H + t0 * kW);
+@@ -407,8 +443,14 @@ inline void down_blk_body(int j, int n, int p0, int H, int I, int NP, int pg0, c
+       esimd::simd<float, R * kW> s0(0.f), s1(0.f);
+ #pragma unroll
+       for (int jc = 0; jc < kJC; ++jc) {
+-        const esimd::simd<bf16, 2 * kCB> bb0 = w4::widen_call<false>(raw0.template select<kCB, 1>(jc * kCB));
+-        const esimd::simd<bf16, 2 * kCB> bb1 = w4::widen_call<false>(raw1.template select<kCB, 1>(jc * kCB));
++        esimd::simd<bf16, 2 * w4::kCallBytes> bb0, bb1;
++        if constexpr (Int8) {
++          bb0 = widen_int8<kCB>(raw0.template select<kCB, 1>(jc * kCB));
++          bb1 = widen_int8<kCB>(raw1.template select<kCB, 1>(jc * kCB));
++        } else {
++          bb0 = w4::widen_call<false>(raw0.template select<kCB, 1>(jc * kCB));
++          bb1 = w4::widen_call<false>(raw1.template select<kCB, 1>(jc * kCB));
++        }
+         esimd::simd<bf16, NRB * kTile> at = esimd::slm_block_load<bf16, NRB * kTile>(static_cast<uint32_t>(((g * kJC + jc) * NRB) * kTile * 2));
+ #pragma unroll
+         for (int rb = 0; rb < NRB; ++rb) {
+@@ -441,9 +483,9 @@ inline void down_blk_body(int j, int n, int p0, int H, int I, int NP, int pg0, c
+   }
+ }
+ 
+-template <int PK, int NPMAX>
++template <int PK, int NPMAX, bool Int8>
+ class MrDownBlk;
+-template <int PK, int NPMAX>
++template <int PK, int NPMAX, bool Int8 = false>
+ sycl::event down_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc) {
+   constexpr int T = 16;
+   constexpr int kABytes = kMoeBlkRows * PK * NPMAX * 2;
+@@ -455,7 +497,7 @@ sycl::event down_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeW
+   const bf16 *hbuf = sc.h;
+   bf16 *y = sc.y;
+   return q.submit([&](sycl::handler &cgh) {
+-    cgh.parallel_for<MrDownBlk<PK, NPMAX>>(sycl::nd_range<1>(static_cast<size_t>(max_blks) * T, T), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
++    cgh.parallel_for<MrDownBlk<PK, NPMAX, Int8>>(sycl::nd_range<1>(static_cast<size_t>(max_blks) * T, T), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+       esimd::slm_init<kABytes>();
+       const int b = static_cast<int>(it.get_group(0)), j = static_cast<int>(it.get_local_id(0));
+       if (b >= blk_n[0]) return;
+@@ -465,10 +507,10 @@ sycl::event down_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeW
+       const uint8_t *codes = blob + lay.dn_codes;
+       const sycl::half *scales = reinterpret_cast<const sycl::half *>(blob + lay.dn_scales);
+       switch ((n + 7) / 8) {  // uniform over the work-group
+-        case 1: down_blk_body<PK, NPMAX, 1>(j, n, p0, H, I, NP, pg0, codes, scales, hbuf, y); break;
+-        case 2: down_blk_body<PK, NPMAX, 2>(j, n, p0, H, I, NP, pg0, codes, scales, hbuf, y); break;
+-        case 3: down_blk_body<PK, NPMAX, 3>(j, n, p0, H, I, NP, pg0, codes, scales, hbuf, y); break;
+-        default: down_blk_body<PK, NPMAX, 4>(j, n, p0, H, I, NP, pg0, codes, scales, hbuf, y); break;
++        case 1: down_blk_body<PK, NPMAX, 1, Int8>(j, n, p0, H, I, NP, pg0, codes, scales, hbuf, y); break;
++        case 2: down_blk_body<PK, NPMAX, 2, Int8>(j, n, p0, H, I, NP, pg0, codes, scales, hbuf, y); break;
++        case 3: down_blk_body<PK, NPMAX, 3, Int8>(j, n, p0, H, I, NP, pg0, codes, scales, hbuf, y); break;
++        default: down_blk_body<PK, NPMAX, 4, Int8>(j, n, p0, H, I, NP, pg0, codes, scales, hbuf, y); break;
+       }
+     });
+   });
+@@ -786,13 +828,26 @@ sycl::event moe_rows_down2(sycl::queue &q, const MoeShape &s, int max_segs, cons
+ 
+ bool moe_rows_blk_shape(const MoeShape &s) {
+   const int I = s.inter_local(), ti = I / kW, PK = moe_tp_piece(I);
++  if (s.int8_weights()) return (I == 256 || I == 512) && s.hidden % kGroup == 0;
+   return I % kW == 0 && (ti == 8 || ti == 10 || ti == 16 || ti == 20) && s.hidden % 32 == 0 && s.hidden % kGroup == 0 && I % PK == 0 && I / PK <= 10;
+ }
+ sycl::event moe_rows_gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc) {
++  if (s.int8_weights()) {
++    if (!moe_rows_blk_shape(s)) throw std::invalid_argument("INT8 gate_up block: unsupported shape");
++    const bool two = (s.hidden / kGroup) % 2 == 0;
++    if (s.inter_local() == 512)
++      return two ? gate_up_blk<32, false, 2, true>(q, s, max_blks, x, w, sc) : gate_up_blk<32, false, 1, true>(q, s, max_blks, x, w, sc);
++    return two ? gate_up_blk<16, false, 2, true>(q, s, max_blks, x, w, sc) : gate_up_blk<16, false, 1, true>(q, s, max_blks, x, w, sc);
++  }
+   return s.w4_bias ? gate_up_blk_ti<true>(q, s, max_blks, x, w, sc) : gate_up_blk_ti<false>(q, s, max_blks, x, w, sc);
+ }
+ sycl::event moe_rows_down_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc) {
+   const int I = s.inter_local(), PK = moe_tp_piece(I), NP = I / PK;
++  if (s.int8_weights()) {
++    if (!moe_rows_blk_shape(s)) throw std::invalid_argument("INT8 down block: unsupported shape");
++    if (I == 512) return down_blk<kInt8ExpertGroup, 8, true>(q, s, max_blks, w, sc);
++    return down_blk<kInt8ExpertGroup, 4, true>(q, s, max_blks, w, sc);
++  }
+   if (PK == 32 && NP <= 5) return down_blk<32, 5>(q, s, max_blks, w, sc);
+   if (PK == 64 && NP <= 5) return down_blk<64, 5>(q, s, max_blks, w, sc);
+   if (PK == 64 && NP <= 10) return down_blk<64, 10>(q, s, max_blks, w, sc);
+diff --git a/src/load/dense_layout.cpp b/src/load/dense_layout.cpp
+index 1703ccf..b32ebb4 100644
+--- a/src/load/dense_layout.cpp
++++ b/src/load/dense_layout.cpp
+@@ -5,6 +5,7 @@
+ #include <string>
+ 
+ #include "xenithium/kernels/pack.hpp"
++#include "xenithium/kernels/moe/fp8_experts.hpp"
+ #include "xenithium/model/dtype.hpp"
+ 
+ namespace xenithium::load {
+@@ -29,7 +30,7 @@ std::string w4_zeros_name(const std::string &packed_name, W4L layout = W4L::gptq
+ }
+ // The logical n of a packed tensor in its layout.
+ int64_t w4_n(const model::TensorInfo &t, W4L layout) { return layout == W4L::gptq ? t.dim(1) : t.dim(0); }
+-void w4_check(const model::Checkpoint &ck, const std::string &name, const model::TensorInfo &t, int64_t n, int64_t k, W4L layout) {
++void w4_check(const model::Checkpoint &ck, const std::string &name, const model::TensorInfo &t, int64_t n, int64_t k, W4L layout, int bits) {
+   if (layout == W4L::mlx) {  // affine, group 64: codes U8 [n][k/2], scales and biases BF16 [n][k/64]
+     const int64_t G = kernels::kW4AffGroup;
+     if (t.dtype != model::DType::u8 || t.shape.size() != 2) throw std::runtime_error("dense store: " + name + " must be U8 2-D");
+@@ -54,14 +55,14 @@ void w4_check(const model::Checkpoint &ck, const std::string &name, const model:
+   }
+   const model::TensorInfo *s = ck.find(w4_scale_name(name, layout));
+   // gptq scale rows per kW4SGroup (a group-64 build reads group-64 checkpoints: XEN_W4_SGROUP)
+-  const int64_t SG = layout == W4L::gptq ? kernels::kW4SGroup : kernels::kW4Group;
++  const int64_t SG = layout == W4L::gptq ? (bits == 8 ? kernels::kInt8ExpertGroup : kernels::kW4SGroup) : kernels::kW4Group;
+   const std::vector<int64_t> want = layout == W4L::gptq ? std::vector<int64_t>{k / SG, n} : std::vector<int64_t>{n, k / kernels::kW4Group};
+   if (!s || s->dtype != model::DType::f16 || s->shape != want)
+     throw std::runtime_error("dense store: " + w4_scale_name(name, layout) + " missing or not F16 " + (layout == W4L::gptq ? "[k/" + std::to_string(SG) + ", n]" : "[n, k/128]"));
+   if (layout == W4L::gptq) {
+     const model::TensorInfo *z = ck.find(w4_zeros_name(name));
+-    if (!z || z->dtype != model::DType::i32 || z->shape != std::vector<int64_t>{k / SG, n / 8})
+-      throw std::runtime_error("dense store: " + w4_zeros_name(name) + " missing or not I32 [k/" + std::to_string(SG) + ", n/8]");
++    if (!z || z->dtype != model::DType::i32 || z->shape != std::vector<int64_t>{k / SG, n / (32 / bits)})
++      throw std::runtime_error("dense store: " + w4_zeros_name(name) + " missing or not I32 [k/" + std::to_string(SG) + ", n/" + std::to_string(32 / bits) + "]");
+   }
+ }
+ 
+@@ -103,7 +104,7 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
+   if (w4 || w4d) it.src_s.assign(it.src_rows.size(), &ck.at(w4_scale_name(sp.name, layout)));
+   if ((w4 || w4d) && layout == W4L::gptq) {
+     it.src_z.assign(it.src_rows.size(), &ck.at(w4_zeros_name(sp.name)));
+-    it.G = kernels::kW4SGroup;  // the checkpoint's scale group (128, or 64 in a XEN_W4_SGROUP=64 build)
++    it.G = sp.gptq_bits == 8 ? kernels::kInt8ExpertGroup : kernels::kW4SGroup;  // the checkpoint's scale group (128, or 64 in a XEN_W4_SGROUP=64 build)
+     if (w4 && sp.w4_aff) {
+       if (kernels::kW4SGroup != kernels::kW4AffGroup) throw std::runtime_error("dense store: " + sp.name + ": w4_aff takes GPTQ group 64");
+     } else if (w4 && kernels::kW4SPer > 1)
+@@ -125,10 +126,10 @@ void place_rows(const model::Checkpoint &ck, const DenseSpec &sp, int64_t d0, in
+   for (const auto &an : sp.append) {
+     const model::TensorInfo &a = ck.at(an);
+     const int64_t a_n = w4 || w4d ? w4_n(a, layout) : a.dim(0);
+-    if (a.dtype != t.dtype || ((w4 || w4d) ? w4_k(a, layout) : a.numel() / std::max<int64_t>(1, a.dim(0))) != cols_all)
++    if (a.dtype != t.dtype || ((w4 || w4d) ? w4_k(a, layout, sp.gptq_bits) : a.numel() / std::max<int64_t>(1, a.dim(0))) != cols_all)
+       throw std::runtime_error("dense store: " + an + " does not match " + sp.name + "'s columns and dtype");
+     if (w4 || w4d) {
+-      w4_check(ck, an, a, a_n, cols_all, layout);
++      w4_check(ck, an, a, a_n, cols_all, layout, sp.gptq_bits);
+       it.src_s.push_back(&ck.at(w4_scale_name(an, layout)));
+       if (layout == W4L::gptq) it.src_z.push_back(&ck.at(w4_zeros_name(an)));
+       if (layout == W4L::ct_zp || layout == W4L::mlx) it.src_z.push_back(&ck.at(w4_zeros_name(an, layout)));
+@@ -186,7 +187,9 @@ void size_slice(const DenseSpec &sp, DenseSlice &it) {
+ 
+ }  // namespace
+ 
+-int64_t w4_k(const model::TensorInfo &t, W4L layout) { return layout == W4L::mlx ? t.dim(1) * 2 : (layout == W4L::gptq ? t.dim(0) : t.dim(1)) * 8; }
++int64_t w4_k(const model::TensorInfo &t, W4L layout, int gptq_bits) {
++  return layout == W4L::mlx ? t.dim(1) * 2 : layout == W4L::gptq ? t.dim(0) * (32 / gptq_bits) : t.dim(1) * 8;
++}
+ 
+ std::vector<std::pair<int64_t, int64_t>> slice_rows(int64_t d0, const std::vector<int64_t> &sections, int card, int cards) {
+   std::vector<int64_t> secs = sections.empty() ? std::vector<int64_t>{d0} : sections;
+@@ -210,9 +213,11 @@ std::vector<DenseSlice> dense_slices(const model::Checkpoint &ck, const std::vec
+     const bool w4 = sp.store == DenseSpec::Store::w4;  // packed int4 source
+     const bool w4d = sp.store == DenseSpec::Store::w4d;  // GPTQ int4 source, dequantised to dense at load
+     const W4L layout = sp.w4_layout;
++    if (sp.gptq_bits != 4 && !(sp.gptq_bits == 8 && w4d && layout == W4L::gptq))
++      throw std::invalid_argument("dense store: int8 GPTQ sources must dequantise at load");
+     const int64_t d0 = w4 || w4d ? w4_n(t, layout) : t.dim(0);
+-    const int64_t cols_all = w4 || w4d ? w4_k(t, layout) : t.shape.empty() ? 1 : t.numel() / std::max<int64_t>(1, d0);
+-    if (w4 || w4d) w4_check(ck, sp.name, t, d0, cols_all, layout);
++    const int64_t cols_all = w4 || w4d ? w4_k(t, layout, sp.gptq_bits) : t.shape.empty() ? 1 : t.numel() / std::max<int64_t>(1, d0);
++    if (w4 || w4d) w4_check(ck, sp.name, t, d0, cols_all, layout, sp.gptq_bits);
+     // A matrix source is bf16, or f16 (converted to bf16 at load); raw tensors keep their bytes.
+     if (!w4 && !w4d && sp.store != DenseSpec::Store::raw && t.dtype != model::DType::bf16 && t.dtype != model::DType::f16)
+       throw std::runtime_error("dense store: " + sp.name + " must be bf16 (or f16, converted at load) to be stored as a matrix");
+diff --git a/src/load/dense_store.cpp b/src/load/dense_store.cpp
+index dd0582f..7ad247f 100644
+--- a/src/load/dense_store.cpp
++++ b/src/load/dense_store.cpp
+@@ -244,7 +244,7 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec>
+       std::vector<std::vector<uint8_t>> ctz(groups[g].size());  // w4 ct_zp: its zero points [rows_pad][k/32], one per byte
+       std::vector<std::vector<uint16_t>> ctb(groups[g].size());  // w4 affine: its bf16 biases [rows_pad][k/64] (scales in cts, bf16 bits)
+       std::atomic<int64_t> inexact_scales{0};  // w4 ct_zp: bf16 scales fp16 cannot hold exactly
+-      std::atomic<int64_t> bad_zeros{0};  // w4 gptq: qzeros words that are not the symmetric 0x77777777
++      std::atomic<int64_t> bad_zeros{0};  // w4 gptq: qzeros words that differ from the GPTQ symmetric zero
+       std::vector<std::function<void()>> tasks;
+       constexpr int64_t kChunkRows = 2048;
+       for (size_t ii = 0; ii < groups[g].size(); ++ii) {
+@@ -255,7 +255,7 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec>
+         const bool w4r = est == DenseSpec::Store::w4r;
+         const bool w4d = sp.store == DenseSpec::Store::w4d;
+         const bool gptq = (sp.store == DenseSpec::Store::w4 || w4d) && sp.w4_layout == W4L::gptq;
+-        const int64_t src_cols = w4 || w4d ? w4_k(*it.t, sp.w4_layout) : it.t->numel() / std::max<int64_t>(1, it.t->dim(0));
++        const int64_t src_cols = w4 || w4d ? w4_k(*it.t, sp.w4_layout, sp.gptq_bits) : it.t->numel() / std::max<int64_t>(1, it.t->dim(0));
+         // slice row r -> its source row's bytes (appended tensors follow the first)
+         auto src_row = [&it, &buf, src_cols](int64_t r) -> const uint8_t * {
+           for (size_t i = 0; i < it.src_rows.size(); ++i) {
+@@ -271,17 +271,18 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec>
+         const bool target_i8 = est == DenseSpec::Store::i8 || (w4d && sp.dense_bytes == 1);
+         if (target_bf16) wide[ii].assign(static_cast<size_t>(it.rows_pad * it.cols), 0);
+         if (target_i8) codes[ii].assign(static_cast<size_t>(it.rows_pad * it.cols), 0);
++        const int bits = sp.gptq_bits, pack = 32 / bits;
+         if (w4 || w4r || w4d) {
+           // Pad rows (gptq: pad columns): code 8 (zero) under scale 0.
+-          ctw[ii].assign(static_cast<size_t>(it.rows_pad * (it.cols / 8)), 0x88888888u);
++          ctw[ii].assign(static_cast<size_t>(it.rows_pad * (it.cols / pack)), bits == 8 ? 0x80808080u : 0x88888888u);
+           cts[ii].assign(static_cast<size_t>(it.rows_pad * (it.cols / it.G)), 0);
+           if (sp.w4_layout == W4L::ct_zp) ctz[ii].assign(static_cast<size_t>(it.rows_pad * (it.cols / it.G)), 8);
+           if (sp.w4_layout == W4L::mlx || sp.w4_aff) ctb[ii].assign(static_cast<size_t>(it.rows_pad * (it.cols / it.G)), 0);  // pad rows: scale 0, bias 0
+         }
+         // gptq: slice rows [r0, r1) (a range inside one source's n) -> their columns of every word row / scale row /
+         // zeros word of this card's k range, gathered into the [k/8][rows_pad] slice.
+-        auto gather_gptq = [&it, &buf, &ctw, &cts, &bad_zeros, ii](int64_t r0, int64_t r1) {
+-          const int64_t words = it.cols / 8, gs = it.cols / it.G, w0 = it.col0 / 8, g0 = it.col0 / it.G;  // gptq: it.G = kW4SGroup
++        auto gather_gptq = [&it, &buf, &ctw, &cts, &bad_zeros, ii, bits, pack](int64_t r0, int64_t r1) {
++          const int64_t words = it.cols / pack, gs = it.cols / it.G, w0 = it.col0 / pack, g0 = it.col0 / it.G;  // gptq: it.G = kW4SGroup
+           int64_t base = 0;
+           for (size_t i = 0; i < it.src_rows.size(); ++i) {
+             const auto &rg = it.src_rows[i];
+@@ -298,7 +299,9 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec>
+                 std::memcpy(&cts[ii][static_cast<size_t>(gr * it.rows_pad + a)], ps + static_cast<size_t>(g0 + gr) * n_src + sa, static_cast<size_t>(b - a) * 2);
+                 // zeros: the words covering columns [sa, sa + b - a) of this group row (8 columns per word; ranges are 16-aligned)
+                 int64_t bad = 0;
+-                for (int64_t zc = sa / 8; zc < (sa + (b - a) + 7) / 8; ++zc) bad += pz[static_cast<size_t>(g0 + gr) * (n_src / 8) + zc] != kGptqSymZeros;
++                const uint32_t symmetric = bits == 8 ? 0x7f7f7f7fu : kGptqSymZeros;
++                for (int64_t zc = sa / pack; zc < (sa + (b - a) + pack - 1) / pack; ++zc)
++                  bad += pz[static_cast<size_t>(g0 + gr) * (n_src / pack) + zc] != symmetric;
+                 if (bad) bad_zeros += bad;
+               }
+             }
+@@ -321,7 +324,7 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec>
+         };
+         for (int64_t r0 = 0; r0 < it.rows; r0 += kChunkRows) {
+           const int64_t r1 = std::min(it.rows, r0 + kChunkRows);
+-          tasks.push_back([&, ii, r0, r1, src_row, src_w4, gather_gptq, gptq, f16src, src_cols] {  // loop locals by value: the task runs later
++          tasks.push_back([&, ii, r0, r1, src_row, src_w4, gather_gptq, gptq, f16src, src_cols, bits, pack] {  // loop locals by value: the task runs later
+             const Item &it2 = groups[g][ii];
+             const DenseSpec &sp2 = plan[it2.spec];
+             const bool w4d2 = sp2.store == DenseSpec::Store::w4d;
+@@ -333,14 +336,16 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec>
+               gather_gptq(r0, r1);
+               thread_local std::vector<uint16_t> tmp;
+               if (tmp.size() < static_cast<size_t>(it2.cols)) tmp.resize(it2.cols);
+-              const int64_t GG = it2.G, gs = it2.cols / GG, wpg = GG / 8;  // scale group (128 or 64 k), its words
++              const int64_t GG = it2.G, gs = it2.cols / GG, wpg = GG / pack;
++              const int midpoint = 1 << (bits - 1), mask = 2 * midpoint - 1;  // scale group (128 or 64 k), its words
+               for (int64_t r = r0; r < r1; ++r) {
+                 for (int64_t gr = 0; gr < gs; ++gr) {
+                   const float sc = f16_to_float(cts[ii][static_cast<size_t>(gr * it2.rows_pad + r)]);
+                   for (int64_t j = 0; j < wpg; ++j) {
+                     const uint32_t w = ctw[ii][static_cast<size_t>((gr * wpg + j) * it2.rows_pad + r)];
+-                    for (int b = 0; b < 8; ++b)
+-                      tmp[static_cast<size_t>(gr * GG + j * 8 + b)] = float_to_bf16(sc * (static_cast<int>((w >> (4 * b)) & 15u) - 8));
++                    for (int b = 0; b < pack; ++b)
++                      tmp[static_cast<size_t>(gr * GG + j * pack + b)] =
++                          float_to_bf16(sc * (static_cast<int>((w >> (bits * b)) & mask) - midpoint));
+                   }
+                 }
+                 if (sp2.dense_bytes == 1) {
+@@ -472,7 +477,7 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec>
+         throw std::runtime_error("dense store: " + std::to_string(inexact_scales.load()) + " bf16 weight scales in layer group " + std::to_string(g) +
+                                  " are not exact in fp16 (the W4 kernels read fp16 scales)");
+       if (bad_zeros) throw std::runtime_error("dense store: " + std::to_string(bad_zeros.load()) + " qzeros words in layer group " + std::to_string(g) +
+-                                              " are not the symmetric 0x77777777 (asymmetric GPTQ is not served)");
++                                              " differ from the symmetric zero for the source GPTQ bit width");
+       // GPTQ gathered as [k/8][rows_pad] words / [k/64][rows_pad] fp16 scales -> the affine (mlx) slice: words [rows_pad][k/8],
+       // bf16 scales and biases (-8 x scale) [rows_pad][k/64]
+       for (size_t ii = 0; ii < groups[g].size(); ++ii) {

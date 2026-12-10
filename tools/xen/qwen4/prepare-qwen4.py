@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# GRIMOIRE v1.10.25: build the Qwen4 model folder the Qwen4 engine (GRIMOIRE_QWEN4=1) reads, from
-#   SRC  = urakozz/Qwen4-35B-A3B-W4A16-g64-AutoRound-GPTQ (the int4 group-64 weights)
+# Build the Qwen4 model folder the Qwen4 engine (GRIMOIRE_QWEN4=1) reads, from
+#   SRC  = the urakozz Qwen4-35B-A3B group-64 AutoRound GPTQ checkpoint (W4A16 or W8A16)
 #   PLE  = a folder with Xenithium's int8 PLE table files ple-int8-NN.safetensors
 #          (xenithium-bake ple --src <Qwen/Qwen4-35B-A3B BF16> --out PLE, or a Xenithium W4A16 bake's folder)
 #   OUT  = the new folder: every SRC file linked, the PLE files linked, config.json with
