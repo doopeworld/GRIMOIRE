@@ -1,0 +1,40 @@
+# Qwen4 on one B70 in v1.10.28
+
+The release contains a Docker image archive, a SHA-256 checksum and an engine source archive. Model weights and drafters are downloaded separately. Existing W8A16 split and TP2 presets select the g64 engine. The one-card preset enables the prompt improvements. The g128 engine is selected explicitly.
+
+## Load and run Swift
+
+Download the image archive and its checksum from the GitHub release, then run these commands in their folder.
+
+```bash
+sha256sum -c grimoire-b70-v1.10.28.tar.gz.sha256
+gunzip -c grimoire-b70-v1.10.28.tar.gz | docker load
+```
+
+Prepare the Swift checkpoint using `swift-download.py` with the included `swift-tree.json`, then `swift-repack.py` on the tower. The repacker requires NumPy and the original Qwen4 tokenizer under the tower paths it names. The downloaded directory must remain alongside the converted directory because the PLE files are symlinks. The converter verifies the integer codes and scales after repacking. Read its paths before using it on a different host.
+
+This launch uses the tower's second B70. Change the PCI path to select another card. It requires the tower's converted Swift and DFlash directories.
+
+```bash
+docker run --rm --init --name grimoire-swift-one --stop-timeout 300 \
+  -p 8018:8000 --shm-size=128m \
+  --mount type=bind,src=/dev/dri/by-path/pci-0000:07:00.0-render,dst=/dev/dri/renderD128 \
+  --device-cgroup-rule='c 226:* rwm' \
+  -v /mnt/models:/mnt/models:ro \
+  -v /mnt/models/Swift-Qwen4-35B-A3B-W4A16-AutoRound-xen-g128:/models/qwen4-xen:ro \
+  -v /mnt/models/Qwen4-35B-A3B-DFlash2-incoai:/models/Qwen4-35B-A3B-DFlash2-incoai:ro \
+  -e GRIMOIRE_QWEN4=1 -e GRIMOIRE_QWEN4_MODE=one -e GRIMOIRE_QWEN4_GROUP=128 \
+  -e GRIMOIRE_QWEN4_PLE_RAM=0 -e XEN_PLE_DIR=/models/qwen4-xen \
+  -e UR_L0_USM_RESIDENT=0x001 -e ZE_AFFINITY_MASK=0 \
+  grimoire-b70:v1.10.28 server --context 1048576 --kv-pool-tokens 1048576
+```
+
+Keep the default group 64 when using the original g64 model or W8A16. W8A16 retains the existing [dual-card setup](../W8A16.md). There is no dual-card performance claim for this release yet.
+
+## Build
+
+The release's `grimoire-qwen4-source-v1.10.28.tar.gz` contains the complete engine source, including its licenses and Basalt attribution. The incremental patch here applies to engine commit `83a0b32f38dae0d7acedec249f9b5e9bb795615c`. It includes changes already present in that engine baseline through the complete source archive.
+
+With Intel oneAPI and the engine dependencies installed, unpack the source archive and configure with `scripts/oneapi-env.sh`, CMake Release, `icpx`, SYCL target `spir64_gen` and device `bmg`. Build `xenithium-server` once with `-DXEN_W4_SGROUP=64` and once with `-DXEN_W4_SGROUP=128` in separate build directories. Copy the g64 executable and library to `xenithium-server` and `libxenithium_kernels_xl.so` in the Docker context. Copy the g128 pair to `swift128-server` and `swift128-xl.so`. Add `one-b70.env`, `grimoire-pp.patch`, `RESULTS.md`, the source archive and the repository's `docker-entrypoint.sh`. Run `docker build -f docker/Dockerfile.v1.10.28 -t grimoire-b70:v1.10.28 .` with the base v1.10.27 image loaded.
+
+The [results](RESULTS.md) state the tested arithmetic, settings, accuracy checks and limitations. The checkpoint name W4A16 does not describe every arithmetic path in the Grimoire preset. The measured prefill uses W4A8 experts and W8A8 row-scaled dense projections. Test equality is relative to the same Grimoire settings.

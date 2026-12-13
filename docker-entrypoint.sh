@@ -41,6 +41,19 @@ fi
 # GRIMOIRE_QWEN4_WEIGHTS=w4a16 (default) offers split, tp2, or one.
 # GRIMOIRE_QWEN4_SETTINGS overrides the preset. Extra args are passed on.
 if [ "${GRIMOIRE_QWEN4:-0}" = 1 ]; then
+    # The default binary supports g64 and W8A16. Swift uses native g128.
+    case "${GRIMOIRE_QWEN4_GROUP:-64}" in
+        64) ;;
+        128)
+            export LD_LIBRARY_PATH=/opt/grimoire-swift128:${LD_LIBRARY_PATH:-}
+            ;;
+        *) echo "GRIMOIRE_QWEN4_GROUP must be 64 or 128" >&2; exit 2 ;;
+    esac
+    if [ "${GRIMOIRE_QWEN4_MODE:-split}" = one ]; then
+        set -a
+        . /grimoire/xen/qwen4/one-b70-1213.env
+        set +a
+    fi
     cd /opt/xenithium-qwen4 || exit 2
     export PATH=/opt/xenithium-qwen4/build:$PATH LD_LIBRARY_PATH=/opt/xenithium-qwen4/build:$LD_LIBRARY_PATH
     export ZE_FLAT_DEVICE_HIERARCHY=${ZE_FLAT_DEVICE_HIERARCHY:-FLAT} ZE_ENABLE_PCI_ID_DEVICE_ORDER=${ZE_ENABLE_PCI_ID_DEVICE_ORDER:-1} \
@@ -91,7 +104,12 @@ if [ "${GRIMOIRE_QWEN4:-0}" = 1 ]; then
     fi
     [ "${1:-server}" = server ] && shift
     # shellcheck disable=SC2086
-    exec /opt/xenithium-qwen4/build/xenithium-server --settings "$settings" $tp "$@"
+    engine=/opt/xenithium-qwen4/build/xenithium-server
+    if [ "${GRIMOIRE_QWEN4_GROUP:-64}" = 128 ]; then
+        engine=/opt/grimoire-swift128/xenithium-server
+        export LD_LIBRARY_PATH=/opt/grimoire-swift128:$LD_LIBRARY_PATH
+    fi
+    exec "$engine" --settings "$settings" $tp "$@"
 fi
 
 case "${1:-server}" in

@@ -1,0 +1,3 @@
+
+# Unified patches contain required blank context lines.
+tools/xen/qwen4/single-b70-1213/*.patch -whitespace

@@ -1,0 +1,10 @@
+FROM grimoire-b70:v1.10.27
+COPY --chmod=0755 xenithium-server /opt/xenithium-qwen4/build/xenithium-server
+COPY libxenithium_kernels_xl.so /opt/xenithium-qwen4/build/libxenithium_kernels_xl.so
+COPY --chmod=0755 swift128-server /opt/grimoire-swift128/xenithium-server
+COPY swift128-xl.so /opt/grimoire-swift128/libxenithium_kernels_xl.so
+COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY one-b70.env /grimoire/xen/qwen4/one-b70-1213.env
+COPY grimoire-pp.patch RESULTS.md /opt/grimoire-release/
+COPY grimoire-qwen4-source-v1.10.28.tar.gz /opt/grimoire-release/
+LABEL org.opencontainers.image.source="https://github.com/doopeworld/GRIMOIRE" org.opencontainers.image.version="v1.10.28"
