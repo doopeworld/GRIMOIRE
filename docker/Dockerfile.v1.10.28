@@ -4,6 +4,7 @@ COPY libxenithium_kernels_xl.so /opt/xenithium-qwen4/build/libxenithium_kernels_
 COPY --chmod=0755 swift128-server /opt/grimoire-swift128/xenithium-server
 COPY swift128-xl.so /opt/grimoire-swift128/libxenithium_kernels_xl.so
 COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY qwen4-one.env /grimoire/xen/qwen4/qwen4-one.env
 COPY one-b70.env /grimoire/xen/qwen4/one-b70-1213.env
 COPY grimoire-pp.patch RESULTS.md /opt/grimoire-release/
 COPY grimoire-qwen4-source-v1.10.28.tar.gz /opt/grimoire-release/
