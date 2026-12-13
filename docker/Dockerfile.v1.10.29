@@ -1,0 +1,3 @@
+FROM grimoire-b70:v1.10.28
+COPY DUAL-W8A16.md /opt/grimoire-release/DUAL-W8A16.md
+LABEL org.opencontainers.image.source="https://github.com/doopeworld/GRIMOIRE" org.opencontainers.image.version="v1.10.29"
