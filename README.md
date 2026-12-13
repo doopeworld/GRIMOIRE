@@ -24,7 +24,7 @@ The image includes g64 and g128 engines. Select Swift with
 \`GRIMOIRE_QWEN4_GROUP=128\` and \`GRIMOIRE_QWEN4_MODE=one\`.
 [Setup and build instructions](tools/xen/qwen4/single-b70-1213/README.md)
 and [measurements](tools/xen/qwen4/single-b70-1213/RESULTS.md).
-Dual GPU W8A16 performance will be measured separately.
+[Dual GPU W8A16 comparison](tools/xen/qwen4/single-b70-1213/DUAL-W8A16.md) found +0.38% PP and −7.80% TG. Keep v1.10.27 for that configuration.
 
 ## v1.10.27: Qwen4-35B-A3B W8A16 on two B70s
 

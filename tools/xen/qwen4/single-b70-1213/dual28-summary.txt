@@ -1,0 +1,20 @@
+dual-v1.10.27 1 PP 12967.81 TG 371.05 same text True same probabilities True
+dual-v1.10.27 2 PP 12978.57 TG 387.24 same text True same probabilities True
+dual-v1.10.27 3 PP 12975.87 TG 390.38 same text True same probabilities True
+dual-v1.10.27 0000:03:00.0 True
+dual-v1.10.27 0000:07:00.0 True
+dual-v1.10.27 layers split False
+dual-v1.10.27 1048576 True
+dual-v1.10.27 prefix cache off True
+MEDIAN dual-v1.10.27 {'pp_tps': 12975.867875294, 'tg_tps': 387.2399850790702, 'pp_s': 5.050606297000009}
+dual-v1.10.28 1 PP 13045.57 TG 357.02 same text True same probabilities True
+dual-v1.10.28 2 PP 13025.22 TG 353.1 same text True same probabilities True
+dual-v1.10.28 3 PP 13015.84 TG 361.69 same text True same probabilities True
+dual-v1.10.28 0000:03:00.0 True
+dual-v1.10.28 0000:07:00.0 True
+dual-v1.10.28 layers split False
+dual-v1.10.28 1048576 True
+dual-v1.10.28 prefix cache off True
+MEDIAN dual-v1.10.28 {'pp_tps': 13025.215215933513, 'tg_tps': 357.01791459691896, 'pp_s': 5.031471565999999}
+PP change % 0.38030088710652166
+TG change % -7.8044808508037296

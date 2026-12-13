@@ -29,7 +29,7 @@ docker run --rm --init --name grimoire-swift-one --stop-timeout 300 \
   grimoire-b70:v1.10.28 server --context 1048576 --kv-pool-tokens 1048576
 ```
 
-Keep the default group 64 when using the original g64 model or W8A16. W8A16 retains the existing [dual-card setup](../W8A16.md). There is no dual-card performance claim for this release yet.
+Keep the default group 64 when using the original g64 model or W8A16. W8A16 retains the existing [dual-card setup](../W8A16.md). The [dual-card comparison](DUAL-W8A16.md) measured +0.38% PP and −7.80% TG. Keep v1.10.27 for dual W8A16.
 
 ## Build
 
