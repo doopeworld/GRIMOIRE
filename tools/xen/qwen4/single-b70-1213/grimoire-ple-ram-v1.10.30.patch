@@ -1,0 +1,285 @@
+diff -ruN a/include/xenithium/arch/qwen38/model.hpp b/include/xenithium/arch/qwen38/model.hpp
+--- a/include/xenithium/arch/qwen38/model.hpp	2026-12-14 14:02:39.717987018 +0100
++++ b/include/xenithium/arch/qwen38/model.hpp	2026-12-14 14:02:39.718987025 +0100
+@@ -162,6 +162,7 @@
+   double reserve_gib = 0.25;  // VRAM left free per card after the experts (every allocation precedes them)
+   int threads = 16;                   // load threads (dense + expert packing)
+   int ple_threads = 64;               // PLE table row readers (and as many again for the read-ahead)
++  bool ple_ram = false;  // the PLE table read into host RAM at load (server --ple-ram; the read-ahead is then off)
+   // The PLE read-ahead (PleReadAhead; server --ple-read-ahead): a prompt call queues its own n-gram table rows when it
+   // starts and the engine's hint queues the next call's (StepModel::prefill_ahead), read on a second reader while the
+   // cards compute. The table's bytes either way.
+diff -ruN a/include/xenithium/arch/qwen38/ple_table.hpp b/include/xenithium/arch/qwen38/ple_table.hpp
+--- a/include/xenithium/arch/qwen38/ple_table.hpp	2026-12-14 14:02:39.720987041 +0100
++++ b/include/xenithium/arch/qwen38/ple_table.hpp	2026-12-14 14:02:39.721987048 +0100
+@@ -25,6 +25,9 @@
+ struct PleTableOptions {
+   int threads = 64;         // row readers (the read-ahead's reader has as many)
+   bool read_ahead = false;  // read_ahead queues reads (PleReadAhead); false: it is a no-op and take_ahead misses
++  // ram: the whole table read into host memory at load; gathers are memory copies, the read-ahead is off and the
++  // table's files leave the page cache.
++  bool ram = false;
+ };
+ 
+ class PleTable {
+diff -ruN a/include/xenithium/model/row_reader.hpp b/include/xenithium/model/row_reader.hpp
+--- a/include/xenithium/model/row_reader.hpp	2026-12-14 14:02:39.723987065 +0100
++++ b/include/xenithium/model/row_reader.hpp	2026-12-14 14:02:39.723987065 +0100
+@@ -42,6 +42,10 @@
+   static constexpr size_t kDistinctMinRows = 256;
+   // Evict the table's files from the page cache (posix_fadvise DONTNEED; clean pages only).
+   void drop_cache() const;
++  // Reads the whole table into host memory now (the reader threads, 64 MiB reads); every gather after is a memory
++  // copy on the caller. Throws on a short read (the table stays on the drive).
++  void load_to_ram();
++  bool in_ram() const { return !ram_.empty(); }
+   // Gathers that take >= ms are counted and logged to stderr (the first, then every 64th): default 50 ms.
+   void set_slow_ms(double ms) { slow_ms_ = ms; }
+   struct Stats {
+@@ -65,6 +69,7 @@
+   std::vector<std::string> paths_;
+   int64_t rows_ = 0;
+   size_t row_bytes_ = 0;
++  std::vector<uint8_t> ram_;  // load_to_ram: rows [0, rows_) back to back
+ 
+   std::vector<std::thread> workers_;
+   std::mutex mu_;
+diff -ruN a/include/xenithium/serve/options.hpp b/include/xenithium/serve/options.hpp
+--- a/include/xenithium/serve/options.hpp	2026-12-14 14:02:39.726987089 +0100
++++ b/include/xenithium/serve/options.hpp	2026-12-14 14:02:39.727987097 +0100
+@@ -47,6 +47,7 @@
+   bool graphs = true;
+   bool prefill_graphs = false;  // qwen38: prompt calls of fewer than 128 rows replay recorded graphs (--prefill-graphs)
+   bool prefill_owner_rows = false;  // qwen38, two cards: prompt calls by owner rows (--prefill-owner-rows)
++  bool ple_ram = false;  // qwen38: the whole n-gram table read into host RAM at load (--ple-ram)
+   bool ple_read_ahead = true;  // qwen38: the next prompt call's n-gram table rows read while this one runs (--ple-read-ahead)
+ 
+   // ---- prefill ----
+diff -ruN a/src/arch/qwen38/model.cpp b/src/arch/qwen38/model.cpp
+--- a/src/arch/qwen38/model.cpp	2026-12-14 14:02:39.729987112 +0100
++++ b/src/arch/qwen38/model.cpp	2026-12-14 14:02:39.730987120 +0100
+@@ -311,7 +311,7 @@
+   for (size_t i = 0; i < qs_.layers.size(); ++i) qsa_ord_[static_cast<size_t>(qs_.layers[i])] = static_cast<int>(i);
+   ps_ = PleSet::from(*dense_, cfg_, nc_);
+   if (head_->lora_ld() < hs_.down_ld) throw std::runtime_error("qwen38 model: head lora buffer narrower than a layer mixer's down output");
+-  const PleTableOptions ple_opt{.threads = opt.ple_threads, .read_ahead = opt.ple_read_ahead};
++  const PleTableOptions ple_opt{.threads = opt.ple_threads, .read_ahead = opt.ple_read_ahead && !opt.ple_ram, .ram = opt.ple_ram};
+   if (opt.ple_dir.empty()) ple_tab_ = std::make_unique<PleTable>(ck_, cfg_, ple_opt);
+   else ple_tab_ = std::make_unique<PleTable>(model::Checkpoint::open(opt.ple_dir, false), cfg_, ple_opt);
+   ple_pinned_ = static_cast<uint16_t *>(fab.alloc_host(static_cast<size_t>(Head::kRows) * ps_.shape.emb * 2));
+diff -ruN a/src/arch/qwen38/ple_table.cpp b/src/arch/qwen38/ple_table.cpp
+--- a/src/arch/qwen38/ple_table.cpp	2026-12-14 14:02:39.732987137 +0100
++++ b/src/arch/qwen38/ple_table.cpp	2026-12-14 14:02:39.732987137 +0100
+@@ -4,6 +4,8 @@
+ #include <unistd.h>
+ 
+ #include <cerrno>
++#include <chrono>
++#include <cstdio>
+ #include <cstring>
+ #include <stdexcept>
+ 
+@@ -86,8 +88,16 @@
+   }
+   if (rows != L_.padded_rows)
+     throw std::runtime_error("ple: the shards hold " + std::to_string(rows) + " rows, the layout wants " + std::to_string(L_.padded_rows));
+-  if (opt.read_ahead) ahead_ = std::make_unique<PleReadAhead>(segs, row_bytes_, opt.threads);
++  if (opt.read_ahead && !opt.ram) ahead_ = std::make_unique<PleReadAhead>(segs, row_bytes_, opt.threads);
+   reader_ = std::make_unique<model::RowReader>(std::move(segs), row_bytes_, opt.threads);
++  if (opt.ram) {
++    const auto t0 = std::chrono::steady_clock::now();
++    reader_->load_to_ram();
++    reader_->drop_cache();  // the copy in RAM is the table now: no second copy in the page cache
++    std::fprintf(stderr, "qwen38: PLE table (%.2f GiB) read into host RAM in %.1f s\n",
++                 static_cast<double>(rows) * static_cast<double>(row_bytes_) / (1ull << 30),
++                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
++  }
+ }
+ 
+ void PleTable::ids(const int64_t *tokens, int n, kernels::PleContext &ctx, int64_t *ids) const {
+diff -ruN a/src/arch/qwen38/serve.cpp b/src/arch/qwen38/serve.cpp
+--- a/src/arch/qwen38/serve.cpp	2026-12-14 14:02:39.735987160 +0100
++++ b/src/arch/qwen38/serve.cpp	2026-12-14 14:02:39.735987160 +0100
+@@ -114,7 +114,8 @@
+   mo.graphs = o.graphs;
+   mo.prefill_graphs = o.prefill_graphs;
+   mo.prefill_owner_rows_tp2 = o.prefill_owner_rows;
+-  mo.ple_read_ahead = o.ple_read_ahead;
++  mo.ple_ram = o.ple_ram;
++  mo.ple_read_ahead = o.ple_read_ahead && !o.ple_ram;  // (in RAM: nothing to read ahead)
+   mo.prefill_chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
+   mo.prefill_moe_a8 = prefill_moe_of(o, Config::parse(cfg)) == "w4a8";
+   mo.prefill_moe_bias = o.prefill_moe == "w4a16-fast";
+diff -ruN a/src/model/row_reader.cpp b/src/model/row_reader.cpp
+--- a/src/model/row_reader.cpp	2026-12-14 14:02:39.738987185 +0100
++++ b/src/model/row_reader.cpp	2026-12-14 14:02:39.738987185 +0100
+@@ -4,12 +4,14 @@
+ #include <unistd.h>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cstdio>
+ #include <cerrno>
+ #include <cstring>
+ #include <map>
+ #include <stdexcept>
++#include <string>
+ #include <thread>
+ 
+ namespace xenithium::model {
+@@ -130,6 +132,13 @@
+ 
+ void RowReader::gather(const int64_t *ids, size_t n, uint8_t *out) {
+   if (n == 0) return;
++  if (!ram_.empty()) {  // the table in RAM: copies on the caller, no pool wake-up
++    for (size_t i = 0; i < n; ++i) {
++      if (ids[i] < 0 || ids[i] >= rows_) throw std::runtime_error("row reader: id " + std::to_string(ids[i]) + " out of range");
++      std::memcpy(out + i * row_bytes_, ram_.data() + static_cast<size_t>(ids[i]) * row_bytes_, row_bytes_);
++    }
++    return;
++  }
+   const auto t0 = std::chrono::steady_clock::now();
+   if (n > kRowMask) throw std::runtime_error("row reader: " + std::to_string(n) + " rows in one gather (at most 2^32 - 1)");
+   uint64_t job = 0;
+@@ -173,7 +182,7 @@
+   // (row id << kPlaceBits | place, sorted: equal rows side by side; a run's row is read once)
+   constexpr int kPlaceBits = 24;
+   constexpr uint64_t kPlaceMask = (uint64_t{1} << kPlaceBits) - 1;
+-  if (n < kDistinctMinRows || n > kPlaceMask) {
++  if (n < kDistinctMinRows || n > kPlaceMask || !ram_.empty()) {  // (in RAM: a copy per place costs less than the sort)
+     gather(ids, n, out);
+     return n;
+   }
+@@ -206,6 +215,45 @@
+   return st;
+ }
+ 
++void RowReader::load_to_ram() {
++  if (!ram_.empty()) return;
++  std::vector<uint8_t> ram(static_cast<size_t>(rows_) * row_bytes_);
++  struct Piece {  // <= 64 MiB of one segment
++    int fd;
++    uint64_t off;
++    size_t len;
++    uint8_t *dst;
++  };
++  std::vector<Piece> pieces;
++  constexpr size_t kPiece = size_t{64} << 20;
++  for (const auto &s : segs_) {
++    const size_t bytes = static_cast<size_t>(s.rows) * row_bytes_;
++    for (size_t at = 0; at < bytes; at += kPiece)
++      pieces.push_back({s.fd, s.offset + at, std::min(kPiece, bytes - at), ram.data() + static_cast<size_t>(s.first) * row_bytes_ + at});
++  }
++  std::atomic<size_t> next{0};
++  std::atomic<bool> bad{false};
++  auto run = [&] {
++    for (size_t k; !bad && (k = next.fetch_add(1)) < pieces.size();) {
++      const Piece &p = pieces[k];
++      for (size_t got = 0; got < p.len;) {
++        const ssize_t r = ::pread(p.fd, p.dst + got, p.len - got, static_cast<off_t>(p.off + got));
++        if (r < 0 && errno == EINTR) continue;
++        if (r <= 0) {
++          bad = true;
++          break;
++        }
++        got += static_cast<size_t>(r);
++      }
++    }
++  };
++  std::vector<std::thread> pool;
++  for (int t = 0; t < threads(); ++t) pool.emplace_back(run);
++  for (auto &t : pool) t.join();
++  if (bad) throw std::runtime_error("row reader: short read loading the table into RAM");
++  ram_ = std::move(ram);
++}
++
+ void RowReader::drop_cache() const {
+   for (const auto &s : segs_) {
+     (void)::posix_fadvise(s.fd, 0, 0, POSIX_FADV_DONTNEED);
+diff -ruN a/src/settings/catalog/numerics.cpp b/src/settings/catalog/numerics.cpp
+--- a/src/settings/catalog/numerics.cpp	2026-12-14 14:02:39.741987208 +0100
++++ b/src/settings/catalog/numerics.cpp	2026-12-14 14:02:39.742987216 +0100
+@@ -445,6 +445,19 @@
+          "Gives: + prompt reading and decode speed when the model's drive is slow at random reads.\n"
+          "Takes: - disk space for the copies (Qwen4-35B-A3B FP8: 21 GB in 11 files).\n"
+          "Output: the same."},
++    {.key = "XEN_PLE_RAM", .flag = "--ple-ram", .label = "N-gram table in host RAM", .group = Group::numerics, .kind = Kind::toggle,
++     .bind = bind<&serve::Options::ple_ram>(), .value_hint = "0|1", .needs = {Capability::layer_pipeline},
++     .brief = "qwen38: the model's whole n-gram table is read into host RAM at load; every prompt and decode step copies its rows from "
++         "memory instead of reading them from the drive.\n"
++         "\n"
++         "`1`  in RAM (the read-ahead is then off: nothing to read ahead)\n"
++         "`0`  read from the drive as needed\n"
++         "\n"
++         "Gives: + prompt reading and decode speed when the table does not stay in the page cache (Qwen4-35B-A3B on one Arc Pro "
++         "B65, int8 table in RAM vs BF16 on NVMe: prefill +71 %, decode +7 %).\n"
++         "Takes: - host RAM for the whole table (int8: ~20 GiB for Qwen4-35B-A3B), held for the server's life. - load time to "
++         "read it.\n"
++         "Output: identical."},
+     {.key = "XEN_QSA_PREFILL", .flag = "--qsa-prefill", .label = "Prompt attention kernel", .group = Group::numerics, .kind = Kind::choice,
+      .bounds = {.choices = kQsaPrefillChoices}, .bind = bind<&serve::Options::qsa_prefill>(), .value_hint = "simd|xmx", .needs = {Capability::qsa_prompt},
+      .unsupported = Unsupported::refused, .output = Output::numerics, .moves_memory = true,
+diff -ruN a/tools/probe/flags.cpp b/tools/probe/flags.cpp
+--- a/tools/probe/flags.cpp	2026-12-14 14:02:39.744987231 +0100
++++ b/tools/probe/flags.cpp	2026-12-14 14:02:39.745987240 +0100
+@@ -82,6 +82,7 @@
+ int g_q38_qsa_prefill_rows = 64;
+ bool g_q38_prefill_owner_rows = false;
+ bool g_q38_ple_read_ahead = true;
++bool g_q38_ple_ram = false;  // --ple-ram 0|1
+ int g_q38_moe_dn_ks = 0;
+ // --dec-moe-a8 0|1: ModelOptions:decode_moe_a8 for every model command (default -1 = by the
+ // checkpoint's act_bits).
+diff -ruN a/tools/probe/main.cpp b/tools/probe/main.cpp
+--- a/tools/probe/main.cpp	2026-12-14 14:02:39.747987256 +0100
++++ b/tools/probe/main.cpp	2026-12-14 14:02:39.748987264 +0100
+@@ -65,7 +65,7 @@
+ // model --model DIR [--ppl FILE] [--rows 1,4] [--generate N] [--at P] [--context N] [--kv-bytes 1|2] [--kv-v4 0|1] [--kv-split heads|tokens] [--hot N] [--verify 0|1]
+ // [--routes-out F] [--hot-rank F] [--reserve GIB] [--lp-out DIR] [--lp-ref F,F] [--bf16 PAT,PAT] [--moe-down-bf16 0|1] [--moe-dn-ks N] [--graphs 0|1]
+ // [--moe-tp 0|1] [--hidden-out DIR] [--gen-out F] [--pf-chunk N] [--pf-moe-a8 0|1] [--pf-moe-fast 0|1] [--pf-dense-a8 0|1|2] [--pf-wire fp32|bf16] [--dec-moe-a8 0|1] [--kv-pool N] [--kv-scramble 0|1] [--kv-lend 0|1] [--kv-lend-keep N] [--kv-lend-idle 0|1] [--moe-gu-ks N] [--gdn-scan 0|1] [--pf-cold-stage N] [--pf-fetch N] [--pf-graphs 0|1] [--pf-graph-gate N] [--pf-graph-sizes N,N] [--pf-route-trace F] [--pf-time-only 0|1] [--pf-sweep N,N]
+-// [--qsa-prefill simd|xmx] [--qsa-prefill-rows N] [--prefill-owner-rows 0|1] [--ple-read-ahead 0|1] (the server's prompt flags)
++// [--qsa-prefill simd|xmx] [--qsa-prefill-rows N] [--prefill-owner-rows 0|1] [--ple-read-ahead 0|1] [--ple-ram 0|1] (the server's prompt flags)
+ // the whole model on both cards (model.cpp): teacher-forced perplexity on a token file at
+ // each row count, then greedy decode timing; one load for everything
+ // Every timed loop warms the card by wall time first (warmup.hpp), uses full-entropy data and
+@@ -1883,6 +1883,7 @@
+     else if (a == "--qsa-prefill-rows") g_q38_qsa_prefill_rows = static_cast<int>(v);
+     else if (a == "--prefill-owner-rows") g_q38_prefill_owner_rows = v != 0;
+     else if (a == "--ple-read-ahead") g_q38_ple_read_ahead = v != 0;
++    else if (a == "--ple-ram") g_q38_ple_ram = v != 0;
+     else if (a == "--dec-moe-a8") g_dec_moe_a8 = v != 0 ? 1 : 0;
+     else if (a == "--kv-lend") g_kv_lend = std::atoi(val) != 0;
+     else if (a == "--kv-lend-keep") g_kv_lend_keep = std::atoll(val);
+diff -ruN a/tools/probe/probe.hpp b/tools/probe/probe.hpp
+--- a/tools/probe/probe.hpp	2026-12-14 14:02:39.751987287 +0100
++++ b/tools/probe/probe.hpp	2026-12-14 14:02:39.751987287 +0100
+@@ -85,6 +85,7 @@
+ extern std::string g_q38_qsa_prefill;  // --qsa-prefill simd|xmx (q38_flags.hpp)
+ extern int g_q38_qsa_prefill_rows;     // --qsa-prefill-rows N
+ extern bool g_q38_prefill_owner_rows;  // --prefill-owner-rows 0|1 (two cards)
++extern bool g_q38_ple_ram;           // --ple-ram 0|1
+ extern bool g_q38_ple_read_ahead;      // --ple-read-ahead 0|1
+ extern int g_q38_moe_dn_ks;  // --moe-dn-ks N for every qwen38 model command
+ // --dec-moe-a8 0|1: ModelOptions:decode_moe_a8 for every model command (default -1 = by the
+diff -ruN a/tools/probe/q38_flags.hpp b/tools/probe/q38_flags.hpp
+--- a/tools/probe/q38_flags.hpp	2026-12-14 14:02:39.753987303 +0100
++++ b/tools/probe/q38_flags.hpp	2026-12-14 14:02:39.754987311 +0100
+@@ -9,14 +9,15 @@
+ #include "probe.hpp"
+ 
+ // The server's qwen38 prompt flags: --qsa-prefill simd|xmx and --qsa-prefill-rows N (ModelOptions::qsa_prefill /
+-// qsa_prefill_rows), --prefill-owner-rows 0|1 (prefill_owner_rows_tp2), --ple-read-ahead 0|1 (ple_read_ahead).
++// qsa_prefill_rows), --prefill-owner-rows 0|1 (prefill_owner_rows_tp2), --ple-read-ahead 0|1 (ple_read_ahead), --ple-ram 0|1 (ple_ram).
+ inline void apply_q38_flags(xenithium::arch::qwen38::ModelOptions &mo) {
+   namespace k = xenithium::kernels;
+   if (g_q38_qsa_prefill != "simd" && g_q38_qsa_prefill != "xmx") throw std::invalid_argument("--qsa-prefill " + g_q38_qsa_prefill + ": simd or xmx");
+   mo.qsa_prefill = g_q38_qsa_prefill == "xmx" ? k::QsaPrefillAttn::xmx : k::QsaPrefillAttn::simd;
+   mo.qsa_prefill_rows = g_q38_qsa_prefill_rows;
+   mo.prefill_owner_rows_tp2 = g_q38_prefill_owner_rows;
+-  mo.ple_read_ahead = g_q38_ple_read_ahead;
++  mo.ple_ram = g_q38_ple_ram;
++  mo.ple_read_ahead = g_q38_ple_read_ahead && !g_q38_ple_ram;
+ }
+ 
+ // The decode MoE's CPU path for cold experts: --moe-cpu off|auto|avx512|avx2, --moe-cpu-pct, --moe-cpu-threads and

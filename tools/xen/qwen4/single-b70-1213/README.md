@@ -1,4 +1,4 @@
-# Qwen4 on one or two B70s in v1.10.29
+# Qwen4 on one or two B70s in v1.10.30
 
 The release contains a Docker image archive, a SHA-256 checksum and an engine source archive. Model weights and drafters are downloaded separately. Existing W8A16 split and TP2 presets select the g64 engine. The one-card preset enables the prompt improvements. The g128 engine is selected explicitly.
 
@@ -7,8 +7,8 @@ The release contains a Docker image archive, a SHA-256 checksum and an engine so
 Download the image archive and its checksum from the GitHub release, then run these commands in their folder.
 
 ```bash
-sha256sum -c grimoire-b70-v1.10.29.tar.gz.sha256
-gunzip -c grimoire-b70-v1.10.29.tar.gz | docker load
+sha256sum -c grimoire-b70-v1.10.30.tar.gz.sha256
+gunzip -c grimoire-b70-v1.10.30.tar.gz | docker load
 ```
 
 Prepare the Swift checkpoint using `swift-download.py` with the included `swift-tree.json`, then `swift-repack.py` on the tower. The repacker requires NumPy and the original Qwen4 tokenizer under the tower paths it names. The downloaded directory must remain alongside the converted directory because the PLE files are symlinks. The converter verifies the integer codes and scales after repacking. Read its paths before using it on a different host.
@@ -26,8 +26,10 @@ docker run --rm --init --name grimoire-swift-one --stop-timeout 300 \
   -e GRIMOIRE_QWEN4=1 -e GRIMOIRE_QWEN4_MODE=one -e GRIMOIRE_QWEN4_GROUP=128 \
   -e GRIMOIRE_QWEN4_PLE_RAM=0 -e XEN_PLE_DIR=/models/qwen4-xen \
   -e UR_L0_USM_RESIDENT=0x001 -e ZE_AFFINITY_MASK=0 \
-  grimoire-b70:v1.10.29 server --context 1048576 --kv-pool-tokens 1048576
+  grimoire-b70:v1.10.30 server --context 1048576 --kv-pool-tokens 1048576
 ```
+
+Since v1.10.30 the g128 engine reads the PLE n-gram table (~19 GiB) into host RAM when it starts (about 23 s), so the host needs about 20 GiB of free RAM. Before, prompts read the table from the drive: the first 64K prompt after a start ran 6,712 tokens/s instead of 10,252, and hosts with little free RAM stayed slow. Set `-e XEN_PLE_RAM=0` to read it from the drive as before. The one-card preset serves 4 requests at once and drafts with adaptive depth, draft cutting and draft trees again ([v1.10.30 measurements](RESULTS-1214.md)).
 
 Keep the default group 64 when using the original g64 model or W8A16. W8A16 retains the existing [dual-card setup](../W8A16.md). The [expanded dual-card comparison](DUAL-W8A16.md) found no consistent TG regression. The earlier advice to retain a separate version for dual W8A16 is withdrawn.
 
@@ -41,4 +43,4 @@ The [results](RESULTS.md) state the tested arithmetic, settings, accuracy checks
 
 The one-card preset also retains the measured fixed DFlash chain settings, with adaptive depth, draft cutting and draft trees disabled. Dual-card presets retain their existing settings.
 
-The v1.10.29 image inherits the complete v1.10.28 runtime. Its Docker archive includes all required base layers. Users do not need to download or run another image version. The engine source archive is unchanged. To build v1.10.29 from an existing v1.10.28 base, add DUAL-W8A16.md to the build context and use docker/Dockerfile.v1.10.29.
+v1.10.30 replaces only the g128 server (built with `grimoire-ple-ram-v1.10.30.patch`), the entrypoint and `qwen4-one.env`; build it from v1.10.29 with docker/Dockerfile.v1.10.30. The v1.10.29 image inherits the complete v1.10.28 runtime. Its Docker archive includes all required base layers. Users do not need to download or run another image version. The engine source archive is unchanged. To build v1.10.29 from an existing v1.10.28 base, add DUAL-W8A16.md to the build context and use docker/Dockerfile.v1.10.29.

@@ -1,0 +1,6 @@
+FROM grimoire-b70:v1.10.29
+COPY --chmod=0755 swift128-server /opt/grimoire-swift128/xenithium-server
+COPY --chmod=0755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY qwen4-one.env /grimoire/xen/qwen4/qwen4-one.env
+COPY grimoire-ple-ram-v1.10.30.patch RESULTS-1214.md /opt/grimoire-release/
+LABEL org.opencontainers.image.source="https://github.com/doopeworld/GRIMOIRE" org.opencontainers.image.version="v1.10.30"

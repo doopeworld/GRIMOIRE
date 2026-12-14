@@ -46,6 +46,10 @@ if [ "${GRIMOIRE_QWEN4:-0}" = 1 ]; then
         64) ;;
         128)
             export LD_LIBRARY_PATH=/opt/grimoire-swift128:${LD_LIBRARY_PATH:-}
+            # v1.10.30: the g128 engine reads the whole PLE n-gram table into host RAM at start (~19 GiB).
+            # From the drive the first 64K prompt ran 6,712 tok/s instead of 10,252.
+            # XEN_PLE_RAM=0 reads it from the drive as before (hosts with too little RAM).
+            export XEN_PLE_RAM=${XEN_PLE_RAM:-1}
             ;;
         *) echo "GRIMOIRE_QWEN4_GROUP must be 64 or 128" >&2; exit 2 ;;
     esac
